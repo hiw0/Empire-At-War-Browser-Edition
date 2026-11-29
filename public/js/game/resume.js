@@ -1,4 +1,4 @@
-import { snapshot, snapshotNow, putSave, getSave, deleteSave } from './savegame.js';
+import { snapshot, snapshotNow, putSave, getSave, deleteSave, shooterNoSave } from './savegame.js';
 
 const ID = 'resume',
   MARK = 'swr-resume',
@@ -17,12 +17,13 @@ const getMark = () => {
   }
 };
 
-function saveable(g) {
+export function saveable(g) {
   const s = g && g.setup;
   return !!(
     s &&
     !g.over &&
     !g.noSave &&
+    !shooterNoSave(g) &&
     !g.galaxy?.observer &&
     !g.net &&
     !s.attract &&

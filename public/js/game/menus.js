@@ -7,7 +7,7 @@ import { toMainMenu, loadSaved } from './transit.js';
 import { gfx, storeGfx, presets, shadowReach, SHADOW_RANGE_MAX, SUPERSAMPLE_STEPS, supersampling, frameCap } from '../gfx.js';
 import { particleCap, setParticleCap } from '../particles.js';
 import { PARTICLE_CAP } from '../particlesim.js';
-import { snapshot, snapshotNow, listSaves, putSave, getSave, deleteSave, downloadSave, importSaveFile } from './savegame.js';
+import { snapshot, snapshotNow, listSaves, putSave, getSave, deleteSave, downloadSave, importSaveFile, shooterNoSave } from './savegame.js';
 import { SCRIPTS_LOST_WARNING } from './tacticalsave.js';
 import { STRATEGIC_FRAMES, STRATEGIC_DEFAULT, strategicIndexOf, strategicMultiplier, saveStrategicIndex } from './galacticspeed.js';
 import { inApp } from '../platform.js';
@@ -193,7 +193,7 @@ export class Menus {
     const rehost = g.setup.net?.rehost;
     dlg.enable('IDC_LOAD_GAME', !g.setup.net || !!rehost);
     if (rehost) dlg.setText('IDC_LOAD_GAME', 'Back to Game Setup');
-    dlg.on('IDC_SAVE_GAME', () => this.save());
+    dlg.on('IDC_SAVE_GAME', () => (shooterNoSave(g) ? this.notify(shooterNoSave(g)) : this.save()));
     dlg.on('IDC_LOAD_GAME', () => (rehost ? this.confirm('Bring every player back to the game setup?', () => rehost()) : this.load()));
     dlg.on('IDC_INGAME_OPTIONS', () => this.options());
     dlg.on('IDC_GAME_OPTIONS_QUIT', () => this.confirm(T('TEXT_QUIT_SURE', 'Quit Current Game?'), () => toMainMenu()));

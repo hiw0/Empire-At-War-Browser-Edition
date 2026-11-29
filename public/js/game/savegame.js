@@ -15,6 +15,13 @@ const EXT = '.swrsave';
 
 const r1 = v => Math.round(v * 10) / 10;
 
+// A save does not hold Battlefront's own state (tickets, the played soldier,
+// crews), and a restored battle starts without it as a plain RTS battle, so a
+// Battlefront battle cannot be saved yet. The reason, or '' when it can.
+const SHOOTER_NO_SAVE =
+  'Battlefront battles cannot be saved yet: a saved one would load as a normal battle, without your soldier or tickets.';
+export const shooterNoSave = g => (g && (g.shooter || g.shooterNet) ? SHOOTER_NO_SAVE : '');
+
 export async function snapshotNow(game, name = '') {
   if (game.tacticalCinematics?.on) game.tacticalCinematics.endMode();
   if (game.mirror) return withMultiplayer(game, withContent(await game.mirror.save(name)));
