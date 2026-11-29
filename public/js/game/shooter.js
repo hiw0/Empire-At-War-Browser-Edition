@@ -138,6 +138,7 @@ const REACH = 1600,
     hard: { strafe: 0.3, cover: 0.85, aim: 0.7, react: [0.18, 0.4], move: 1 }
   },
   MOVE_FIRE = { cone: 1.25, lean: 0.45, near: 0.5 },
+  SHUNNED = 10,
   CAPTURE_IN = 0.8,
   OBJECTIVE = { alarm: 15, threat: 0.6 },
   TEAM = { size: 4, join: 450, tick: 2, bound: 260, swap: 4, slot: 24, follow: 45, hop: [40, 75], guard: 350, look: 300, reroute: 80, routeAge: 12, offRoute: 140 },
@@ -1899,8 +1900,8 @@ export class Shooter {
   }
 
   walkGun(u, wp) {
-    if (!soldier(u) || u.pilot || !this.aiShooter(u) || !this.isBot(u.squad)) return false;
-    const c = wp && wp.proj ? categoryOf(wp.proj) : CAT.DEFAULT;
+    if (!soldier(u) || u.pilot || !wp || !wp.proj || !this.aiShooter(u) || !this.isBot(u.squad) || this.meleeOf(u)) return false;
+    const c = categoryOf(wp.proj);
     return (
       (c === CAT.DEFAULT || c === CAT.LASER) && !u.needsDeploy && !(u.type && (u.still ??= u.type.bool('Is_Stationary_When_Attacking')))
     );
@@ -2101,7 +2102,10 @@ export class Shooter {
         }
       }
       if (hunter) {
-        let prey = hunter.prey && !hunter.prey.dead && armor.includes(hunter.prey) && this.canGo(hunter, hunter.prey) ? hunter.prey : null;
+        // the old prey is kept while it is still armour the team may walk to and shoot (its anti-air mate may be dead)
+        const old = hunter.prey,
+          air = hunter.mates.some(m => !m.dead && this.hitsAir(m));
+        let prey = old && !old.dead && armor.includes(old) && this.canGo(hunter, old) && (air || !old.flies) ? old : null;
         if (!prey) prey = this.preyFor(hunter, armor);
         if (prey) {
           this.task(hunter, 'hunt', null, prey);
@@ -2298,8 +2302,14 @@ export class Shooter {
         hold = P ? (P.radius || 100) * 0.6 : 60,
         dist = Math.hypot(goal.x - L.x, goal.y - L.y),
         dest = this.destOf(L),
-        // near the spot is not enough to take or hold a point: the lead has to stand well inside its capture ring
-        inside = !P || (T.role !== 'attack' && T.role !== 'defend') || Math.hypot(P.x - L.x, P.y - L.y) <= (P.radius || 100) * CAPTURE_IN,
+        ring = P ? (P.radius || 100) * CAPTURE_IN : 0,
+        // near the spot is not enough to take or hold a point: the lead has to stand well inside its capture ring,
+        // unless no open cell lies that deep (the spot itself is outside), when the spot has to do
+        inside =
+          !P ||
+          (T.role !== 'attack' && T.role !== 'defend') ||
+          Math.hypot(P.x - L.x, P.y - L.y) <= ring ||
+          Math.hypot(P.x - goal.x, P.y - goal.y) > ring,
         there = dist <= hold && !dest && inside;
       if (there || Math.hypot(L.x - T.sx, L.y - T.sy) > STALL.moved) {
         T.sx = L.x;
@@ -2468,6 +2478,9 @@ export class Shooter {
       if (e === st.attacker && now - (st.attackedAt || -99) < 4) s -= 0.6;
       if (e.structure) s += 0.4;
       if (anti) s += soldier(e) ? 0.25 : e.structure ? 0 : -0.8;
+      // a foe the Targeting_Priority set rules out is a last choice, as in LandWorld.pickFoe, unless it is the one
+      // shooting at the bot: troopers avoid turrets and buildings but still answer one that fires on them
+      if (this.shunned(u, e) && !(e === st.attacker && now - (st.attackedAt || -99) < 4)) s += SHUNNED;
       return s;
     };
     for (let i = 0; i < near.length && i < 8; i++) {
@@ -2520,7 +2533,8 @@ export class Shooter {
         st.skip = best;
         st.skipUntil = now + STALL.skip;
       } else st.chaseTo = o;
-    } else if (d <= R * 0.9 && sees && u.path.length && !(sq.clearGo > now)) {
+    } else if (d <= R * 0.9 && sees && u.path.length && !(sq.clearGo > now) && !this.movesFiring(u, best, u.weapon)) {
+      // a long march halts for a foe in range, except for a bot that can shoot this one on the move (see movesFiring)
       const end = this.destOf(u),
         chase = st.chaseTo && end && Math.hypot(end.x - st.chaseTo.x, end.y - st.chaseTo.y) < 30;
       if (end && !chase && Math.hypot(end.x - u.x, end.y - u.y) > CALM.stop) {
@@ -2531,14 +2545,16 @@ export class Shooter {
     return true;
   }
 
-  // A foe a bot may pick at all: not an aircraft its gun cannot reach, not a unit running off the field and not one
-  // its Targeting_Priority set rules out, the same rules LandWorld.pickFoe keeps for the RTS units.
+  // A foe a bot may pick at all: not an aircraft its gun cannot reach and not a unit running off the field, the same
+  // rules LandWorld.pickFoe keeps for the RTS units.
   worth(u, e) {
-    if (e.retreating) return false;
-    if (e.flies && !this.hitsAir(u)) return false;
-    const w = this.world,
-      set = u.type ? setOf(u) : null;
-    return !(set && w.priorityFor(set, e) < 0);
+    return !e.retreating && !(e.flies && !this.hitsAir(u));
+  }
+
+  // a foe the bot's Targeting_Priority set excludes (for most troopers every turret and building): kept, but last
+  shunned(u, e) {
+    const set = u.type ? setOf(u) : null;
+    return !!set && this.world.priorityFor(set, e) < 0;
   }
 
   // the anti-air test of LandWorld.pickFoe, sharing its cache on the unit
@@ -2554,7 +2570,7 @@ export class Shooter {
     let best = null,
       bd = Infinity;
     for (const e of w.units) {
-      if (e.dead || e.inside || e.side < 0 || e.structure || !w.enemy(u, e)) continue;
+      if (e.dead || e.inside || e.side < 0 || e.structure || !w.enemy(u, e) || !this.worth(u, e)) continue;
       const d = Math.hypot(e.x - u.x, e.y - u.y);
       if (d < bd) {
         bd = d;

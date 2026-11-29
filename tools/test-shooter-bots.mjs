@@ -20,6 +20,8 @@ globalThis.window ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
+const { loadPrioritySets } = await import('../public/js/game/priorities.js');
+await loadPrioritySets();
 const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter } = await import('../public/js/game/shooter.js');
 const { CAT } = await import('../public/js/game/projflight.js');
@@ -142,6 +144,40 @@ assert.equal(fired.length, 0, 'a foe behind a walking bot is not shot at');
 bot.path = [];
 bot.target = null;
 
+// a bot marching a long way does not halt for a foe it can shoot on the move, but does for one behind it
+const far = { x: 600, y: 0 };
+for (const [foe, keeps] of [
+  [ahead, true],
+  [behind, false]
+]) {
+  const s0 = sh.newBot(0);
+  for (const u of [ahead, behind]) u.dead = u !== foe;
+  bot.path = [far];
+  bot.target = null;
+  sh.combat(bot.squad, bot, s0, world.time);
+  assert.equal(bot.target, foe);
+  assert.equal(bot.path.length, keeps ? 1 : 0, keeps ? 'the march goes on with the foe ahead' : 'the march halts for a foe behind');
+}
+ahead.dead = behind.dead = false;
+bot.path = [];
+bot.target = null;
+
+// melee fighters and weapons without a projectile still stand to strike
+const blades = db.type('Urai_Fen');
+assert(blades);
+const fencer = unit(0, 0, 1, { type: blades, range: 18, v: 30 }),
+  close = unit(15, 0, 0);
+fencer.weapon.proj = { _cat: CAT.DEFAULT };
+fencer.weapon.reach = 18;
+assert(sh.meleeOf(fencer), 'Urai Fen fights hand to hand');
+assert.equal(sh.walkGun(fencer, fencer.weapon), false, 'so he does not strike on the move');
+assert.equal(readyAfter(fencer, close), false, 'and holds his blow while he walks');
+fencer.path = [{ x: 200, y: 0 }];
+fencer.target = close;
+assert.equal(sh.walkTarget(fencer, fencer.weapon, 18), null, 'the land world gets no walking target from him');
+assert.equal(sh.walkGun(bot, { proj: null }), false, 'a weapon without a projectile is no walking gun either');
+for (const u of [fencer, close]) world.units.splice(world.units.indexOf(u), 1);
+
 // aim: walking costs accuracy, and a better tier pays less for it
 const spread = (u, t) => {
   const off = { x: 0, y: 0, z: 0 };
@@ -201,8 +237,34 @@ world.priorityFor = (set, e) => (e === shunned ? -1 : 1);
 bot.target = null;
 sh.combat(bot.squad, bot, st, world.time);
 assert.equal(bot.target, rifle, 'a foe its Targeting_Priority set rules out is not picked');
-world.priorityFor = () => 1;
-for (const u of [flier, rifle, runner, shunned]) world.units.splice(world.units.indexOf(u), 1);
+delete world.priorityFor;
+shunned.dead = true;
+
+// with the real sets: a Rebel trooper's set rules out turrets and buildings, which stay a last choice, not a never
+const rebel = db.type('Rebel_Trooper'),
+  towerT = db.type('Empire_Anti_Infantry_Turret');
+assert(rebel && towerT);
+bot.type = rebel;
+bot.prioSet = undefined;
+const tower = unit(60, 0, 0, { type: towerT, structure: true, foot: false, kind: 'STRUCTURE', speed: 0 });
+assert(sh.shunned(bot, tower), 'the Rebel trooper set excludes the anti-infantry turret');
+assert(sh.worth(bot, tower), 'but it may still be picked');
+bot.target = null;
+sh.combat(bot.squad, bot, st, world.time);
+assert.equal(bot.target, rifle, 'a soldier in view comes before the nearer turret');
+rifle.dead = true;
+bot.target = null;
+sh.combat(bot.squad, bot, st, world.time);
+assert.equal(bot.target, tower, 'with nothing else in view the bot shoots the turret');
+rifle.dead = false;
+st.attacker = tower;
+st.attackedAt = world.time;
+bot.target = null;
+sh.combat(bot.squad, bot, st, world.time);
+assert.equal(bot.target, tower, 'and a turret shooting at the bot is answered even with a soldier in view');
+st.attacker = null;
+bot.type = trooper;
+for (const u of [flier, rifle, runner, shunned, tower]) world.units.splice(world.units.indexOf(u), 1);
 
 // --- hunts ----------------------------------------------------------------------------------------
 const team = (x, y, o = {}) => {
@@ -261,6 +323,21 @@ assert.notEqual(H.role, 'hunt', 'so with every vehicle out of reach the team is 
 world.time += 61;
 sh.directSide(1);
 assert.equal(H.prey, road, 'after a while it may try again');
+
+// an aircraft is kept as prey only while someone in the team can still hit it
+road.dead = true;
+const gunship = unit(50, 0, 0, { kind: 'AIR', flies: true, foot: false });
+gunship.squad.crew = null;
+H.lead.antiAir = true;
+sh.directSide(1);
+assert.equal(H.prey, gunship, 'a team with anti-air hunts the aircraft');
+H.lead.antiAir = false;
+sh.directSide(1);
+assert.notEqual(H.role, 'hunt', 'once nobody can hit it the team stops chasing it');
+assert.notEqual(sh.nearestFoe(H.lead), gunship, 'and a push team heads for the nearest foe it can shoot, not the aircraft');
+H.lead.antiAir = true;
+assert.equal(sh.nearestFoe(H.lead), gunship, 'an anti-air lead may push at the aircraft');
+H.lead.antiAir = false;
 world.units.length = 0;
 sh.teams.length = 0;
 sh.teamOf.clear();
@@ -284,6 +361,18 @@ world.nearestOpen = (x, y) => (Math.hypot(x, y) < 1 ? { x, y } : { x: 95, y: 0 }
 const spot = sh.goalOf(C);
 assert(Math.hypot(spot.x, spot.y) <= 80, 'a spot pushed out of the ring by the open-cell search falls back inside it');
 world.nearestOpen = (x, y) => ({ x, y });
+// where no open cell lies deep inside the ring, the team holds the spot it was given instead of giving up on it
+C.spot = { x: 90, y: 0 };
+C.lead.x = 90;
+C.moveAt = 0;
+C.sAt = world.time;
+sent.length = 0;
+sh.march();
+assert.equal(sent.length, 0, 'a spot outside the inner ring is good enough when it is all there is');
+world.time += 20;
+C.moveAt = 0;
+sh.march();
+assert(!(C.avoid && C.avoid.get(post) > world.time), 'and the team does not give the point up as stalled');
 
 // --- objective choice -----------------------------------------------------------------------------
 world.units.length = 0;
