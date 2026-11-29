@@ -66,6 +66,15 @@ const REACH = 1600,
   BOT_RESPAWN = { delay: 10, perTick: 3, vehicle: 0.12, maxVehicles: 6 },
   ALLY_TAGS = { range: 700, size: 4.5, min: 2.2 },
   RECOIL = 0.09,
+  // Hit, kill and headshot sounds: an event a mod can define first, then a short stock GUI click.
+  // The GUI clicks are mixed quiet for menus, so boost lifts them over gunfire; gap (ms) merges a grenade's many hits into one.
+  FEEL_SFX = {
+    hit: ['SHOOTER_HIT_SFX', 'GUI_HIGHLIGHT_MOUSE_OVER'],
+    kill: ['SHOOTER_KILL_SFX', 'GUI_COMMON_DIALOG_BUTTON_HILIGHT'],
+    head: ['SHOOTER_HEADSHOT_SFX', 'GUI_TEXT_SFX'],
+    boost: { hit: 2.5, kill: 2, head: 1.2 },
+    gap: 50
+  },
   FP_TILT = { min: -0.1, max: 0.45 },
   FIX = { yaw: 0.9, pitch: 0.8 },
   FP_MUZZLE_Y = -0.42,
@@ -187,6 +196,7 @@ const SHOOTER_CSS = `
 .sh-hit { position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; margin: -20px 0 0 -20px; opacity: 0; transition: opacity .18s ease-out; filter: drop-shadow(0 0 1px #000); }
 .sh-hit.pop { animation: sh-pop .14s ease-out; }
 .sh-hit.kill svg { transform: scale(1.2); }
+.sh-hit.head svg { transform: scale(1.45); filter: drop-shadow(0 0 3px #ffd23a); }
 @keyframes sh-pop { from { transform: scale(1.35); } to { transform: scale(1); } }
 .sh-banner { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); z-index: 55; pointer-events: none; font: 400 calc(26px * var(--eaw-k, 1)) var(--eaw-bold); color: rgb(225,70,45); text-shadow: 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000; opacity: 0; white-space: nowrap; }
 .sh-banner.show { animation: sh-fade 3.2s linear forwards; }
@@ -555,6 +565,9 @@ export class Shooter {
     this.eyeAt = new THREE.Vector3();
     this.lastOf = new WeakMap();
     this.hitUntil = 0;
+    this.feelAt = 0;
+    this.feelRank = 0;
+    this.headOn = null;
     this.killUntil = 0;
     this.hooked = false;
     this.dom();
@@ -807,10 +820,11 @@ export class Shooter {
     if (!mel && this.swing) this.swing = null;
     this.melee = mel;
     u.blockBoost = mel && P.zoom && !sw ? MELEE.guard : undefined;
-    const aiming = mel ? !!sw || P.zoom || P.fire : P.fire || P.zoom;
+    const aiming = mel ? !!sw || P.zoom || P.fire : P.fire || P.zoom,
+      sprint = P.run && f > 0 && !aiming;
     const sp =
       u.speed *
-      (sw ? MELEE.slow : mel && P.zoom ? MELEE.guardSlow : mel && P.fire ? 1 : P.run && f > 0 && !aiming ? 1.7 : aiming ? ADS_SPEED : 1) *
+      (sw ? MELEE.slow : mel && P.zoom ? MELEE.guardSlow : mel && P.fire ? 1 : sprint ? 1.7 : aiming ? ADS_SPEED : 1) *
       (P.crouch ? 0.45 : 1),
       cy = Math.cos(P.yaw),
       sy = Math.sin(P.yaw),
@@ -874,8 +888,10 @@ export class Shooter {
     u.v = dt > 0 ? go / dt : 0;
     const wpn = u.weapon;
     let shooting = false;
+    // Only a real sprint (forward, not aiming, actually moving) counts: spread, FOV, bob and un-crouch all read this.
+    P.sprinting = sprint && go > 0;
     const S = SPREAD,
-      want = (P.h > 0 ? S.air : P.run && go ? S.run : go ? S.walk : S.still) * (P.crouch ? S.crouch : 1) * (P.zoom ? (this.role === 'scout' ? SCOPE.spread : S.zoom) : 1);
+      want = (P.h > 0 ? S.air : P.sprinting ? S.run : go ? S.walk : S.still) * (P.crouch ? S.crouch : 1) * (P.zoom ? (this.role === 'scout' ? SCOPE.spread : S.zoom) : 1);
     if (mel) shooting = !!sw;
     else if (wpn) {
       wpn.cooldown -= dt;
@@ -2659,15 +2675,16 @@ export class Shooter {
     const b = this.body;
     if (s.from && s.from.remote) {
       if (!soldier(hit) || s.z < hit.z + this.heightOf(hit) * HEAD_FROM) return 1;
-      s.head = true;
+      this.headOn = hit;
       return HEAD;
     }
     if (!b || s.from !== b) return 1;
     let k = this.scopedShots.has(s) ? SCOPE.damage : 1;
     if (this.role === 'rocket' && !soldier(hit) && !hit.structure) k *= LOCK.damage;
     if (!soldier(hit) || s.z < hit.z + this.heightOf(hit) * HEAD_FROM) return k;
-    this.headUntil = performance.now() + 400;
-    this.stats.heads++;
+    // This factor feeds the hurt call that comes right after: the hurt wrapper reads the flag,
+    // so a headshot is counted and shown only when that very hit kills.
+    this.headOn = hit;
     return HEAD * k;
   }
 
@@ -2932,7 +2949,7 @@ export class Shooter {
       let rate = PAD.look * C.sens * real * (this.zoom ? PAD.adsLook * C.ads : 1);
       if (C.assist && (rx || ry) && this.assistTarget()) rate *= PAD.assist;
       this.yaw = wrap(this.yaw - rx * rate);
-      this.pitch = Math.max(-1.4, Math.min(1.35, this.pitch - ry * rate * (C.invert ? -1 : 1)));
+      this.lookPitch(-ry * rate * (C.invert ? -1 : 1));
       if (down(7)) this.fire = true;
       if (up(7)) this.fire = false;
       if (down(6)) this.zoom = true;
@@ -3778,15 +3795,50 @@ export class Shooter {
     }, 1100);
   }
 
-  creditKill(u) {
+  creditKill(u, head) {
     const b = this.body,
-      now = performance.now(),
-      pts = soldier(u) ? SCORE.foot : SCORE.car;
+      pts = soldier(u) ? SCORE.foot : SCORE.car,
+      hs = !!head && soldier(u);
     if (this.role === 'hero' && b && !b.dead) b.health = Math.min(b.maxHealth, b.health + b.maxHealth * HERO.kill);
-    this.killUntil = now + 900;
     this.kills++;
     this.matchScore += pts;
-    this.popup(`${now < this.headUntil && soldier(u) ? 'HEADSHOT' : 'KILL'} +${pts}`, 'kill');
+    if (hs) this.stats.heads++;
+    this.hitFeel(hs ? 'head' : 'kill');
+    this.popup(`${hs ? 'HEADSHOT' : 'KILL'} +${pts}`, 'kill');
+  }
+
+  // Hit, kill and headshot feedback for any damage the player deals (bolts, melee, splash, abilities):
+  // the marker timers drawHud reads, and a sound.
+  hitFeel(kind) {
+    const now = performance.now(),
+      rank = kind === 'head' ? 3 : kind === 'kill' ? 2 : 1;
+    if (rank === 1) this.hitUntil = now + 120;
+    else this.killUntil = now + 900;
+    if (rank === 3) this.headUntil = now + 900;
+    // One sound per volley: a grenade hitting five troopers ticks once, and a kill still beats a hit.
+    if (now < this.feelAt && rank <= this.feelRank) return;
+    this.feelAt = now + FEEL_SFX.gap;
+    this.feelRank = rank;
+    this.hitSound(kind);
+  }
+
+  hitSound(kind) {
+    const A = this.game.audio;
+    if (!A || !A.ctx) return;
+    const ev = (this.feelEv ||= {}),
+      play = k => {
+        ev[k] ??= FEEL_SFX[k].find(n => db.sfx.has(n)) || '';
+        if (!ev[k]) return false;
+        A.boostNext = FEEL_SFX.boost[k];
+        const ok = A.play(ev[k]);
+        A.boostNext = 0;
+        return ok;
+      };
+    // Kill and headshot share the kill click; a synthesized thump and the headshot ping keep the three apart.
+    if (!play(kind === 'hit' ? 'hit' : 'kill')) this.sfx('tick');
+    if (kind === 'hit') return;
+    this.sfx('kill');
+    if (kind === 'head' && !play('head')) this.sfx('ping');
   }
 
   creditAssist(u, dealt) {
@@ -3843,15 +3895,23 @@ export class Shooter {
       };
       const hurt = w.hurt;
       w.hurt = (u, amount, from, how, shot) => {
+        // hitScale flags the unit a head hit is about to land on; only this one call may use it.
+        const head = this.headOn === u;
+        this.headOn = null;
         if (amount > 0) {
           this.hurtSeen(u, from);
-          if (u === this.body || (this.rideQ && u.squad === this.rideQ)) this.hurtMe(amount);
           if (!u.dead && from) this.react(u, from.inside && from.inside.x !== undefined && !from.gunner ? from.inside : from);
         }
         const hp0 = u.health,
-          mineHit = amount > 0 && !!from && this.mine(from) && u.side >= 0 && !w.ally(u.side, this.me) && !u.structure,
+          sh0 = u.shield || 0,
+          foe = amount > 0 && !!from && this.mine(from) && u.side >= 0 && !w.ally(u.side, this.me),
+          mineHit = foe && !u.structure,
           peerHit = amount > 0 && from?.remote && u.side >= 0 && !w.ally(u.side, from.side) && !u.structure ? from.remote.peer : null;
-        const r = hurt.call(w, u, amount, from, how, shot);
+        const r = hurt.call(w, u, amount, from, how, shot),
+          lost = Math.max(0, hp0 + sh0 - Math.max(0, u.health) - (u.shield || 0));
+        // Pain and markers follow what the hit really took (after armour, FOOT_TAKEN and shields), so a rejected hit shows nothing.
+        if (lost > 0 && (u === this.body || (this.rideQ && u.squad === this.rideQ))) this.hurtMe(lost / Math.max(1, u.maxHealth));
+        if (foe && lost > 0 && !u.dead) this.hitFeel('hit');
         if (mineHit) this.dealt.set(u, (this.dealt.get(u) || 0) + Math.max(0, hp0 - Math.max(0, u.health)));
         if (peerHit !== null) {
           let D = this.peerDealt.get(u);
@@ -3863,10 +3923,10 @@ export class Shooter {
         if (u.dead && !this.counted.has(u)) {
           this.counted.add(u);
           if (u.side >= 0 && !w.ally(u.side, this.me)) {
-            if (from && this.mine(from)) this.creditKill(u);
+            if (from && this.mine(from)) this.creditKill(u, head);
             else if (!u.structure && (this.dealt.get(u) || 0) > 0) this.creditAssist(u, this.dealt.get(u));
           }
-          this.peerCredit(u, from, shot);
+          this.peerCredit(u, from, head);
           if (u.side >= 0) this.losses[u.side] = (this.losses[u.side] || 0) + 1;
           if (this.tickets && u.side >= 0 && u.side < this.tickets.length && !u.structure)
             this.spend(u.side, u.foot ? TICKETS.foot : TICKETS.vehicle, this.conquest?.ready ? u : null);
@@ -5692,14 +5752,14 @@ export class Shooter {
     if (typeof why === 'string' && why) this.game.shooterNet?.session?.send(peer, { k: 'sh-why', t: why.slice(0, 80) });
   }
 
-  peerCredit(u, from, shot) {
+  peerCredit(u, from, head) {
     const N = this.game.shooterNet,
       D = this.peerDealt.get(u);
     if (!N || u.side < 0) return;
     const killer = from?.remote && !this.world.ally(u.side, from.side) ? from.remote.peer : null,
       full = soldier(u) ? SCORE.foot : SCORE.car;
     if (killer !== null && from.remote.hero && !from.dead) from.health = Math.min(from.maxHealth, from.health + from.maxHealth * HERO.kill);
-    if (killer !== null) N.credit(killer, { c: 'kill', pts: full, inf: soldier(u) ? 1 : 0, head: shot?.head ? 1 : 0, car: !soldier(u) && !u.structure ? 1 : 0 });
+    if (killer !== null) N.credit(killer, { c: 'kill', pts: full, inf: soldier(u) ? 1 : 0, head: head && soldier(u) ? 1 : 0, car: !soldier(u) && !u.structure ? 1 : 0 });
     if (!D || u.structure) return;
     for (const [peer, dealt] of D) {
       if (peer === killer || !(dealt > 0)) continue;
@@ -5710,15 +5770,14 @@ export class Shooter {
   }
 
   netCredit(m) {
-    const now = performance.now(),
-      pts = Math.max(0, Math.min(1000, +m.pts || 0));
+    const pts = Math.max(0, Math.min(1000, +m.pts || 0));
     if (m.c === 'kill') {
-      this.killUntil = now + 900;
       this.kills++;
       this.matchScore += pts;
       if (m.head) this.stats.heads++;
       if (m.car) this.stats.vehicles++;
-        this.popup(`${m.head && m.inf ? 'HEADSHOT' : 'KILL'} +${pts}`, 'kill');
+      this.hitFeel(m.head && m.inf ? 'head' : 'kill');
+      this.popup(`${m.head && m.inf ? 'HEADSHOT' : 'KILL'} +${pts}`, 'kill');
     } else if (m.c === 'assist') {
       this.assists++;
       this.matchScore += pts;
@@ -6085,10 +6144,19 @@ export class Shooter {
       g.ammo = Math.max(0, g.ammo - 1);
       if (!g.ammo) this.reload();
     }
-    const k = g.kick * (this.zoom ? 0.6 : 1) * (this.P.crouch ? 0.7 : 1);
-    this.pitch = Math.min(1.35, this.pitch + k);
-    this.kickDebt += k;
+    const k = g.kick * (this.zoom ? 0.6 : 1) * (this.P.crouch ? 0.7 : 1),
+      p0 = this.pitch;
+    this.pitch = Math.min(1.35, p0 + k);
+    this.kickDebt += this.pitch - p0;
     this.yaw = wrap(this.yaw + (Math.random() - 0.5) * k * KICK.yaw);
+  }
+
+  // The player's own pitch input. Pulling down while recoil is still owed pays that much of it,
+  // so the recovery only returns what the player has not already compensated and never overshoots.
+  lookPitch(dp) {
+    const p0 = this.pitch;
+    this.pitch = Math.max(-1.4, Math.min(1.35, p0 + dp));
+    if (this.pitch < p0 && this.kickDebt > 0) this.kickDebt = Math.max(0, this.kickDebt - (p0 - this.pitch));
   }
 
   setupGun(u) {
@@ -6888,6 +6956,9 @@ export class Shooter {
       tone(3100, 0.07, 'square', 0.07, 0.045);
     } else if (kind === 'vent') noise(0.6, 0.25, 2600);
     else if (kind === 'noise') noise(0.001, 0.0002, 1000);
+    else if (kind === 'tick') tone(1900, 0.035, 'square', 0.06);
+    else if (kind === 'kill') tone(190, 0.12, 'sine', 0.4, 0, 95);
+    else if (kind === 'ping') tone(2700, 0.16, 'sine', 0.13, 0.03, 3300);
     else if (kind === 'warn') {
       tone(1350, 0.06, 'square', 0.07);
       tone(1350, 0.06, 'square', 0.07, 0.11);
@@ -6906,11 +6977,13 @@ export class Shooter {
     }
   }
 
-  hurtMe(amount) {
+  // lost: the share of the hit unit's max health (the soldier, or the vehicle the player rides) the hit really took, shield included.
+  // A graze on a tank barely tints; a blaster bolt on foot (a quarter of a trooper) flashes about as before.
+  hurtMe(lost) {
     const b = this.body;
-    if (!b || !(amount > 0)) return;
+    if (!b || !(lost > 0)) return;
     if (this.game.music) this.game.music.fought = this.world.time;
-    this.pain = Math.min(1, this.pain + 0.25 + (amount / Math.max(1, b.maxHealth)) * 2);
+    this.pain = Math.min(1, this.pain + Math.min(0.15, lost * 4) + lost * 0.8);
   }
 
   impact(s) {
@@ -6918,10 +6991,11 @@ export class Shooter {
     this.shotLanded(s);
     this.flashAt(s);
     const b = this.body;
-    if (!b || !s.struck || s.struck.side < 0 || !this.world.enemy(b, s.struck)) return;
+    // The host marks hits from the hurt wrapper, which sees every damage source; a client's
+    // world does no damage, so its own bolts and swings are marked here when they land.
+    if (!b || !this.netClient || !s.struck || s.struck.side < 0 || !this.world.enemy(b, s.struck)) return;
     if (!this.mine(s.from)) return;
-    const now = performance.now();
-    this.hitUntil = now + 120;
+    this.hitFeel('hit');
   }
 
   owns(e) {
@@ -7026,7 +7100,7 @@ export class Shooter {
       const C = this.cfg,
         k = (this.zoom ? (this.role === 'scout' && !this.seatOf() ? SCOPE.sens : 0.45) * C.ads : 1) * C.sens;
       this.yaw = wrap(this.yaw - e.movementX * SENS * k);
-      this.pitch = Math.max(-1.4, Math.min(1.35, this.pitch - e.movementY * SENS * k * (C.invert ? -1 : 1)));
+      this.lookPitch(-e.movementY * SENS * k * (C.invert ? -1 : 1));
     });
     on('mousedown', e => {
       if (this.introUntil > performance.now()) this.introUntil = 0;
@@ -7182,6 +7256,7 @@ export class Shooter {
     if (seat) {
       P.f = P.s = 0;
       P.fire = false;
+      P.sprinting = false;
       const lead = ride ? ride.members[0] : null,
         D = ride && ride.direct;
       if (D && lead) {
@@ -7209,7 +7284,7 @@ export class Shooter {
       P.f = f;
       P.s = s;
       P.run = held(k, 'SHOOTER_SPRINT') || M.run;
-      if (P.run && (P.f || P.s)) this.crouched = false;
+      if (P.sprinting) this.crouched = false;
       P.crouch = this.crouched;
       P.yaw = this.yaw;
       P.zoom = this.zoom;
@@ -7231,7 +7306,7 @@ export class Shooter {
       else this.smoothZ += (b.z - this.smoothZ) * Math.min(1, real * (b.z > this.smoothZ ? 14 : 22));
     }
     const moving = !seat && (b.v || 0) > 1 && P.h <= 0,
-      running = moving && P.run && !this.zoom,
+      running = moving && !!P.sprinting,
       hh = this.eye / 0.9;
     if (moving) this.bobPhase += real * (b.v || 0) * BOB.rate;
     const bobA = moving && this.cfg.bob ? hh * (running ? BOB.run : BOB.walk) * (this.zoom ? 0.35 : 1) : 0,
@@ -8105,8 +8180,9 @@ export class Shooter {
       }
       const on = now < hit;
       this.mark.style.opacity = on ? '1' : '0';
-      this.markPath.style.stroke = now < this.killUntil ? '#ff4a32' : now < this.headUntil ? '#ffd23a' : '#ffffff';
+      this.markPath.style.stroke = now < this.headUntil ? '#ffd23a' : now < this.killUntil ? '#ff4a32' : '#ffffff';
       this.mark.classList.toggle('kill', now < this.killUntil);
+      this.mark.classList.toggle('head', now < this.headUntil);
     }
     const cam = this.game.camera,
       focal = innerHeight / 2 / Math.tan((cam.fov * Math.PI) / 360),
