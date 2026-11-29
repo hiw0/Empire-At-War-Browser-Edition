@@ -208,6 +208,8 @@ export class SkyFleet {
     this.track = new Set();
     this.homing = [];
     this.starts = new Map();
+    this.air = null;
+    this.driven = false;
   }
 
   on() {
@@ -227,7 +229,12 @@ export class SkyFleet {
   }
 
   // Host: places a ship for every side that has somewhere to land, past its home and its map edge.
+  // A client takes the host's layout instead, once it has it and its own setting lets it show.
   plan() {
+    if (this.sh.netClient) {
+      if (this.netRec && !this.planned) this.netFleet(this.netRec);
+      return;
+    }
     // bases and their homes are in place a moment after the start
     if (this.planned || !this.on() || !(this.sh.world.time >= 0.5)) return;
     this.prepare();
@@ -276,15 +283,21 @@ export class SkyFleet {
     if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec()]);
   }
 
-  // What a client needs to show the host's ships: side, type, spot and heading of each.
+  // What a client needs to show the host's ships: side, type, spot and heading of each. The type is the one being
+  // loaded when it is not in yet (plan sends this at once).
   rec() {
     this.plan();
-    return this.planned ? this.ships.map(S => [S.side, S.type?.name || '', S.x, S.y, S.z, S.heading]) : null;
+    return this.planned ? this.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null;
   }
 
+  // Client: the host's layout. Kept, so a client whose setting is off now shows it once turned on.
   netFleet(list) {
-    if (!Array.isArray(list) || this.planned || !this.on()) return;
+    if (!Array.isArray(list)) return;
+    this.netRec = list;
+    if (this.planned || !this.on()) return;
     this.planned = true;
+    // the constructor's prepare ran before this was known to be a client (and so may have skipped)
+    this.prepare();
     for (const r of list) if (Array.isArray(r) && r.length >= 6) this.add(r.map((v, i) => (i === 1 ? String(v) : +v || 0)));
   }
 
@@ -328,11 +341,25 @@ export class SkyFleet {
       this.pose(S, this.sh.world.time);
       return;
     }
+    S.failed = true;
+  }
+
+  // The ship a side's crafts use, loaded or not: its own, else an ally's; a loaded one first, one that failed last.
+  shipOf(side) {
+    const ally = this.sh.world.ally;
+    let best = null,
+      rank = 9;
+    for (const S of this.ships) {
+      const r = (S.side === side ? 0 : ally?.(S.side, side) ? 1 : 9) + (S.ready ? 0 : S.failed ? 4 : 2);
+      if (r < rank) [best, rank] = [S, r];
+    }
+    return rank < 9 ? best : null;
   }
 
   ship(side) {
     if (!this.on()) return null;
-    return this.ships.find(S => S.ready && S.side === side) || this.ships.find(S => S.ready && this.sh.world.ally?.(S.side, side)) || null;
+    const S = this.shipOf(side);
+    return S && S.ready ? S : null;
   }
 
   // The ship's true place at a time: a slow drift along its heading, a slight bob and sway.
@@ -353,9 +380,10 @@ export class SkyFleet {
   }
 
   // Host, at launch: how long the craft of this flight takes from its ship to its landing animation, added to its hold.
+  // A ship still loading counts (the first wave leaves before a big model is in): its middle stands in for its hangar.
   descentFor(F) {
-    const S = this.ship(F.side);
-    if (!S || !F.o) return 0;
+    const S = this.on() ? this.shipOf(F.side) : null;
+    if (!S || S.failed || !F.o) return 0;
     this.pose(S, this.sh.world.time);
     const w = this.sh.world,
       known = this.starts.get(F.side),
@@ -367,7 +395,8 @@ export class SkyFleet {
           )
         : _b.set(F.o.x - Math.cos(F.face) * SKY.guess.back, F.o.y - Math.sin(F.face) * SKY.guess.back, SKY.guess.up);
     at.z += w.terrain ? heightAt(w.terrain, F.o.x, F.o.y) : 0;
-    return Math.round(descentTime(this.hangarAt(S, _a), at) * 100) / 100;
+    const from = S.ready ? this.hangarAt(S, _a) : _a.set(S.px, S.py, S.pz);
+    return Math.round(descentTime(from, at) * 100) / 100;
   }
 
   // Runs fn with a flying craft back at its resting place (for measurements made against the ground).
@@ -396,32 +425,68 @@ export class SkyFleet {
     const sh = this.sh,
       g = sh.game,
       dt = g.paused ? 0 : real * (g.speed || 1);
+    this.driven = true;
     if (!this.on()) {
       for (const c of this.flying) this.land(c);
       this.homeStep(dt);
       return;
     }
     if (sh.netClient) {
-      for (const V of sh.waves.visuals.values()) if (V.ready && V.descent > 0) this.fly(V, V.descent, dt);
+      for (const V of sh.waves.visuals.values()) if (V.ready && V.descent > 0 && this.fly(V, V.descent, dt) === false) V.descent = 0;
     } else
       for (const F of sh.waves.flights.values())
         if (F.t && F.t.inst && F.descent > 0) {
-          this.fly(F.t, F.descent, dt);
+          if (this.fly(F.t, F.descent, dt) === false) F.descent = 0;
           if (F.t.sky) this.track.add(F.t);
         }
     for (const t of this.track)
       if (t.craft?.gone || t.craft?.dead) {
         this.track.delete(t);
-        this.flying.delete(t);
-        if (t.craft.gone && t.stage === 'leave' && !(t.craft.health <= 0) && (!t.anim || t.anim.done)) this.goHome(t);
+        if (this.flying.has(t)) {
+          // lost while still up there (the battle ended): it goes with its unit, which land.js took out of the scene
+          this.land(t, false);
+          t.holder.removeFromParent();
+        } else if (t.craft.gone && t.stage === 'leave' && !(t.craft.health <= 0) && (!t.anim || t.anim.done)) this.goHome(t);
       }
     this.homeStep(dt);
   }
 
-  begin(c) {
-    const S = this.ship(c.side),
-      clip = c.landClip || c.anim?.anim;
-    if (!S || !clip) return false;
+  // Per frame, once the camera that draws it is placed, whichever placed it (the Battlefront camera, the overlord's,
+  // a cinematic's): a frame that skipped Shooter.frame still moves the crafts, and the ships are drawn about this eye.
+  after(real, cam) {
+    if (!this.driven) this.drive(real);
+    this.driven = false;
+    this.view(cam);
+  }
+
+  // A craft in flight is drawn from a group of its own instead of as a unit: the unit batches (LandInstances) cull
+  // a unit by its landing pad, far below it while it flies, and skip a holder that is not a direct child of the
+  // scene. Meshes they had taken into their batches are given back, and skins they left to sync are synced.
+  lift(c) {
+    const h = c.holder,
+      w = this.sh.world;
+    if (!this.air) {
+      this.air = new THREE.Group();
+      this.air.name = 'skyfleet-air';
+    }
+    if (this.air.parent !== w.scene) w.scene.add(this.air);
+    if (h.parent === this.air) return;
+    this.air.add(h);
+    h.matrixWorldAutoUpdate = true;
+    h.traverse(o => {
+      if (o._taken) {
+        o.layers.set(0);
+        o._taken = false;
+      }
+    });
+    if (c.inst.dirty) {
+      c.inst.dirty = false;
+      h.updateMatrixWorld(true);
+      c.inst.syncSkins();
+    }
+  }
+
+  begin(c, S, clip) {
     const h = c.holder,
       base = h.position.clone(),
       scale = h.scale.x;
@@ -437,12 +502,35 @@ export class SkyFleet {
     return { ship: S, base, scale, off: L.at, vel: L.vel, path: null, tau: 0, done: false };
   }
 
+  // Returns false when the flight is given up and its descent taken back out of the hold.
   fly(c, D, dt) {
-    if (c.sky === undefined) c.sky = this.begin(c);
+    if (c.sky === undefined) {
+      if (c.stage !== 'land' || !(c.hold > 0)) {
+        c.sky = false;
+        return;
+      }
+      const S = this.ship(c.side),
+        clip = c.landClip || c.anim?.anim,
+        rec = this.shipOf(c.side);
+      // its ship is still loading, or (a client) not heard of yet while the craft still waits in it: try again
+      if (clip && !S && ((rec && !rec.failed) || (this.sh.netClient && !rec && c.hold > D))) return;
+      c.sky = clip && S ? this.begin(c, S, clip) : false;
+      if (!c.sky) {
+        // nothing to fly after all. Without a LAND clip or with a ship that never loads (the same data decides on
+        // the host and on its clients) the descent is given back, so troops land when they did before; a client
+        // that only lacks the host's ship keeps the host's timing.
+        if (!clip || (rec && rec.failed) || !this.sh.netClient) {
+          c.hold = Math.max(0, c.hold - D);
+          return false;
+        }
+        return;
+      }
+    }
     const F = c.sky;
     if (!F || F.done) return;
     if (c.stage !== 'land' || !(c.hold > 0)) return this.land(c);
     this.flying.add(c);
+    this.lift(c);
     if (c.craft && !F.guard) {
       // host: nothing can shoot a craft that is still up in its ship or on its way down
       F.guard = [c.craft.untargetable, c.craft.invulnUntil];
@@ -464,7 +552,7 @@ export class SkyFleet {
       h.rotation.z = c.heading + Math.PI / 2;
       h.scale.setScalar(F.scale);
       h.position.copy(this.hangarAt(S, _a)).sub(F.off);
-      F.tp = h.position.clone();
+      (F.tp ||= new THREE.Vector3()).copy(h.position);
       return;
     }
     if (!F.path) {
@@ -487,7 +575,7 @@ export class SkyFleet {
     h.rotation.z = yaw + Math.PI / 2;
     h.scale.setScalar(F.scale);
     h.position.set(p.x - (co * o.x - si * o.y), p.y - (si * o.x + co * o.y), p.z - o.z);
-    F.tp = h.position.clone();
+    (F.tp ||= new THREE.Vector3()).copy(h.position);
     F.s = s;
   }
 
@@ -497,14 +585,15 @@ export class SkyFleet {
     for (const c of this.flying) if (c.stage !== 'land' || !(c.hold > 0)) this.land(c);
   }
 
-  // The descent is over (or was given up): the craft rests where its LAND animation expects it.
-  land(c) {
+  // The descent is over (or was given up): the craft rests where its LAND animation expects it, a unit again.
+  land(c, back = true) {
     const F = c.sky;
     this.flying.delete(c);
     if (!F || F.done) return;
     F.done = true;
     if (F.guard) [c.craft.untargetable, c.craft.invulnUntil] = F.guard;
     const h = c.holder;
+    if (back && h.parent === this.air) this.sh.world.scene.add(h);
     h.position.copy(F.base);
     h.rotation.z = c.heading + Math.PI / 2;
     h.scale.setScalar(F.scale);
@@ -516,7 +605,8 @@ export class SkyFleet {
   goHome(c) {
     const S = this.ship(c.side),
       h = c.holder;
-    if (!S || !h || !c.inst) return false;
+    // only a craft that came down from its ship goes back up into it (host and client alike)
+    if (!S || !h || !c.inst || !c.sky) return false;
     const w = this.sh.world;
     this.pose(S, w.time);
     h.updateMatrixWorld(true);
@@ -538,7 +628,7 @@ export class SkyFleet {
     }
     const to = this.hangarAt(S, new THREE.Vector3()),
       dur = descentTime(at, to);
-    if (!h.parent) w.scene.add(h);
+    this.lift(c);
     h.visible = true;
     h.userData.casts = false;
     c.inst.root.visible = true;
@@ -547,14 +637,15 @@ export class SkyFleet {
   }
 
   homeStep(dt) {
-    const w = this.sh.world;
-    this.homing = this.homing.filter(H => {
+    const L = this.homing;
+    let n = 0;
+    for (const H of L) {
       const h = H.c.holder;
       H.t += dt;
       const s = H.t / H.path.dur;
       if (s >= 1 || !this.on()) {
-        w.scene.remove(h);
-        return false;
+        h.removeFromParent();
+        continue;
       }
       const p = H.path.at(s, _a),
         v = H.path.vel(s, _b),
@@ -568,10 +659,11 @@ export class SkyFleet {
       h.rotation.z = yaw + Math.PI / 2;
       h.scale.setScalar(H.scale);
       h.position.set(p.x - (co * o.x - si * o.y), p.y - (si * o.x + co * o.y), p.z - o.z);
-      H.tp = h.position.clone();
+      (H.tp ||= new THREE.Vector3()).copy(h.position);
       H.s = s;
-      return true;
-    });
+      L[n++] = H;
+    }
+    L.length = n;
   }
 
   // How much nearer than its true place a ship is drawn: near enough for the fog to leave only a haze (the clear
@@ -619,16 +711,18 @@ export class SkyFleet {
       this.engines(S);
     }
     if (!on) return;
-    const about = (h, tp, scale, k) => {
-      h.position.set(C.x + (tp.x - C.x) * k, C.y + (tp.y - C.y) * k, C.z + (tp.z - C.z) * k);
-      h.scale.setScalar(scale * k);
-    };
     for (const c of this.flying) {
       const F = c.sky;
       if (!F || F.done || !F.tp || c === rider || !(F.s >= 0)) continue;
-      about(c.holder, F.tp, F.scale, F.ship.k + (1 - F.ship.k) * smooth(F.s));
+      this.about(c.holder, C, F.tp, F.scale, F.ship.k + (1 - F.ship.k) * smooth(F.s));
     }
-    for (const H of this.homing) if (H.tp) about(H.c.holder, H.tp, H.scale, 1 + (H.S.k - 1) * smooth(H.s));
+    for (const H of this.homing) if (H.tp) this.about(H.c.holder, C, H.tp, H.scale, 1 + (H.S.k - 1) * smooth(H.s));
+  }
+
+  // A holder at its true place tp, drawn k times as near to the eye C and k times its size.
+  about(h, C, tp, scale, k) {
+    h.position.set(C.x + (tp.x - C.x) * k, C.y + (tp.y - C.y) * k, C.z + (tp.z - C.z) * k);
+    h.scale.setScalar(scale * k);
   }
 
   // Engine particles on the ship's engine bones; a system keeps the size it was made with, so one made at another
@@ -636,14 +730,17 @@ export class SkyFleet {
   engines(S) {
     const fx = this.sh.game.fx;
     if (!fx || !S.proxies?.length) return;
-    const k = S.holder.scale.x;
-    S.fx = S.fx.filter(e => {
-      if (e.sys && !e.sys.dead && Math.abs(k / e.k - 1) < 0.3) return true;
-      e.sys?.release();
-      return false;
-    });
+    const k = S.holder.scale.x,
+      E = S.fx;
+    let n = 0;
+    for (const e of E)
+      if (e.sys && !e.sys.dead && Math.abs(k / e.k - 1) < 0.3) E[n++] = e;
+      else e.sys?.release();
+    E.length = n;
     for (const p of S.proxies) {
-      if (S.fx.some(e => e.p === p) || fx.state(p.name) !== 'ready' || fx.systems.length >= 300) continue;
+      let has = false;
+      for (const e of E) if (e.p === p) has = true;
+      if (has || fx.state(p.name) !== 'ready' || fx.systems.length >= 300) continue;
       const at = new THREE.Vector3(),
         bone = p.bone;
       bone.updateWorldMatrix(true, false);
@@ -677,8 +774,10 @@ export class SkyFleet {
       this.stopFx(S);
       if (S.holder) w.scene.remove(S.holder);
     }
-    for (const H of this.homing) w.scene.remove(H.c.holder);
-    for (const c of this.flying) this.land(c);
+    for (const H of this.homing) H.c.holder.removeFromParent();
+    // the shuttle waves are disposed first and took their crafts out already: none goes back to the scene
+    for (const c of this.flying) this.land(c, false);
+    this.air?.removeFromParent();
     this.ships.length = 0;
     this.homing.length = 0;
   }

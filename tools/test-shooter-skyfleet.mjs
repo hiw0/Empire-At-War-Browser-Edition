@@ -25,6 +25,7 @@ const { loadModel } = await import('../public/js/model.js');
 const { AnimState } = await import('../public/js/ala.js');
 const { LandWorld } = await import('../public/js/game/land.js');
 const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
+const { LandInstances, viewTest } = await import('../public/js/game/landinstances.js');
 const { SkyFleet, SKY, shipChoices, orbitShips, hangarOf, descentPath, climbPath, landStart, descentTime } = await import(
   '../public/js/game/skyfleet.js'
 );
@@ -224,6 +225,15 @@ assert(Math.abs(end.length() / LS.vel.length() - 1) < 0.05, 'at the LAND animati
   const [a, b] = S.ships;
   assert(a.x < 300 - 1000 && b.x > 2700 + 1000, 'each past its own home, outwards from the map centre');
   assert(a.z >= SKY.alt && b.z >= SKY.alt, 'high over the battlefield');
+  assert.deepEqual(
+    S.rec().map(r => r[1]),
+    ['Star_Destroyer', 'Calamari_Cruiser'],
+    "the 'sky' event names each ship's type even before its model is in"
+  );
+  assert(
+    !a.ready && S.descentFor({ side: 0, o: { x: 500, y: 1500 }, face: 0 }) >= SKY.min,
+    'the first wave flies even while the ship loads'
+  );
   await new Promise(r => setTimeout(r, 0));
   for (let i = 0; i < 100 && !(a.ready && b.ready); i++) await new Promise(r => setTimeout(r, 20));
   assert(a.ready && b.ready && a.type.name === 'Star_Destroyer' && b.type.name === 'Calamari_Cruiser', 'their models load');
@@ -256,6 +266,23 @@ assert(Math.abs(end.length() / LS.vel.length() - 1) < 0.05, 'at the LAND animati
   const hang = S.hangarAt(a);
   assert(mid().distanceTo(hang) < 1, 'waiting at the hangar');
   assert(craft.sky.base.equals(base), 'its landing place is kept');
+  assert(holder.parent === S.air && S.air.parent === scene, 'flying from a group of its own, not as a unit');
+  // the unit batches cull a unit by its landing pad: looking up at the ship, the pad is out of view, the craft is not
+  const B = new LandInstances(scene, { compileAsync: async () => {} }, cam),
+    unit = { holder, inst: L.inst, x: base.x, y: base.y, z: base.z };
+  let culled = false,
+    checked = 0,
+    lastMesh = null;
+  L.inst.root.traverse(o => {
+    if (o.isMesh) lastMesh = o;
+  });
+  // a mesh the batches took while the craft rested on its pad is given back when it lifts off
+  lastMesh._taken = true;
+  lastMesh.layers.set(1);
+  scene.remove(holder);
+  scene.add(holder);
+  S.lift(craft);
+  assert(!lastMesh._taken && lastMesh.layers.isEnabled(0), 'meshes the batches had taken are drawn again');
   let last = null,
     jump = 0,
     seen = false;
@@ -266,11 +293,37 @@ assert(Math.abs(end.length() / LS.vel.length() - 1) < 0.05, 'at the LAND animati
     if (craft.hold > 0 && craft.hold <= d0) {
       seen ||= L.inst.root.visible;
       const p = mid();
+      // the player stands past the pad towards the ship and looks up at the craft: the pad is behind him
+      const flat = Math.hypot(p.x - base.x, p.y - base.y) || 1;
+      cam.position.set(base.x + ((p.x - base.x) / flat) * 500, base.y + ((p.y - base.y) / flat) * 500, base.z + 20);
+      cam.up.set(0, 0, 1);
+      cam.lookAt(p);
+      cam.updateMatrixWorld();
+      cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+      const see = viewTest(cam);
+      if (p.z > base.z + 600 && !see(unit, 40)) {
+        B.collect([unit], { x: base.x, y: base.y, r: 1e6, see }, [], cam.position);
+        culled ||= !holder.visible || !L.inst.root.visible || !lastMesh.layers.isEnabled(0);
+        B.restore();
+        checked++;
+      }
       if (last) jump = Math.max(jump, p.distanceTo(last));
       last = p;
     }
   }
   assert(seen, 'visible on the way down');
+  assert(checked > 10 && !culled, 'not culled by its landing pad being out of view: ' + checked);
+  {
+    // what it was before: a unit holder in the scene with its pad out of view is hidden by the batches
+    const plain = new THREE.Group(),
+      see = viewTest(cam);
+    plain.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial()));
+    scene.add(plain);
+    B.collect([{ ...unit, holder: plain }], { x: base.x, y: base.y, r: 1e6, see }, [], cam.position);
+    assert(!plain.visible, 'a unit holder at the same pad is culled');
+    B.restore();
+    scene.remove(plain);
+  }
   assert(last.distanceTo(landAt) < 40, 'arriving where the LAND animation starts: ' + last.distanceTo(landAt));
   assert(jump < 80, 'a smooth flight, no jumps: ' + jump);
   S.drive(step);
@@ -278,6 +331,9 @@ assert(Math.abs(end.length() / LS.vel.length() - 1) < 0.05, 'at the LAND animati
     holder.position.equals(base) && holder.scale.x === L.scale && L.inst.root.visible && craft.sky.done,
     'then it rests where LAND starts from'
   );
+  assert(holder.parent === scene, 'a unit in the scene again');
+  cam.position.set(1500, 1500, 60);
+  cam.lookAt(1500, 1600, 60);
   assert(mid().distanceTo(landAt) < 0.5, 'the LAND animation starts from exactly there');
 
   // the camera trick: drawn nearer, the same picture, within the fog
@@ -292,18 +348,152 @@ assert(Math.abs(end.length() / LS.vel.length() - 1) < 0.05, 'at the LAND animati
   );
   assert(Math.abs(a.holder.scale.x / a.scale - drawn.length() / dir.length()) < 1e-6, 'scaled about the eye, so it looks the same');
 
-  // after TAKEOFF it climbs back up and is removed at the hangar
-  const off = { ...craft, off: L.off, stage: 'leave', anim: new AnimState(L.inst, L.off, {}) };
-  off.anim.seek(1);
-  scene.remove(holder);
-  assert(S.goHome(off), 'it flies home');
-  assert(holder.parent === scene, 'back in the scene for its climb');
-  for (let i = 0; i < 30 * 9 && holder.parent; i++) S.drive(step);
-  assert(!holder.parent, 'and is gone once inside its ship');
+  // a cinematic camera draws the frame without Shooter.frame: the ships are placed about that camera instead
+  {
+    const cine = new THREE.PerspectiveCamera(50, 1, 5, 40000);
+    cine.position.set(800, 400, 900);
+    S.driven = false;
+    S.after(step, cine);
+    const dir = new THREE.Vector3(a.px, a.py, a.pz).sub(cine.position),
+      drawn = a.holder.position.clone().sub(cine.position);
+    assert(dir.clone().normalize().dot(drawn.clone().normalize()) > 0.99999, 'drawn on the cinematic camera line of sight');
+    assert(Math.abs(a.holder.scale.x / a.scale - drawn.length() / dir.length()) < 1e-6, 'and scaled about that eye');
+  }
+
+  // the host: once TAKEOFF ends and land.js takes the craft out, drive sees it and flies it back up into its ship
+  {
+    sh.waves.flights.clear();
+    const t = {
+      ...craft,
+      craft: { gone: false, dead: false, health: 100 },
+      stage: 'leave',
+      anim: new AnimState(L.inst, L.off, {}),
+      off: L.off
+    };
+    t.sky = craft.sky;
+    S.track.add(t);
+    t.anim.step(1e4);
+    scene.remove(holder);
+    t.craft.gone = true;
+    t.craft.dead = true;
+    S.drive(step);
+    assert(S.homing.length === 1 && holder.parent === S.air, 'it flies home');
+    for (let i = 0; i < 30 * 9 && holder.parent; i++) S.drive(step);
+    assert(!holder.parent && !S.homing.length, 'and is gone once inside its ship');
+    // a craft that never came down from the ship does not go up into it
+    assert(!S.goHome({ ...t, sky: false }), 'no flight down, no flight home');
+  }
+
+  // no LAND animation: nothing to fly, the descent is given back so troops land when they did before
+  {
+    const t = { holder: new THREE.Group(), inst: L.inst, anim: null, heading, side: 0, stage: 'land', hold: d0 + 2 },
+      F = { t, descent: d0, side: 0 };
+    sh.waves.flights.set(2, F);
+    S.drive(step);
+    assert(t.sky === false && Math.abs(t.hold - 2) < 1e-9 && F.descent === 0, 'hold back to the plain wait: ' + t.hold);
+    sh.waves.flights.clear();
+  }
+  const hostRec = S.rec();
   S.dispose();
-  assert(!a.holder.parent, 'dispose removes the ships');
+  assert(!a.holder.parent && !S.air.parent, 'dispose removes the ships');
+
+  // A client: its own 'Shuttle deploys' setting is off (it only matters on a host), and its prepare in the
+  // constructor ran before it knew it was a client. The host's 'sky' event still gives it the host's ships, and a
+  // real 'shut' event is flown the same way: hidden in the ship, down to the LAND start, LAND, and back up.
+  {
+    const n = 151,
+      terrain = { size: n, heights: new Float32Array(n * n).fill(25) },
+      sc = new THREE.Scene(),
+      cw = {
+        time: 1,
+        n,
+        points: [],
+        terrain,
+        scene: sc,
+        ally: (x, y) => x === y,
+        teamColorFor: () => null,
+        landingCraft: name => LandWorld.prototype.landingCraft.call({}, name)
+      };
+    const csh = {
+      world: cw,
+      cfg: { shuttle: false },
+      benchN: 0,
+      game: { factions: ['EMPIRE', 'REBEL'], map: {}, setup: {}, paused: false, speed: 1 },
+      home: () => null,
+      hq: () => null,
+      points: () => []
+    };
+    csh.waves = new ShuttleWaves(csh);
+    csh.sky = new SkyFleet(csh);
+    csh.sky.prepare();
+    assert(!csh.sky.types.length, 'before it is known to be a client, nothing is prepared');
+    csh.netClient = true;
+    csh.sky.netFleet(hostRec);
+    assert.deepEqual(
+      csh.sky.ships.map(x => x.list[0].name),
+      ['Star_Destroyer', 'Calamari_Cruiser'],
+      "the client shows the host's ship types"
+    );
+    const C = csh.sky.ships[0];
+    assert.equal(C.x, hostRec[0][2], "at the host's spot");
+    const D2 = 6;
+    await csh.waves.visual(['shut', 7, 0, 'Imperial_Armor_Group', 1500, 1200, heading, D2 + 2, 12, D2]);
+    const V = csh.waves.visuals.get(7);
+    assert(V && V.ready && V.descent === D2, 'the visual carries its descent');
+    const vbase = V.holder.position.clone();
+    // the ship may still be loading: the craft waits for it instead of giving up its flight
+    csh.sky.drive(step);
+    if (!C.ready) assert.equal(V.sky, undefined, 'still waiting for its ship, not given up');
+    for (let i = 0; i < 200 && !C.ready; i++) await new Promise(r => setTimeout(r, 20));
+    assert(C.ready, 'the client ship loads');
+    const ccam = new THREE.PerspectiveCamera(70, 1, 5, 40000);
+    ccam.position.set(1500, 1500, 80);
+    const vmid = () => {
+      V.holder.updateMatrixWorld(true);
+      const o = new THREE.Vector3();
+      for (const bn of V.inst.bones) o.add(new THREE.Vector3().setFromMatrixPosition(bn.matrixWorld));
+      return o.multiplyScalar(1 / V.inst.bones.length);
+    };
+    let hidden = false,
+      down = false,
+      prev = null,
+      vjump = 0,
+      landedAt = null;
+    let homed = false;
+    for (let i = 0; i < 30 * 60 && !(V.gone && !csh.sky.homing.length); i++) {
+      cw.time += step;
+      csh.waves.stepVisuals(step);
+      csh.sky.plan();
+      csh.sky.settle();
+      csh.sky.drive(step);
+      if (V.stage === 'land' && V.hold > D2) hidden ||= V.inst.root.visible === false && V.sky;
+      if (V.stage === 'land' && V.hold > 0 && V.hold < D2) {
+        down ||= V.inst.root.visible && V.holder.parent === csh.sky.air;
+        const p = vmid();
+        if (prev) vjump = Math.max(vjump, p.distanceTo(prev));
+        prev = p;
+      }
+      if (V.stage !== 'land' && !landedAt) landedAt = V.holder.position.clone();
+      homed ||= V.gone && csh.sky.homing.length === 1 && V.holder.parent === csh.sky.air;
+      csh.sky.after(step, ccam);
+    }
+    assert(hidden, 'the client craft waits hidden inside its ship');
+    assert(down && vjump < 80, 'then flies down smoothly: ' + vjump);
+    assert(landedAt && landedAt.equals(vbase), 'and lands at its pad, from where its LAND animation plays');
+    assert(homed && V.gone && !V.holder.parent && !csh.sky.homing.length, 'after TAKEOFF it flew back up and is gone');
+    // a client with the sky turned off when the host's layout came still gets it once turned on
+    const late = { ...csh, cfg: { shuttle: true, sky: false } };
+    late.sky = new SkyFleet(late);
+    late.sky.netFleet(hostRec);
+    assert(!late.sky.ships.length, 'off: no ships');
+    late.cfg.sky = true;
+    late.sky.plan();
+    assert.equal(late.sky.ships.length, 2, 'turned on: the host layout');
+    late.sky.dispose();
+    csh.sky.dispose();
+  }
 }
 console.log(
-  'PASS: skyfleet - ship choice per faction and from orbit, hangar bones, descent path to the LAND start, hold accounting, flight, camera scaling, climb home'
+  'PASS: skyfleet - ship choice per faction and from orbit, hangar bones, descent path to the LAND start, hold accounting, flight, batch culling, camera scaling, cinematic camera, climb home, no-LAND fallback, client net path'
 );
 process.exit(0);

@@ -4055,6 +4055,7 @@ export class Shooter {
       this.warnLow();
     }
     this.waves.stepVisuals(dt);
+    this.sky.plan();
     this.sky.settle();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
@@ -7128,7 +7129,8 @@ export class Shooter {
   }
 
   frame(real, cam) {
-    // crafts flying from the capital ships are moved before the camera (a rider's bay follows one), drawn after it
+    // crafts flying from the capital ships are moved before the camera (a rider's bay follows one); landgame draws
+    // them and the ships once the frame's camera is final (sky.after)
     this.sky.drive(real);
     if (this.state === 'command' && this.ov?.on) this.ov.frame(real, cam);
     else {
@@ -7136,7 +7138,6 @@ export class Shooter {
       this.frameCore(real, cam);
     }
     this.ov?.after(cam);
-    this.sky.view(cam);
   }
 
   frameCore(real, cam) {
