@@ -6628,7 +6628,7 @@ export class LandWorld {
         continue;
       }
       seen = true;
-      if (this.shooter && !this.shooter.footGun(u, t, dt)) continue;
+      if (this.shooter && !this.shooter.footGun(u, t, dt, g)) continue;
       this.burst(u, t, g, dt);
     }
     if (face !== null && !seen && this.headTurns(u)) {
@@ -6676,6 +6676,14 @@ export class LandWorld {
     if (w.hp && !D && walking && (!foe || (team && team.path.length)) && !(u.still ??= u.type.bool('Is_Stationary_When_Attacking'))) {
       if (foe && this.time >= sq.advance) this.advance(sq);
       this.moveFire(u, w, foe, reach, dt);
+      return false;
+    }
+    // a Battlefront bot keeps walking while it shoots at a foe ahead of it, instead of halting for every shot
+    const mt = this.shooter && !D && walking ? this.shooter.walkTarget(u, w, reach) : null;
+    if (mt) {
+      if (!(this.clearShooting() && this.shotBlocked(u, mt, w)) && (w.modes === undefined || modeAllows(w.modes, sq.abilities)))
+        this.burst(u, mt, w, dt);
+      else w.left = 0;
       return false;
     }
     let t = null;

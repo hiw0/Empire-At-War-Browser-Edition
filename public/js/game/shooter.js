@@ -15,6 +15,7 @@ import { simRandom } from './simrandom.js';
 import { settlePose } from './posecache.js';
 import { MOD } from './combatmods.js';
 import { categoryOf, CAT } from './projflight.js';
+import { setOf } from './priorities.js';
 import { weaponFireSound } from './weaponswap.js';
 import { pressed, held, keysOf, keyName } from './keybinds.js';
 import { canGarrison, putInside, ungarrison } from './landbase.js';
@@ -139,10 +140,14 @@ const REACH = 1600,
   SEP = { gap: 1.7, min: 11, speed: 20 },
   COVER = { health: 0.55, hurt: 2, ring: [35, 60, 90], hold: [3, 5.5] },
   SKILL = {
-    easy: { strafe: 0.1, cover: 0.3, aim: 1.5, react: [0.45, 0.8] },
-    normal: { strafe: 0.2, cover: 0.6, aim: 1, react: [0.25, 0.6] },
-    hard: { strafe: 0.3, cover: 0.85, aim: 0.7, react: [0.18, 0.4] }
+    easy: { strafe: 0.1, cover: 0.3, aim: 1.5, react: [0.45, 0.8], move: 2 },
+    normal: { strafe: 0.2, cover: 0.6, aim: 1, react: [0.25, 0.6], move: 1.4 },
+    hard: { strafe: 0.3, cover: 0.85, aim: 0.7, react: [0.18, 0.4], move: 1 }
   },
+  MOVE_FIRE = { cone: 1.25, lean: 0.45, near: 0.5 },
+  SHUNNED = 10,
+  CAPTURE_IN = 0.8,
+  OBJECTIVE = { alarm: 15, threat: 0.6 },
   TEAM = { size: 4, join: 450, tick: 2, bound: 260, swap: 4, slot: 24, follow: 45, hop: [40, 75], guard: 350, look: 300, reroute: 80, routeAge: 12, offRoute: 140 },
   SUPP = { near: 26, add: 0.3, decay: 2.5, cover: 0.55, aim: 2 },
   ACC = { base: 0.012, tSpeed: 60, own: 40, settle: 0.35, settleT: 2.5 },
@@ -1553,6 +1558,7 @@ export class Shooter {
   giveUp(T) {
     const now = this.world.time;
     if (T.post) (T.avoid ||= new Map()).set(T.post, now + STALL.avoid);
+    if (T.role === 'hunt' && T.prey) (T.avoid ||= new Map()).set(T.prey, now + STALL.avoid);
     if (T.role === 'push') T.pushFoe = now + STALL.avoid;
     const live = T.mates.filter(m => !m.dead && m !== T.lead);
     if (live.length) T.lead = live[Math.floor(Math.random() * live.length)];
@@ -1671,7 +1677,9 @@ export class Shooter {
       }
       st.next = now + HOP.every[0] + Math.random() * (HOP.every[1] - HOP.every[0]);
       if (Math.random() >= K.strafe) continue;
-      const side = Math.atan2(t.y - u.y, t.x - u.x) + (Math.random() < 0.5 ? 1 : -1) * Math.PI / 2,
+      // a bot that shoots on the move sidesteps a little forward, keeping a foe that is not close in its arc of fire
+      const lean = this.walkGun(u, u.weapon) && Math.hypot(t.x - u.x, t.y - u.y) > u.range * MOVE_FIRE.near ? MOVE_FIRE.lean : 0,
+        side = Math.atan2(t.y - u.y, t.x - u.x) + (Math.random() < 0.5 ? 1 : -1) * (Math.PI / 2 - lean),
         r = HOP.min + Math.random() * (HOP.max - HOP.min),
         x = u.x + Math.cos(side) * r,
         y = u.y + Math.sin(side) * r;
@@ -1926,9 +1934,10 @@ export class Shooter {
     return !q || (q !== this.rideQ && q !== this.gunQ);
   }
 
-  footGun(u, t, dt) {
+  footGun(u, t, dt, g = null) {
     if (!u.foot || u.weapon || u.pilot || u.direct || u === this.body) return true;
-    if ((u.v || 0) > 2) return false;
+    // on the move the walk owns the heading: shoot only at a foe already ahead
+    if ((u.v || 0) > 2) return this.movesFiring(u, t, g);
     let rel = Math.atan2(t.y - u.y, t.x - u.x) - u.heading;
     rel = Math.atan2(Math.sin(rel), Math.cos(rel));
     const step = (u.stopTurn || u.turn || 3) * dt;
@@ -1941,11 +1950,38 @@ export class Shooter {
     return u.foot && !u.weapon && this.world.time - (u.gunAt ?? -99) < GUN_POSE.hold;
   }
 
+  // A lone bot with a plain blaster shoots while it walks, at a foe ahead of it: the walk sets the body's heading,
+  // so a foe off to the side or behind still waits for a halt. Rockets, lobbed and melee weapons and units that
+  // must stand to attack stay stationary. aimError prices the move.
+  movesFiring(u, t, wp) {
+    if (!t || t.dead || t.x === undefined || t.spot || !this.walkGun(u, wp)) return false;
+    let rel = Math.atan2(t.y - u.y, t.x - u.x) - u.heading;
+    rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+    return Math.abs(rel) <= MOVE_FIRE.cone;
+  }
+
+  walkGun(u, wp) {
+    if (!soldier(u) || u.pilot || !wp || !wp.proj || !this.aiShooter(u) || !this.isBot(u.squad) || this.meleeOf(u)) return false;
+    const c = categoryOf(wp.proj);
+    return (
+      (c === CAT.DEFAULT || c === CAT.LASER) && !u.needsDeploy && !(u.type && (u.still ??= u.type.bool('Is_Stationary_When_Attacking')))
+    );
+  }
+
+  // the bot's own target, when it may shoot at it without stopping its walk (see LandWorld.fight)
+  walkTarget(u, wp, reach) {
+    const w = this.world,
+      t = u.target;
+    if (!t || t.dead || t.inside || !w.targetEnemy(u, t) || !this.movesFiring(u, t, wp)) return null;
+    const d = Math.hypot(t.x - u.x, t.y - u.y);
+    return d <= reach + w.edgeOf(t) && !(u.minRange > 0 && d < u.minRange) ? t : null;
+  }
+
   ready(u, t, wp) {
     if (u.foot && !u.pilot && u.once === 'attack' && this.world.time < u.onceEnd && !(wp && wp.left > 0) && this.meleeOf(u)) return false;
     if (!soldier(u) || !t || !this.aiShooter(u)) return true;
     if (this.rocketsLeft(u) <= 0) return false;
-    if ((u.v || 0) > 2 || (t.x !== undefined && !t.spot && !this.sees(u, t))) return false;
+    if (((u.v || 0) > 2 && !this.movesFiring(u, t, wp)) || (t.x !== undefined && !t.spot && !this.sees(u, t))) return false;
     const now = this.world.time;
     let a = this.aimOf.get(u);
     if (!a) this.aimOf.set(u, (a = { t: null, since: 0, at: 0 }));
@@ -1973,13 +2009,16 @@ export class Shooter {
       on = a && a.t === t ? now - a.since : soldier(u) ? 0 : ACC.settleT * 0.6,
       ts = Math.hypot(t.mvx || 0, t.mvy || 0),
       os = Math.hypot(u.mvx || 0, u.mvy || 0),
+      K = this.skill(u.side),
+      // a soldier shooting on the move scatters by his tier; vehicles keep the plain speed term
+      move = soldier(u) ? K.move : 1,
       far = 0.6 + 0.8 * Math.min(1.5, dist / Math.max(60, u.range || dist)),
       ang =
         ACC.base *
-        this.skill(u.side).aim *
+        K.aim *
         far *
         (1 + ts / ACC.tSpeed) *
-        (1 + os / ACC.own) *
+        (1 + (os / ACC.own) * move) *
         (1 + SUPP.aim * this.suppressed(u)) *
         Math.max(ACC.settle, 1 - on / ACC.settleT),
       r = dist * ang * Math.sqrt(Math.random()),
@@ -2086,6 +2125,9 @@ export class Shooter {
       bases = this.points(side),
       fromBase = p => bases.reduce((m, b) => Math.min(m, Math.hypot(b.x - p.x, b.y - p.y)), Infinity),
       G = TEAM.guard,
+      now = w.time,
+      alarm = (this.alarm ||= new Map()),
+      strength = teams.reduce((n, T) => n + T.mates.length, 0),
       asks = [];
     for (const p of w.points) {
       if (p.locked) continue;
@@ -2096,8 +2138,16 @@ export class Shooter {
       for (const e of foes) if (Math.abs(e.x - p.x) < G && Math.abs(e.y - p.y) < G && Math.hypot(e.x - p.x, e.y - p.y) < G) threat++;
       const want = Math.min(3, 1 + Math.floor(threat / 4));
       if (own) {
-        if (taking || threat) asks.push({ p, role: 'defend', want, score: value * 2 + threat * 0.2 + (taking ? 1 : 0) });
-      } else asks.push({ p, role: 'attack', want, score: value - fromBase(p) / 1500 });
+        // a raised alarm stays up for a while, so defenders do not turn back each time a foe steps over the guard line
+        let A = alarm.get(p);
+        if (!A) alarm.set(p, (A = []));
+        if (taking || threat) A[side] = now + OBJECTIVE.alarm;
+        if (taking || threat || A[side] > now) asks.push({ p, role: 'defend', want, score: value * 2 + threat * 0.2 + (taking ? 1 : 0) });
+      } else {
+        // the more foes guard a point for the side's own bots, the lower it ranks, so teams try a softer one first
+        const odds = Math.min(1, threat / Math.max(1, strength));
+        asks.push({ p, role: 'attack', want, score: value - fromBase(p) / 1500 - odds * OBJECTIVE.threat });
+      }
     }
     asks.sort((a, b) => b.score - a.score);
     const free = new Set(teams),
@@ -2113,19 +2163,15 @@ export class Shooter {
         }
       }
       if (hunter) {
-        let prey = hunter.prey && !hunter.prey.dead && armor.includes(hunter.prey) ? hunter.prey : null;
-        if (!prey) {
-          let bd = Infinity;
-          for (const e of armor) {
-            const d = Math.hypot(e.x - hunter.lead.x, e.y - hunter.lead.y);
-            if (d < bd) {
-              bd = d;
-              prey = e;
-            }
-          }
+        // the old prey is kept while it is still armour the team may walk to and shoot (its anti-air mate may be dead)
+        const old = hunter.prey,
+          air = hunter.mates.some(m => !m.dead && this.hitsAir(m));
+        let prey = old && !old.dead && armor.includes(old) && this.canGo(hunter, old) && (air || !old.flies) ? old : null;
+        if (!prey) prey = this.preyFor(hunter, armor);
+        if (prey) {
+          this.task(hunter, 'hunt', null, prey);
+          free.delete(hunter);
         }
-        this.task(hunter, 'hunt', null, prey);
-        free.delete(hunter);
       }
     }
     for (const A of asks)
@@ -2169,6 +2215,23 @@ export class Shooter {
     }
   }
 
+  // The nearest armour the team can shoot and walk to. Prey it gave up on, or found no way to, is left alone for a
+  // while (T.avoid), so the team does not pick the same unreachable vehicle again every 2 s.
+  preyFor(T, armor) {
+    const w = this.world,
+      L = T.lead,
+      air = T.mates.some(m => !m.dead && this.hitsAir(m)),
+      need = (L.need & ~3) | 1,
+      list = [];
+    for (const e of armor) if (this.canGo(T, e) && (air || !e.flies)) list.push([Math.hypot(e.x - L.x, e.y - L.y), e]);
+    list.sort((a, b) => a[0] - b[0]);
+    for (const [, e] of list) {
+      if (e.flies || !w.reaches || w.reaches(L.x, L.y, e.x, e.y, need)) return e;
+      (T.avoid ||= new Map()).set(e, w.time + STALL.avoid);
+    }
+    return null;
+  }
+
   task(T, role, p, prey) {
     if (T.role === role && T.post === p && T.prey === prey) return;
     T.role = role;
@@ -2188,6 +2251,9 @@ export class Shooter {
       const a = Math.random() * Math.PI * 2,
         r = Math.random() * (p.radius || 100) * 0.5;
       T.spot = w.nearestOpen(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r, (T.lead.need & ~3) | 1) || { x: p.x, y: p.y };
+      // an open cell pushed out of the capture ring is no place to take or hold the point from
+      if (Math.hypot(T.spot.x - p.x, T.spot.y - p.y) > (p.radius || 100) * CAPTURE_IN)
+        T.spot = w.nearestOpen(p.x, p.y, (T.lead.need & ~3) | 1) || { x: p.x, y: p.y };
     }
     return T.spot;
   }
@@ -2293,10 +2359,19 @@ export class Shooter {
       }
       const goal = this.goalOf(T);
       if (!goal) continue;
-      const hold = T.post ? (T.post.radius || 100) * 0.6 : 60,
+      const P = T.post,
+        hold = P ? (P.radius || 100) * 0.6 : 60,
         dist = Math.hypot(goal.x - L.x, goal.y - L.y),
         dest = this.destOf(L),
-        there = dist <= hold && !dest;
+        ring = P ? (P.radius || 100) * CAPTURE_IN : 0,
+        // near the spot is not enough to take or hold a point: the lead has to stand well inside its capture ring,
+        // unless no open cell lies that deep (the spot itself is outside), when the spot has to do
+        inside =
+          !P ||
+          (T.role !== 'attack' && T.role !== 'defend') ||
+          Math.hypot(P.x - L.x, P.y - L.y) <= ring ||
+          Math.hypot(P.x - goal.x, P.y - goal.y) > ring,
+        there = dist <= hold && !dest && inside;
       if (there || Math.hypot(L.x - T.sx, L.y - T.sy) > STALL.moved) {
         T.sx = L.x;
         T.sy = L.y;
@@ -2450,7 +2525,7 @@ export class Shooter {
       anti = this.antiArmor(u),
       near = [];
     for (const e of w.foesNear(u.x, u.y, V)) {
-      if (e.dead || e.inside || e.side < 0 || e.cloaked || !w.enemy(u, e) || !w.targetEnemy(u, e)) continue;
+      if (e.dead || e.inside || e.side < 0 || e.cloaked || !w.enemy(u, e) || !w.targetEnemy(u, e) || !this.worth(u, e)) continue;
       const d = Math.hypot(e.x - u.x, e.y - u.y);
       if (d <= V) near.push([d, e]);
     }
@@ -2464,6 +2539,9 @@ export class Shooter {
       if (e === st.attacker && now - (st.attackedAt || -99) < 4) s -= 0.6;
       if (e.structure) s += 0.4;
       if (anti) s += soldier(e) ? 0.25 : e.structure ? 0 : -0.8;
+      // a foe the Targeting_Priority set rules out is a last choice, as in LandWorld.pickFoe, unless it is the one
+      // shooting at the bot: troopers avoid turrets and buildings but still answer one that fires on them
+      if (this.shunned(u, e) && !(e === st.attacker && now - (st.attackedAt || -99) < 4)) s += SHUNNED;
       return s;
     };
     for (let i = 0; i < near.length && i < 8; i++) {
@@ -2477,7 +2555,16 @@ export class Shooter {
       }
     }
     const a = st.attacker;
-    if (a && !a.dead && !a.inside && a !== best && !(a === st.skip && now < st.skipUntil) && now - (st.attackedAt || -99) < 4 && w.enemy(u, a)) {
+    if (
+      a &&
+      !a.dead &&
+      !a.inside &&
+      a !== best &&
+      !(a === st.skip && now < st.skipUntil) &&
+      now - (st.attackedAt || -99) < 4 &&
+      w.enemy(u, a) &&
+      this.worth(u, a)
+    ) {
       const d = Math.hypot(a.x - u.x, a.y - u.y);
       if (d <= V * 1.5) {
         const s = score(a, d, this.sees(u, a));
@@ -2507,7 +2594,8 @@ export class Shooter {
         st.skip = best;
         st.skipUntil = now + STALL.skip;
       } else st.chaseTo = o;
-    } else if (d <= R * 0.9 && sees && u.path.length && !(sq.clearGo > now)) {
+    } else if (d <= R * 0.9 && sees && u.path.length && !(sq.clearGo > now) && !this.movesFiring(u, best, u.weapon)) {
+      // a long march halts for a foe in range, except for a bot that can shoot this one on the move (see movesFiring)
       const end = this.destOf(u),
         chase = st.chaseTo && end && Math.hypot(end.x - st.chaseTo.x, end.y - st.chaseTo.y) < 30;
       if (end && !chase && Math.hypot(end.x - u.x, end.y - u.y) > CALM.stop) {
@@ -2518,12 +2606,32 @@ export class Shooter {
     return true;
   }
 
+  // A foe a bot may pick at all: not an aircraft its gun cannot reach and not a unit running off the field, the same
+  // rules LandWorld.pickFoe keeps for the RTS units.
+  worth(u, e) {
+    return !e.retreating && !(e.flies && !this.hitsAir(u));
+  }
+
+  // a foe the bot's Targeting_Priority set excludes (for most troopers every turret and building): kept, but last
+  shunned(u, e) {
+    const set = u.type ? setOf(u) : null;
+    return !!set && this.world.priorityFor(set, e) < 0;
+  }
+
+  // the anti-air test of LandWorld.pickFoe, sharing its cache on the unit
+  hitsAir(u) {
+    return (u.antiAir ??= !!(
+      u.flies ||
+      (u.ranks ? u.ranks.AIR < 9999 : /ANTIAIR/i.test(u.type.str('CategoryMask').replace(/\s/g, '')) || /ANTI_AIR/i.test(u.type.name))
+    ));
+  }
+
   nearestFoe(u) {
     const w = this.world;
     let best = null,
       bd = Infinity;
     for (const e of w.units) {
-      if (e.dead || e.inside || e.side < 0 || e.structure || !w.enemy(u, e)) continue;
+      if (e.dead || e.inside || e.side < 0 || e.structure || !w.enemy(u, e) || !this.worth(u, e)) continue;
       const d = Math.hypot(e.x - u.x, e.y - u.y);
       if (d < bd) {
         bd = d;
