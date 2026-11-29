@@ -81,7 +81,8 @@ import {
   getSave,
   deleteSave,
   downloadSave,
-  importSaveFile
+  importSaveFile,
+  shooterNoSave
 } from './game/savegame.js';
 import { watchForResume, pendingResume, forgetResume } from './game/resume.js';
 import { restoreBattleScripts, SCRIPTS_LOST_WARNING } from './game/tacticalsave.js';
@@ -2692,6 +2693,10 @@ async function boot() {
     const g = window.game;
     if (!g || g.over) {
       saveStatus('There is no battle in progress to save.', 'bad');
+      return;
+    }
+    if (shooterNoSave(g)) {
+      saveStatus(shooterNoSave(g), 'bad');
       return;
     }
     try {

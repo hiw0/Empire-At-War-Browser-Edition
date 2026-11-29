@@ -139,6 +139,9 @@ export class Overlord {
       const m = q.members[0];
       if (m === sh.body || m.remote || q === sh.rideQ) continue;
       const d = dest.get(q.id) || (Number.isFinite(+cmd.x) ? { x: +cmd.x, y: +cmd.y } : null);
+      // A soldier walking to a seat drops that claim, which would otherwise keep
+      // ordering him back to the vehicle over the command.
+      for (const u of q.members) sh.unclaim(u);
       q.held = { at: w.time, kind: cmd.c, x: d ? d.x : m.x, y: d ? d.y : m.y };
       q.noAI = true;
       for (const u of q.members) {
@@ -562,6 +565,7 @@ export class Overlord {
       hero = heroic(body.type);
     this.unhold(q);
     if (ride) this.unhold(ride);
+    sh.unclaim(body);
     q.noAI = true;
     q.selectable = false;
     q.foe = null;
