@@ -67,13 +67,15 @@ const REACH = 1600,
   ALLY_TAGS = { range: 700, size: 4.5, min: 2.2 },
   RECOIL = 0.09,
   // Hit, kill and headshot sounds: an event a mod can define first, then a short stock GUI click.
-  // The GUI clicks are mixed quiet for menus, so boost lifts them over gunfire; gap (ms) merges a grenade's many hits into one.
+  // The GUI clicks are mixed quiet for menus, so boost lifts them over gunfire; gap (ms) merges a grenade's many hits into one,
+  // and beat (ms, about the hit marker's length) spaces out the hits of damage that ticks every step.
   FEEL_SFX = {
     hit: ['SHOOTER_HIT_SFX', 'GUI_HIGHLIGHT_MOUSE_OVER'],
     kill: ['SHOOTER_KILL_SFX', 'GUI_COMMON_DIALOG_BUTTON_HILIGHT'],
     head: ['SHOOTER_HEADSHOT_SFX', 'GUI_TEXT_SFX'],
     boost: { hit: 2.5, kill: 2, head: 1.2 },
-    gap: 50
+    gap: 50,
+    beat: 140
   },
   FP_TILT = { min: -0.1, max: 0.45 },
   FIX = { yaw: 0.9, pitch: 0.8 },
@@ -567,7 +569,9 @@ export class Shooter {
     this.hitUntil = 0;
     this.feelAt = 0;
     this.feelRank = 0;
+    this.hitAt = -Infinity;
     this.headOn = null;
+    this.castBy = null;
     this.killUntil = 0;
     this.hooked = false;
     this.dom();
@@ -910,7 +914,7 @@ export class Shooter {
     const walkSwing = !!(sw && go && sw.clip);
     this.twist.swing = walkSwing ? sw : null;
     this.twist.overlay = walkSwing || (!mel && ((go && (shooting || aiming)) || fp) && !(go && has('FIRE_MOVE')) && has('ATTACKIDLE'));
-    if (walkSwing) kind = P.run && has('MOVE') ? 'move' : has('WALKMOVE') ? 'WALKMOVE' : 'move';
+    if (walkSwing) kind = P.sprinting && has('MOVE') ? 'move' : has('WALKMOVE') ? 'WALKMOVE' : 'move';
     else if (sw) {
       kind = 'attack';
       this.holdSwing(u, sw);
@@ -3772,7 +3776,7 @@ export class Shooter {
       Nn?.session?.send(0, { k: 'sh-ab', n, x: tgt?.x, y: tgt?.y, t: tu || 0 });
       return;
     }
-    const why = w.useAbility(sq, def.kind, tgt);
+    const why = this.castAs(this.body, (q, k, t) => w.useAbility(q, k, t), sq, def.kind, tgt);
     if (typeof why === 'string' && why) this.flash(why);
   }
 
@@ -3812,9 +3816,15 @@ export class Shooter {
   hitFeel(kind) {
     const now = performance.now(),
       rank = kind === 'head' ? 3 : kind === 'kill' ? 2 : 1;
-    if (rank === 1) this.hitUntil = now + 120;
-    else this.killUntil = now + 900;
+    if (rank === 1) {
+      // A flamethrower, Drain Life or Force Crush hurts every step: one marker and tick per beat, not a re-pop every frame.
+      if (now - this.hitAt < FEEL_SFX.beat) return;
+      this.hitAt = now;
+      this.hitUntil = now + 120;
+    } else this.killUntil = now + 900;
+    // The gold marker belongs to the headshot kill alone; a plain kill after it shows red.
     if (rank === 3) this.headUntil = now + 900;
+    else if (rank === 2) this.headUntil = 0;
     // One sound per volley: a grenade hitting five troopers ticks once, and a kill still beats a hit.
     if (now < this.feelAt && rank <= this.feelRank) return;
     this.feelAt = now + FEEL_SFX.gap;
@@ -3902,16 +3912,20 @@ export class Shooter {
           this.hurtSeen(u, from);
           if (!u.dead && from) this.react(u, from.inside && from.inside.x !== undefined && !from.gunner ? from.inside : from);
         }
-        const hp0 = u.health,
+        // by: who dealt it for scoring and feedback; most Force abilities pass no source, castAs knows the caster.
+        const by = from || this.castBy,
+          hp0 = u.health,
           sh0 = u.shield || 0,
-          foe = amount > 0 && !!from && this.mine(from) && u.side >= 0 && !w.ally(u.side, this.me),
+          foe = amount > 0 && !!by && this.mine(by) && u.side >= 0 && !w.ally(u.side, this.me),
           mineHit = foe && !u.structure,
-          peerHit = amount > 0 && from?.remote && u.side >= 0 && !w.ally(u.side, from.side) && !u.structure ? from.remote.peer : null;
+          peerFoe = amount > 0 && by?.remote && u.side >= 0 && !w.ally(u.side, by.side) ? by.remote.peer : null,
+          peerHit = u.structure ? null : peerFoe;
         const r = hurt.call(w, u, amount, from, how, shot),
           lost = Math.max(0, hp0 + sh0 - Math.max(0, u.health) - (u.shield || 0));
         // Pain and markers follow what the hit really took (after armour, FOOT_TAKEN and shields), so a rejected hit shows nothing.
         if (lost > 0 && (u === this.body || (this.rideQ && u.squad === this.rideQ))) this.hurtMe(lost / Math.max(1, u.maxHealth));
         if (foe && lost > 0 && !u.dead) this.hitFeel('hit');
+        if (peerFoe !== null && lost > 0 && !u.dead) this.peerHitFeel(peerFoe);
         if (mineHit) this.dealt.set(u, (this.dealt.get(u) || 0) + Math.max(0, hp0 - Math.max(0, u.health)));
         if (peerHit !== null) {
           let D = this.peerDealt.get(u);
@@ -3923,15 +3937,15 @@ export class Shooter {
         if (u.dead && !this.counted.has(u)) {
           this.counted.add(u);
           if (u.side >= 0 && !w.ally(u.side, this.me)) {
-            if (from && this.mine(from)) this.creditKill(u, head);
+            if (by && this.mine(by)) this.creditKill(u, head);
             else if (!u.structure && (this.dealt.get(u) || 0) > 0) this.creditAssist(u, this.dealt.get(u));
           }
-          this.peerCredit(u, from, head);
+          this.peerCredit(u, by, head);
           if (u.side >= 0) this.losses[u.side] = (this.losses[u.side] || 0) + 1;
           if (this.tickets && u.side >= 0 && u.side < this.tickets.length && !u.structure)
             this.spend(u.side, u.foot ? TICKETS.foot : TICKETS.vehicle, this.conquest?.ready ? u : null);
-          if (from && this.mine(from) && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
-          if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native) this.logKill(from, u);
+          if (by && this.mine(by) && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
+          if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native) this.logKill(by, u);
           this.wrecked(u);
           if (u.structure && !u.squad?.craft) this.rocksDirty = true;
         }
@@ -5748,8 +5762,37 @@ export class Shooter {
       if (!hit || hit.dead) return;
       tgt = { unit: hit };
     }
-    const why = w.useAbility(sq, def.kind, tgt);
+    const why = this.castAs(u, (q, k, t) => w.useAbility(q, k, t), sq, def.kind, tgt);
     if (typeof why === 'string' && why) this.game.shooterNet?.session?.send(peer, { k: 'sh-why', t: why.slice(0, 80) });
+  }
+
+  // Most Force abilities hurt with no source (Lightning, Crush, Push, Drain Life, Saber Throw...), so the hurt wrapper
+  // could not tell that the player or a peer cast them. Run the cast, and every effect it leaves ticking, with castBy
+  // set to the caster. Only the Battlefront scoring and feedback read it; the world still sees no source.
+  castAs(by, fn, a, b, c) {
+    const E = this.world.effects,
+      n0 = E ? E.length : 0,
+      was = this.castBy;
+    this.castBy = by;
+    try {
+      return fn(a, b, c);
+    } finally {
+      this.castBy = was;
+      for (let i = n0; E && i < E.length; i++) {
+        const tick = E[i];
+        E[i] = dt => this.castAs(by, tick, dt);
+      }
+    }
+  }
+
+  // A peer's world does no damage, so the host confirms each hit it really dealt (one per beat, like the local marker).
+  peerHitFeel(peer) {
+    const N = this.game.shooterNet,
+      now = performance.now(),
+      M = (this.peerFeelAt ||= new Map());
+    if (!N || now - (M.get(peer) ?? -Infinity) < FEEL_SFX.beat) return;
+    M.set(peer, now);
+    N.credit(peer, { c: 'hit' });
   }
 
   peerCredit(u, from, head) {
@@ -5778,7 +5821,8 @@ export class Shooter {
       if (m.car) this.stats.vehicles++;
       this.hitFeel(m.head && m.inf ? 'head' : 'kill');
       this.popup(`${m.head && m.inf ? 'HEADSHOT' : 'KILL'} +${pts}`, 'kill');
-    } else if (m.c === 'assist') {
+    } else if (m.c === 'hit') this.hitFeel('hit');
+    else if (m.c === 'assist') {
       this.assists++;
       this.matchScore += pts;
       this.popup(`ASSIST +${pts}`, 'assist');
@@ -6149,6 +6193,18 @@ export class Shooter {
     this.pitch = Math.min(1.35, p0 + k);
     this.kickDebt += this.pitch - p0;
     this.yaw = wrap(this.yaw + (Math.random() - 0.5) * k * KICK.yaw);
+  }
+
+  // This frame's move input for pilotStep on foot. Only a real sprint (the flag the last pilotStep set) stands the player up.
+  footInput(f, s, run) {
+    const P = this.P;
+    P.f = f;
+    P.s = s;
+    P.run = run;
+    if (P.sprinting) this.crouched = false;
+    P.crouch = this.crouched;
+    P.yaw = this.yaw;
+    P.zoom = this.zoom;
   }
 
   // The player's own pitch input. Pulling down while recoil is still owed pays that much of it,
@@ -6990,12 +7046,8 @@ export class Shooter {
     this.nearMiss(s);
     this.shotLanded(s);
     this.flashAt(s);
-    const b = this.body;
-    // The host marks hits from the hurt wrapper, which sees every damage source; a client's
-    // world does no damage, so its own bolts and swings are marked here when they land.
-    if (!b || !this.netClient || !s.struck || s.struck.side < 0 || !this.world.enemy(b, s.struck)) return;
-    if (!this.mine(s.from)) return;
-    this.hitFeel('hit');
+    // Hit markers come from the hurt wrapper, which sees every damage source and only real damage;
+    // a client gets them from the host (netCredit 'hit'), so a deflected or blocked bolt marks nothing there either.
   }
 
   owns(e) {
@@ -7280,15 +7332,7 @@ export class Shooter {
         if (P.dodge && !A.barrel) A.barrel = { t: 0, dir: s < 0 ? -1 : 1 };
       }
       P.dodge = false;
-    } else {
-      P.f = f;
-      P.s = s;
-      P.run = held(k, 'SHOOTER_SPRINT') || M.run;
-      if (P.sprinting) this.crouched = false;
-      P.crouch = this.crouched;
-      P.yaw = this.yaw;
-      P.zoom = this.zoom;
-    }
+    } else this.footInput(f, s, held(k, 'SHOOTER_SPRINT') || M.run);
     const cy = Math.cos(this.yaw),
       sy = Math.sin(this.yaw),
       cp = Math.cos(this.pitch),

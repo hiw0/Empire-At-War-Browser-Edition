@@ -22,6 +22,7 @@ const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
 const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter } = await import('../public/js/game/shooter.js');
+const { landAbilities, tickAbilities } = await import('../public/js/game/landabilities.js');
 
 const trooper = db.type('Stormtrooper') || db.type('Imperial_Stormtrooper'),
   rebel = db.type('Rebel_Trooper') || trooper,
@@ -178,6 +179,7 @@ assert(sh.hooked && world.hurt !== LandWorld.prototype.hurt, 'the hurt wrapper i
 const fresh = () => {
   played.length = synth.length = pops.length = 0;
   sh.hitUntil = sh.killUntil = sh.headUntil = sh.feelAt = sh.feelRank = 0;
+  sh.hitAt = -Infinity;
 };
 const now = () => performance.now();
 const hitEv = ['SHOOTER_HIT_SFX', 'GUI_HIGHLIGHT_MOUSE_OVER'].find(n => db.sfx.has(n)),
@@ -246,6 +248,11 @@ world.shotEnds({ ...head, x: 14 }, last);
 assert(last.dead && sh.stats.heads === 1 && pops.at(-1).startsWith('HEADSHOT'), 'a killing head hit is a HEADSHOT');
 assert(sh.headUntil > now() && sh.killUntil > now(), 'with the headshot marker');
 assert.deepEqual(played, [killEv, headEv], 'the headshot plays the kill click plus the headshot click');
+// A plain kill right after it is red again: the gold marker belongs to the headshot alone.
+const next = unit(rebel, 15, 1);
+next.health = 1;
+world.shotEnds({ ...head, x: 15, z: 2 }, next);
+assert(next.dead && sh.killUntil > now() && !(sh.headUntil > now()), 'a body-shot kill after a headshot shows the kill marker, not gold');
 
 // A remote peer's killing headshot is credited as one on the host.
 const credits = [];
@@ -260,21 +267,106 @@ assert.deepEqual(
   [[7, 'kill', 1]],
   "the peer's headshot kill goes out as a headshot"
 );
+// A peer's world does no damage: the host confirms the hits it really dealt, one per beat.
+const peerFoe = unit(rebel, 18, 1, 400);
+credits.length = 0;
+world.shotEnds({ from: peerBody, w: { proj: me.weapon.proj }, damage: 2, x: 18, y: 0, z: 2 }, peerFoe);
+world.shotEnds({ from: peerBody, w: { proj: me.weapon.proj }, damage: 2, x: 18, y: 0, z: 2 }, peerFoe);
+peerFoe.invulnUntil = 99;
+sh.peerFeelAt.clear();
+world.shotEnds({ from: peerBody, w: { proj: me.weapon.proj }, damage: 2, x: 18, y: 0, z: 2 }, peerFoe);
+peerFoe.invulnUntil = 0;
+assert.deepEqual(
+  credits.map(([p, m]) => [p, m.c]),
+  [[7, 'hit']],
+  "a peer's landed bolts are confirmed once per beat, and a rejected one not at all"
+);
 sh.game.shooterNet = null;
 
-// Abilities hurt directly, with no shot: still a hit.
+// Damage that ticks every step (a flamethrower slice): one marker and one tick per beat, not one per frame.
+const burnt = unit(rebel, 30, 1, 400);
 fresh();
-world.hurt(tough.dead ? unit(rebel, 30, 1) : tough, 5, me, '', null);
-assert(sh.hitUntil > now() && played.includes(hitEv), 'ability damage shows the hit marker too');
+world.hurt(burnt, 0.5, me, '', null);
+const firstMark = sh.hitUntil;
+for (let i = 0; i < 20; i++) world.hurt(burnt, 0.5, me, '', null);
+assert(firstMark > now() && sh.hitUntil === firstMark, 'the marker is not re-armed (and re-popped) every frame');
+assert.deepEqual(played, [hitEv], 'and the hit click plays once: ' + played);
+sh.hitAt -= 200;
+sh.feelAt = 0;
+world.hurt(burnt, 0.5, me, '', null);
+assert(sh.hitUntil > firstMark && played.length === 2, 'the next beat marks again');
+burnt.health = 0.2;
+world.hurt(burnt, 0.5, me, '', null);
+assert(burnt.dead && sh.killUntil > now() && played.at(-1) === killEv, 'and the burn that kills always shows the kill');
 
-// Clients do no damage: their own bolt landing on a foe is marked from impact(); the host's impact() leaves it to the hurt wrapper.
+// Abilities: Vader's Force Push and Force Crush hurt with no source; the caster is known from castAs.
+const vaderType = db.type('Darth_Vader');
+assert(vaderType, 'Darth_Vader is in the game data');
+const defs = landAbilities(vaderType);
+assert(defs.some(d => d.kind === 'FORCE_WHIRLWIND') && defs.some(d => d.kind === 'FORCE_TELEKINESIS'));
+Object.assign(world, {
+  effects: [],
+  beams: [],
+  pings: [],
+  squads: [],
+  campaign: null,
+  marketOf: () => null,
+  combatFactor: () => 1,
+  cast: () => {},
+  stop: () => {}
+});
+const vader = unit(vaderType, 1000, 0, 2000),
+  vq = vader.squad;
+vader.abilityKinds = new Set(defs.map(d => d.kind));
+Object.assign(vq, {
+  side: 0,
+  abilities: defs.map(def => ({ def, cooldown: 0, active: false, left: 0 })),
+  abilityState(k) {
+    return this.abilities.find(st => st.def.kind === k) || null;
+  }
+});
+const why = [];
+sh.flash = t => why.push(t);
+sh.body = vader;
+const pushed = [unit(rebel, 1020, 1), unit(rebel, 990, 1)];
+fresh();
+const kills0 = sh.kills;
+sh.ability(defs.findIndex(d => d.kind === 'FORCE_WHIRLWIND'));
+assert(!why.length && world.effects.length, 'Force Push is cast: ' + why);
+assert(!sh.castBy, 'castBy holds only while the cast runs');
+for (let i = 0; i < 4; i++) tickAbilities(world, 0.4);
+assert(
+  pushed.every(u => u.dead),
+  'Force Push killed the troopers in reach'
+);
+assert(
+  sh.kills === kills0 + 2 && sh.killUntil > now() && played.includes(killEv),
+  'and they are credited to the player with the kill marker and click'
+);
+const crushed = unit(tank, 1100, 1, 400);
+crushed.foot = false;
+crushed.kind = 'VEHICLE';
+sh.aimHit = crushed;
+fresh();
+sh.ability(defs.findIndex(d => d.kind === 'FORCE_TELEKINESIS'));
+assert(!why.length, 'Force Crush is cast: ' + why);
+tickAbilities(world, 0.25);
+assert(crushed.health < 400 && !crushed.dead, 'Force Crush hurts the tank');
+assert(sh.hitUntil > now() && played.includes(hitEv), 'with the hit marker and click');
+for (let i = 0; i < 60 && !crushed.dead; i++) tickAbilities(world, 0.25);
+assert(crushed.dead && sh.killUntil > now() && played.at(-1) === killEv, 'and the crush that kills it is a kill');
+assert.equal(played.filter(n => n === hitEv).length, 1, 'its ticks within one beat click once: ' + played);
+sh.body = me;
+sh.aimHit = null;
+
+// Clients do no damage and impact() marks nothing (a deflected bolt still lands there); the host confirms hits.
 fresh();
 const target = unit(rebel, 40, 1);
-sh.impact({ from: me, struck: target });
-assert(!(sh.hitUntil > now()), 'the host does not mark from impact()');
 sh.netClient = true;
 sh.impact({ from: me, struck: target });
-assert(sh.hitUntil > now() && played.includes(hitEv), 'a client marks its own landed bolt');
+assert(!(sh.hitUntil > now()) && !played.length, 'a client does not mark a bolt the host has not confirmed');
+sh.netCredit({ c: 'hit' });
+assert(sh.hitUntil > now() && played.includes(hitEv), "a client marks the host's hit confirmation");
 fresh();
 sh.netCredit({ c: 'kill', pts: 100, inf: 1, head: 1 });
 assert(sh.headUntil > now() && played.includes(headEv), 'a client headshot credit shows the headshot marker and sound');
@@ -357,12 +449,22 @@ assert.equal(step({ run: false, f: 1, s: 0, zoom: false }), false, 'walking is n
 sh.walkable = () => false;
 assert.equal(step({ run: true, f: 1 }), false, 'running into a wall is no sprint');
 sh.walkable = () => true;
+// Un-crouch: only a real sprint stands the player up, not backpedalling with sprint held.
+sh.yaw = 0;
+sh.crouched = true;
+step({ run: true, f: -1, s: 0, crouch: true });
+sh.footInput(-1, 0, true);
+assert(sh.crouched && P.crouch, 'backpedalling with sprint held stays crouched');
+step({ run: true, f: 1, s: 0, crouch: true });
+sh.footInput(1, 0, true);
+assert(!sh.crouched && !P.crouch, 'a real sprint stands up');
+step({ crouch: false });
 step({ run: true, f: 0, s: 1 }, 90);
 const strafeSpread = sh.spread;
 step({ run: true, f: 1, s: 0 }, 90);
 assert(sh.spread > strafeSpread * 1.5, 'only the real sprint widens the spread: ' + strafeSpread + ' vs ' + sh.spread);
 
 console.log(
-  'PASS: shooter feel - hit/kill/headshot markers and sounds for melee, splash and abilities, client marks, pain flash scaling, recoil compensation, sprint flag'
+  'PASS: shooter feel - hit/kill/headshot markers and sounds for melee, splash and abilities, host-confirmed client marks, pain flash scaling, recoil compensation, sprint flag'
 );
 process.exit(0);
