@@ -195,6 +195,7 @@ export class ShooterNet {
     sh.remotes.delete(peer);
     if (u.dead) return;
     u.remote = null;
+    sh.unrapid(u);
     if (u.squad) u.squad.noAI = false;
   }
 

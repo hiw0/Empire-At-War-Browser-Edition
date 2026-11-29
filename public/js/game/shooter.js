@@ -762,6 +762,11 @@ export class Shooter {
 
   shotFired(s) {
     const u = s.from;
+    // Rapid fire trades damage for rate on the gun's own bolts only, so grenades, abilities and auras are untouched.
+    if (u && u.rapid && s.w === u.weapon) {
+      s.damage *= RAPID.damage;
+      s.mult = (s.mult ?? 1) * RAPID.damage;
+    }
     if (!u || u.dead || s.w !== u.weapon || !this.antiArmor(u) || !this.aiShooter(u)) return;
     const left = Math.max(0, this.rocketsLeft(u) - 1);
     this.ammoOf.set(u, left);
@@ -2626,7 +2631,7 @@ export class Shooter {
           sx = ex + dx * k,
           sy = ey + dy * k;
         if (!this.solidAt(sx, sy, ez + (tz - ez) * k)) continue;
-        if (Math.hypot(sx - ex, sy - ey) > fr && Math.hypot(sx - tx, sy - ty) > tr) return false;
+        if (Math.hypot(sx - ex, sy - ey) > fr && !(Math.hypot(sx - tx, sy - ty) <= tr && this.pastCover(e, sx, sy, dx, dy))) return false;
       }
     }
     if (w.time >= this.blockersAt) {
@@ -4437,7 +4442,7 @@ export class Shooter {
     if (![...out.values()].some(c => c.foot && !c.hero))
       for (const q of w.squads) {
         const m = q.members[0];
-        if (q.side !== side || !m || !m.foot || !(m.speed > 0) || this.isDummy(m.type) || inCategory(m.type, 'STRUCTURE') || inCategory(m.type, 'HERO') || out.has(m.type.name)) continue;
+        if (q.side !== side || !m || !m.foot || !(m.speed > 0) || this.isDummy(m.type) || inCategory(m.type, 'STRUCTURE') || inCategory(m.type, 'HERO') || m.type.bool('Is_Named_Hero') || out.has(m.type.name)) continue;
         out.set(m.type.name, { company: q.type, unit: m.type, units: [m.type], foot: true, cost: 0 });
       }
     return [...out.values()];
@@ -4507,7 +4512,8 @@ export class Shooter {
     }
     const opts = this.options[s] || [],
       feet = opts.filter(c => c.foot && !c.hero && (!c.gid || c.spare > 0)),
-      cars = opts.filter(c => !c.foot),
+      // A hero card is the one hero already on the field, not a vehicle to build: rolled as one it spawned a free copy.
+      cars = opts.filter(c => !c.foot && !c.hero),
       pts = this.points(s);
     this.noFootClass[s] = !feet.length;
     if (!feet.length || !pts.length) return false;
@@ -5077,11 +5083,13 @@ export class Shooter {
     return i < R.w && j < R.w ? R.a[j * R.w + i] : -Infinity;
   }
 
-  rockCut(s, x0, y0, z0, x1, y1, z1) {
+  // hit is the unit this step's bolt meets, so a shot at a bare aim spot (the player's) is judged like a bot's shot
+  // at its target.
+  rockCut(s, x0, y0, z0, x1, y1, z1, hit = null) {
     if (!this.rocks) return -1;
     const f0 = s.from,
       f = f0 && f0.inside && f0.inside.x !== undefined ? f0.inside : f0 && f0 === this.body && this.post ? this.post : f0,
-      t = s.target && s.target.x !== undefined && !s.target.spot ? s.target : null,
+      t = s.target && s.target.x !== undefined && !s.target.spot ? s.target : hit && hit.x !== undefined ? hit : null,
       fr = f ? (f.hitRadius || 0) + 6 : 0,
       tr = t ? (t.hitRadius || 0) * 1.2 + 6 : 0,
       d = Math.hypot(x1 - x0, y1 - y0),
@@ -5091,10 +5099,29 @@ export class Shooter {
         x = x0 + (x1 - x0) * k,
         y = y0 + (y1 - y0) * k;
       if (f && Math.abs(x - f.x) < fr && Math.abs(y - f.y) < fr && Math.hypot(x - f.x, y - f.y) < fr) continue;
-      if (t && Math.abs(x - t.x) < tr && Math.abs(y - t.y) < tr && Math.hypot(x - t.x, y - t.y) < tr) continue;
+      if (
+        t &&
+        Math.abs(x - t.x) < tr &&
+        Math.abs(y - t.y) < tr &&
+        Math.hypot(x - t.x, y - t.y) < tr &&
+        this.pastCover(t, x, y, x1 - x0, y1 - y0)
+      )
+        continue;
       if (this.solidAt(x, y, z0 + (z1 - z0) * k)) return k;
     }
     return -1;
+  }
+
+  // Rock near the target is ignored only behind it along the shot, inside its body or in its own cell (or anywhere
+  // near a structure, which is rasterised into the rocks itself), so a barricade in front covers bots and the player
+  // alike.
+  pastCover(t, x, y, dx, dy) {
+    const ox = x - t.x,
+      oy = y - t.y,
+      r = t.hitRadius || 0;
+    if (t.structure || ox * dx + oy * dy >= 0 || ox * ox + oy * oy < r * r) return true;
+    const C = this.rocks.cell;
+    return Math.floor(x / C) === Math.floor(t.x / C) && Math.floor(y / C) === Math.floor(t.y / C);
   }
 
   padLayer() {
@@ -5536,10 +5563,9 @@ export class Shooter {
     q.foe = null;
     u.path.length = 0;
     u.target = null;
-    if (!hero) {
-    }
     u.remote = { peer, s: [], kind: '', hero };
-    if (!hero) this.rapid(u);
+    // Heroes too, as in single player: the client fires its copy at the rapid rate, so the host must cut the damage.
+    this.rapid(u);
     this.remotes.set(peer, u);
     return u;
   }
@@ -6124,7 +6150,13 @@ export class Shooter {
     if (cat === CAT.ROCKET || cat === CAT.MPTL_ROCKET || cat === CAT.MISSILE || cat === CAT.GRENADE) return;
     u.rapid = true;
     w.addCombatMod(u, MOD.FIRE_RATE, MOD_KEY + 7, 'shooter-rapid', RAPID.rate - 1);
-    w.addCombatMod(u, MOD.DAMAGE, MOD_KEY + 7, 'shooter-rapid', RAPID.damage - 1);
+  }
+
+  // A body handed back to the AI (a hero a peer let go) fights at its normal rate again.
+  unrapid(u) {
+    if (!u || !u.rapid) return;
+    u.rapid = false;
+    this.world.dropCombatMod(u, 'shooter-rapid');
   }
 
   canFire() {

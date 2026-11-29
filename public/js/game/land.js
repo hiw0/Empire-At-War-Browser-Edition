@@ -6378,7 +6378,7 @@ export class LandWorld {
       }
       let rock = false;
       if (this.shooter && !s.ground) {
-        const rt = this.shooter.rockCut(s, x0, y0, z0, s.x, s.y, s.z);
+        const rt = this.shooter.rockCut(s, x0, y0, z0, s.x, s.y, s.z, hit);
         if (rt >= 0 && (!hit || rt < ht)) {
           hit = null;
           ht = rt;
