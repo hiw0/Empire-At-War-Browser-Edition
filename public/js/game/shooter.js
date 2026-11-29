@@ -37,10 +37,13 @@ const REACH = 1600,
   RESPAWN = 5,
   DEATH_CAM = 3,
   CREW_REACH = 500,
-  // A crew claim gives up after time + pace * (distance / speed) seconds, or when the soldier has not got gain
-  // closer for stall seconds; he is then not asked to crew that vehicle again for skip seconds. Only the nearest
-  // tries candidates are checked for a way there, as each check is a path search.
+  // A crew claim gives up after time + pace * (distance / speed) seconds, or when the soldier has neither got gain
+  // closer nor walked gain anywhere (a detour round a cliff) for stall seconds; he is then not asked to crew that
+  // vehicle again for skip seconds. Only the nearest tries candidates are checked for a way there, as each check
+  // is a path search.
   CREW_CLAIM = { time: 20, pace: 2.5, stall: 10, gain: 10, skip: 30, tries: 3 },
+  // Seconds after which a player deploy still waiting on its spawn no longer blocks the next one.
+  DEPLOY_STALE = 30,
   FOV = 70,
   ZOOM_FOV = 32,
   MOD_KEY = 917001,
@@ -393,6 +396,8 @@ export class Shooter {
     this.from = null;
     // Our own spawns in flight, which trim() leaves alone (a count: they overlap).
     this.spawning = 0;
+    // Spawner-class spawns in flight, during which that guard is lifted (spawnClassRaw).
+    this.guardLifts = 0;
     // The player's deploy in flight, so a second click cannot start another one.
     this.deploying = null;
     this.crewed = new Set();
@@ -640,8 +645,7 @@ export class Shooter {
     let L = this.dummyOf.get(b.t);
     if (!L) this.dummyOf.set(b.t, (L = new Map()));
     L.set(m.type, (L.get(m.type) || 0) + 1);
-    const now = this.world.time;
-    this.pendingDummies = this.pendingDummies.filter(p => now < p.until);
+    this.expireDummies();
     const p = this.pendingDummies.find(p => p.take && p.by === b.by);
     if (p) {
       const take = p.take;
@@ -649,6 +653,20 @@ export class Shooter {
       this.kept.add(q);
       take(q);
     }
+  }
+
+  // A spawner deploy that waited too long gets null. Every expired entry is
+  // answered before it is dropped: one dropped unanswered leaves its deploy
+  // waiting for good, and the player could never deploy again.
+  expireDummies() {
+    const now = this.world.time;
+    for (const p of this.pendingDummies)
+      if (p.take && now >= p.until) {
+        const take = p.take;
+        p.take = null;
+        take(null);
+      }
+    this.pendingDummies = this.pendingDummies.filter(p => now < p.until);
   }
 
   realTypes(t) {
@@ -675,7 +693,7 @@ export class Shooter {
   trim(q) {
     const w = this.world,
       m = q.members[0];
-    if (this.spawning > 0 || this.kept.has(q) || !m || q.side < 0 || q.side === w.wild || q.native || q.structure || m.structure || !(m.speed > 0)) return false;
+    if ((this.spawning > 0 && !this.guardLifts) || this.kept.has(q) || !m || q.side < 0 || q.side === w.wild || q.native || q.structure || m.structure || !(m.speed > 0)) return false;
     if (inCategory(m.type, 'HERO') || m.type.bool('Is_Named_Hero')) return false;
     if (m.foot) {
       const queued = this.noFootClass[q.side] ? 0 : this.respawns[q.side]?.length || 0;
@@ -1124,7 +1142,9 @@ export class Shooter {
       const t = this.crewType(q.side);
       if (!t) continue;
       n++;
-      const sq = await this.guarded(() => w.spawn(t.name, v.x, v.y, v.heading, q.side));
+      // Kept as well as guarded: a spawner deploy lifts the guard while its own spawn
+      // is in flight, and a trimmed crewman would leave this vehicle empty for good.
+      const sq = await this.guarded(() => this.spawnKept(t.name, v.x, v.y, v.heading, q.side));
       const u = sq && sq.members[0];
       if (!u || v.dead || q.crew.in) {
         if (u) this.trimNow(sq);
@@ -1149,12 +1169,20 @@ export class Shooter {
   // One player deploy at a time. A second click or an Enter repeat while the
   // first still waits on its spawn would otherwise possess a second body too.
   async deployWait(make) {
-    const tok = (this.deploying = {});
+    const tok = (this.deploying = { at: this.world.time });
     try {
       return await this.guarded(make);
     } finally {
       if (this.deploying === tok) this.deploying = null;
     }
+  }
+
+  // A deploy whose spawn never settles must not lock the player out for the rest
+  // of the match. Should its body still turn up later, the state check after the
+  // wait finds the player alive and discards it.
+  deployBusy() {
+    const D = this.deploying;
+    return !!D && this.world.time < D.at + DEPLOY_STALE;
   }
 
   trimNow(q) {
@@ -3921,38 +3949,7 @@ export class Shooter {
         w.burst(b0, this.spot, wp, dt);
       }
     }
-    for (const q of this.crewed) {
-      const C = q.crew;
-      if (q.dead || !q.members.length) {
-        const lightV = this.light(this.lastOf.get(q));
-        for (const c of [C.in, C.gunner]) {
-          if (!c || c === this.body || c.dead) continue;
-          if (lightV) {
-            c.inside = undefined;
-            c.holder.visible = true;
-            w.hurt(c, 1e9, null);
-          } else this.eject(c, q, true);
-        }
-        C.gunner = null;
-        this.release(q);
-        this.release(q, true);
-        this.crewed.delete(q);
-        continue;
-      }
-      if (q.members[0]) this.lastOf.set(q, q.members[0]);
-      if (C.gunner && C.gunner.dead) C.gunner = null;
-      this.claimStep(q, true);
-      if (C.in) {
-        if (C.in.dead) {
-          C.in = null;
-          q.noAI = true;
-        }
-        // A driver claim left over once someone else got in.
-        this.release(q);
-        continue;
-      }
-      this.claimStep(q, false);
-    }
+    this.crewTick();
     if (this.tickets && w.time >= this.bleedAt) {
       this.bleedAt = w.time + TICKETS.bleed;
       this.bleed();
@@ -4006,12 +4003,7 @@ export class Shooter {
       this.respawnBots();
     }
     this.takeLandedHero();
-    for (const p of this.pendingDummies)
-      if (p.take && w.time >= p.until) {
-        const take = p.take;
-        p.take = null;
-        take(null);
-      }
+    this.expireDummies();
     this.waves.step();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
@@ -4064,6 +4056,44 @@ export class Shooter {
     this.drawTickets();
   }
 
+  // Each frame on the host: crews of destroyed vehicles get out or die with them,
+  // and every claim on a seat moves on or ends (claimStep, release).
+  crewTick() {
+    const w = this.world;
+    for (const q of this.crewed) {
+      const C = q.crew;
+      if (q.dead || !q.members.length) {
+        const lightV = this.light(this.lastOf.get(q));
+        for (const c of [C.in, C.gunner]) {
+          if (!c || c === this.body || c.dead) continue;
+          if (lightV) {
+            c.inside = undefined;
+            c.holder.visible = true;
+            w.hurt(c, 1e9, null);
+          } else this.eject(c, q, true);
+        }
+        C.gunner = null;
+        this.release(q);
+        this.release(q, true);
+        this.crewed.delete(q);
+        continue;
+      }
+      if (q.members[0]) this.lastOf.set(q, q.members[0]);
+      if (C.gunner && C.gunner.dead) C.gunner = null;
+      this.claimStep(q, true);
+      if (C.in) {
+        if (C.in.dead) {
+          C.in = null;
+          q.noAI = true;
+        }
+        // A driver claim left over once someone else got in.
+        this.release(q);
+        continue;
+      }
+      this.claimStep(q, false);
+    }
+  }
+
   claimCrews() {
     const w = this.world;
     for (const q of this.crewed) {
@@ -4076,7 +4106,7 @@ export class Shooter {
       for (const s of w.squads) {
         const m = s.members[0];
         if (s.side !== q.side || s.members.length !== 1 || !m || m.dead || m.inside || m.pilot || m.remote || !soldier(m)) continue;
-        if (s.noAI || s.entering || s.arriving || m.claimed || inCategory(m.type, 'HERO') || m.type.bool('Is_Named_Hero')) continue;
+        if (s.noAI || s.entering || s.arriving || m.crewClaim || inCategory(m.type, 'HERO') || m.type.bool('Is_Named_Hero')) continue;
         if (C.skip && w.time < (C.skip.get(m) ?? -1)) continue;
         // Soldiers in a firefight stay in it rather than walk off through it.
         const st = this.bots.get(m);
@@ -4104,12 +4134,20 @@ export class Shooter {
       v = q.members[0],
       d = Math.hypot(m.x - v.x, m.y - v.y);
     this.release(q, gun);
-    if (m.claimed) this.release(m.claimed.q, m.claimed.gun);
+    this.unclaim(m);
     if (gun) q.crew.gunClaim = m;
     else q.crew.claim = m;
     const until = w.time + CREW_CLAIM.time + (CREW_CLAIM.pace * d) / Math.max(10, m.speed || 0);
-    m.claimed = { q, gun, best: d, at: w.time, order: 0, until };
+    // crewClaim, not claimed: Unit.claimed already marks captured structures.
+    m.crewClaim = { q, gun, best: d, x: m.x, y: m.y, at: w.time, order: 0, until };
     m.squad.noAI = true;
+  }
+
+  // Ends whatever crew claim soldier m holds, for anything about to run him
+  // another way: a seat, the player, a peer or a commander's order.
+  unclaim(m) {
+    const K = m && m.crewClaim;
+    if (K) this.release(K.q, K.gun);
   }
 
   // Ends q's driver claim, or its gunner claim with gun. The soldier gets his AI
@@ -4121,20 +4159,20 @@ export class Shooter {
     if (!m) return null;
     if (gun) C.gunClaim = null;
     else C.claim = null;
-    if (m.claimed && m.claimed.q === q && m.claimed.gun === gun) m.claimed = null;
+    if (m.crewClaim && m.crewClaim.q === q && m.crewClaim.gun === gun) m.crewClaim = null;
     if (!m.dead && !m.inside && !m.pilot && !m.remote && m !== this.body) m.squad.noAI = false;
     if (failed) (C.skip ||= new WeakMap()).set(m, this.world.time + CREW_CLAIM.skip);
     return m;
   }
 
   // Walks a claimed soldier to his vehicle and puts him in, or drops the claim
-  // once he cannot get there: dead, taken, out of time or not getting closer.
+  // once he cannot get there: dead, taken, out of time or not getting anywhere.
   claimStep(q, gun) {
     const w = this.world,
       C = q.crew,
       c = gun ? C.gunClaim : C.claim,
       v = q.members[0],
-      K = c && c.claimed;
+      K = c && c.crewClaim;
     if (!c) return;
     if (!v || c.dead || c.inside || c.pilot || c.remote || (gun && C.gunner) || !K || K.q !== q) {
       this.release(q, gun);
@@ -4146,8 +4184,15 @@ export class Shooter {
       else this.board(c, q);
       return;
     }
+    // Getting closer is progress, and so is walking on at all: a path round a
+    // cliff or a river can lead away from the vehicle for a while.
     if (d < K.best - CREW_CLAIM.gain) {
       K.best = d;
+      K.at = w.time;
+    }
+    if (Math.hypot(c.x - K.x, c.y - K.y) >= CREW_CLAIM.gain) {
+      K.x = c.x;
+      K.y = c.y;
       K.at = w.time;
     }
     if (w.time >= K.until || w.time - K.at >= CREW_CLAIM.stall) {
@@ -4169,7 +4214,7 @@ export class Shooter {
     u.path.length = 0;
     u.target = null;
     u.holder.visible = false;
-    if (u.claimed) this.release(u.claimed.q, u.claimed.gun);
+    this.unclaim(u);
     if (q.crew) {
       q.crew.in = u;
       this.release(q);
@@ -4184,7 +4229,7 @@ export class Shooter {
     u.path.length = 0;
     u.target = null;
     u.holder.visible = false;
-    if (u.claimed) this.release(u.claimed.q, u.claimed.gun);
+    this.unclaim(u);
     q.crew.gunner = u;
     this.release(q, true);
   }
@@ -5382,7 +5427,7 @@ export class Shooter {
     const w = this.world,
       c = this.pick,
       p = this.from;
-    if (!c || this.deploying || this.state === 'alive') return;
+    if (!c || this.deployBusy() || this.state === 'alive') return;
     if (w.time < this.readyAt) return;
     const heroic = !!(c.hero || c.heroSpawn);
     if (heroic && !this.heroUnlocked()) return;
@@ -5474,14 +5519,14 @@ export class Shooter {
       });
     // Kept, so a side at its soldier cap does not trim the spawner before its
     // script has made the soldiers this deploy waits for. Our own guard is
-    // lifted meanwhile and put back by the same amount, as others may come and go.
-    const was = this.spawning || 0;
-    this.spawning = 0;
+    // lifted meanwhile, as a count of its own: the guard count stays as it is
+    // while other spawns of ours start and end, and comes back with the last lift.
+    this.guardLifts = (this.guardLifts || 0) + 1;
     let dq;
     try {
       dq = this.single(await this.spawnKept(c.unit.name, o.x, o.y, face, side));
     } finally {
-      this.spawning += was;
+      this.guardLifts--;
     }
     entry.by = dq;
     this.pendingDummies.push(entry);
@@ -5493,7 +5538,7 @@ export class Shooter {
 
   async netDeploy(c, p, hero = false) {
     const N = this.game.shooterNet;
-    if (!N || this.deploying) return;
+    if (!N || this.deployBusy()) return;
     const u = await this.deployWait(() => N.requestDeploy(c.company.name, p.x, p.y));
     if (!u || u.dead || this.state === 'alive') {
       if (!u) this.flash('Could not deploy');
@@ -5507,7 +5552,7 @@ export class Shooter {
     const N = this.game.shooterNet,
       v = c.vehicle.members[0],
       foot = this.classes().find(x => !x.hero && !x.heroSpawn && !x.vehicle);
-    if (!N || !v || (!foot && !this.conquest) || this.deploying) return;
+    if (!N || !v || (!foot && !this.conquest) || this.deployBusy()) return;
     const u = await this.deployWait(() => N.requestDeploy(foot ? foot.company.name : '', v.x, v.y, N.ids.get(v)));
     if (!u || u.dead || this.state === 'alive') {
       if (!u) this.flash('Could not deploy');
@@ -5929,6 +5974,7 @@ export class Shooter {
     // A body the player still holds would go on following the input as a ghost
     // next to the new one, so it goes back to the AI first.
     const was = this.body;
+    this.unclaim(u);
     if (was && was !== u && !was.dead && was.pilot === this.P) {
       if (this.seated()) this.leave(false);
       this.untwist();
@@ -6407,7 +6453,7 @@ export class Shooter {
     const w = this.world,
       c = this.pick,
       p = this.from;
-    if (!c || !c.heroSpawn || !p || this.netClient || this.deploying || !this.heroUnlocked()) return;
+    if (!c || !c.heroSpawn || !p || this.netClient || this.deployBusy() || !this.heroUnlocked()) return;
     if (c.reserve) return this.landReserveHero(c, p, false);
     const o = this.heroSpawnPoint(p);
     const q = await this.deployWait(() => this.spawnClass(c, o, Math.atan2(w.n * 10 - o.y, w.n * 10 - o.x), this.me));
@@ -6462,7 +6508,8 @@ export class Shooter {
     if (!t || !v) return null;
     const a = v.heading + Math.PI / 2,
       o = w.nearestOpen(v.x + Math.cos(a) * (v.hitRadius + 12), v.y + Math.sin(a) * (v.hitRadius + 12)) || { x: v.x, y: v.y },
-      sq = await w.spawn(t.name, o.x, o.y, v.heading, side);
+      // Kept, like the crew in crewVehicles, so a lifted guard cannot trim him.
+      sq = await this.spawnKept(t.name, o.x, o.y, v.heading, side);
     return (sq && sq.members[0]) || null;
   }
 
@@ -8113,7 +8160,7 @@ export class Shooter {
     }
     const canSendAI = !!pc && !!pc.heroSpawn && !this.netClient;
     this.goAI.style.display = canSendAI ? '' : 'none';
-    this.goAI.disabled = !canSendAI || locked || !this.from || !!this.deploying;
+    this.goAI.disabled = !canSendAI || locked || !this.from || this.deployBusy();
     const boarding = this.waves.waiting(this.me, 'me') || (this.netClient && this.waves.clientWait > performance.now());
     if (boarding) {
       const left = this.netClient ? Math.max(0, Math.ceil((this.waves.clientWait - performance.now()) / 1000)) : this.waves.launchIn(this.me);

@@ -4,6 +4,7 @@ globalThis.parent ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const THREE = await import('three');
 const { Shooter } = await import('../public/js/game/shooter.js');
+const { Overlord } = await import('../public/js/game/overlord.js');
 const { shooterNoSave } = await import('../public/js/game/savegame.js');
 const { saveable } = await import('../public/js/game/resume.js');
 
@@ -69,6 +70,8 @@ const sh = Object.assign(Object.create(Shooter.prototype), {
   bots: new Map(),
   kept: new Set(),
   remotes: new Map(),
+  lastOf: new Map(),
+  light: () => false,
   respawns: [],
   noFootClass: [],
   spawningN: [],
@@ -104,7 +107,7 @@ const step = (secs, q) => {
   step(10.5, q);
   assert.equal(q.crew.claim, null, 'a claimed soldier who makes no progress loses the claim');
   assert.equal(dry.squad.noAI, false, 'and gets his AI back instead of standing frozen');
-  assert.equal(dry.claimed, null);
+  assert.equal(dry.crewClaim, null);
   sh.claimCrews();
   assert.equal(q.crew.claim, null, 'he is not asked to crew that vehicle again right away');
   world.time += 31;
@@ -133,7 +136,7 @@ const step = (secs, q) => {
     s = trooper(400, 1000);
   sh.claimCrews();
   assert.equal(q.crew.claim, s);
-  const until = s.claimed.until;
+  const until = s.crewClaim.until;
   assert(until > world.time + 20, 'the deadline leaves time to walk there');
   // 2.4 units a second: enough to count as getting closer, far too slow to get there.
   const t0 = world.time;
@@ -144,6 +147,29 @@ const step = (secs, q) => {
   }
   assert.equal(q.crew.claim, null, 'a claim that drags on past its deadline is dropped');
   assert(world.time >= until && world.time < until + 1, 'at the deadline');
+  assert.equal(s.squad.noAI, false);
+  sh.crewed.delete(q);
+}
+
+// A detour: walking round a cliff gets him no closer for a while, but he is walking.
+{
+  const v = tank(0, 3000),
+    q = v.squad,
+    s = trooper(120, 3000);
+  sh.claimCrews();
+  assert.equal(q.crew.claim, s);
+  // 15 s walking straight away from the vehicle, then 5 s standing still.
+  for (let t = 0; t < 15; t += 0.5) {
+    s.x += 10;
+    world.time += 0.5;
+    sh.claimStep(q, false);
+  }
+  assert.equal(q.crew.claim, s, 'a soldier walking a long way round keeps his claim');
+  for (let t = 0; t < 10.5 && q.crew.claim; t += 0.5) {
+    world.time += 0.5;
+    sh.claimStep(q, false);
+  }
+  assert.equal(q.crew.claim, null, 'once he stops walking it gives up');
   assert.equal(s.squad.noAI, false);
   sh.crewed.delete(q);
 }
@@ -181,16 +207,18 @@ const step = (secs, q) => {
   let made;
   world.spawn = (name, x, y, face, side) => {
     made = trooper(x, y, side);
+    world.spawning = [made.squad];
     assert.equal(sh.trim(made.squad), false, 'our own crew spawn is not trimmed while in flight');
     return Promise.resolve(made.squad);
   };
   sh.trimNow = () => assert.fail('the crewman is kept');
   await sh.crewVehicles();
   delete sh.trimNow;
+  assert(sh.kept.has(made.squad), 'the crewman is kept, so a lifted guard cannot trim him either');
   assert.equal(q.crew.in, made, 'the spawned crewman boards');
   assert.equal(q.crew.claim, null);
   assert.equal(walker.squad.noAI, false, 'the soldier who held the claim is not left frozen');
-  assert.equal(walker.claimed, null);
+  assert.equal(walker.crewClaim, null);
   sh.conquest = null;
   sh.crewed.delete(q);
 }
@@ -294,6 +322,66 @@ const step = (secs, q) => {
   sh.pendingDummies[0].take(s1.squad);
   await Promise.all([d4, d5, d6]);
   assert.deepEqual(possessed, [a, s1], 'the spawner deploy possesses exactly one body');
+
+  // The spawner's soldier never comes, and its wait runs out in the very step another
+  // spawner's soldier is born: that birth must answer the expired wait, not drop it.
+  sh.state = 'dead';
+  sh.body = null;
+  Object.assign(sh, { bornOf: new Map(), dummyOf: new Map(), conquest: null, pendingDummies: [] });
+  const credits = world.credits[0],
+    d7 = sh.deploy();
+  await Promise.resolve();
+  const dummy2 = trooper(100, 100);
+  spawner(dummy2.squad);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(sh.pendingDummies.length, 1);
+  assert(sh.deployBusy());
+  world.time += 16;
+  const botSpawner = trooper(500, 500),
+    botSoldier = trooper(500, 500);
+  sh.bornOf.set(botSoldier.squad, { t: soldierT, by: botSpawner.squad });
+  sh.learnDummy(botSoldier.squad);
+  await d7;
+  assert.equal(possessed.length, 2, 'nothing to possess');
+  assert.equal(sh.deploying, null, 'the expired wait is answered, so the deploy ends');
+  assert.equal(sh.spawning, 0, 'and its spawn guard comes down');
+  assert.equal(sh.pendingDummies.length, 0);
+  assert.equal(world.credits[0], credits, 'the cost of the failed deploy comes back');
+
+  // A deploy that never settles at all blocks the next one only for a while.
+  sh.deploying = { at: world.time };
+  assert.equal(sh.deployBusy(), true);
+  world.time += 31;
+  assert.equal(sh.deployBusy(), false, 'a stale deploy no longer locks the player out');
+  sh.deploying = null;
+
+  // A spawner deploy lifts the spawn guard; spawns of ours ending meanwhile leave the
+  // count as it was, never below zero.
+  let crew2;
+  const crewSpawn2 = sh.guarded(() => new Promise(r => (crew2 = r)));
+  const d8 = sh.deploy();
+  await Promise.resolve();
+  assert.equal(sh.guardLifts, 1);
+  assert.equal(sh.spawning, 2, 'the deploy guard and the crew spawn');
+  const cap = trooper(0, 0);
+  // Over the cap: real soldiers, not spawners, count against it.
+  Object.assign(sh, { fieldCap: () => 0, isDummy: () => false });
+  assert.equal(sh.trim(cap.squad), true, 'while the guard is lifted the cap applies');
+  crew2(null);
+  await crewSpawn2;
+  assert.equal(sh.spawning, 1, 'a spawn ending inside the lift does not drive the count below zero');
+  spawner(null);
+  await d8;
+  assert.equal(sh.guardLifts, 0);
+  assert.equal(sh.spawning, 0);
+  const cap2 = trooper(0, 0);
+  let r9;
+  const p9 = sh.guarded(() => new Promise(r => (r9 = r)));
+  assert.equal(sh.trim(cap2.squad), false, 'after the lift the guard holds again');
+  r9(null);
+  await p9;
+  delete sh.fieldCap;
+  delete sh.isDummy;
   delete sh.discard;
 
   // possess() itself hands a still-held previous body back to the AI.
@@ -351,6 +439,125 @@ const step = (secs, q) => {
   sh.crewed.delete(q);
 }
 
+// Gunner claims: walked in and seated, or freed when a peer or the player takes the gun first.
+{
+  const v = tank(30000, 0),
+    q = v.squad,
+    driver = trooper(30000, 0),
+    gunner = trooper(30200, 0);
+  q.crew.guns = true;
+  v.guns = [{}];
+  sh.board(driver, q);
+  sh.claimCrews();
+  assert.equal(q.crew.gunClaim, gunner, 'a crewed vehicle with a free gun claims a gunner');
+  assert.equal(gunner.squad.noAI, true);
+  const peer = trooper(30000, 0);
+  peer.remote = { peer: 9, s: [] };
+  sh.seat(peer, q);
+  assert.equal(q.crew.gunner, peer);
+  assert.equal(q.crew.gunClaim, null, 'a peer in the gun seat ends the claim on it');
+  assert.equal(gunner.squad.noAI, false, 'and the soldier walking there gets his AI back');
+  assert.equal(gunner.crewClaim, null);
+
+  // The peer leaves; the soldier is claimed again and walks in.
+  peer.inside = undefined;
+  q.crew.gunner = null;
+  sh.claimCrews();
+  assert.equal(q.crew.gunClaim, gunner);
+  gunner.x = 30000;
+  sh.crewTick();
+  assert.equal(q.crew.gunner, gunner, 'at the vehicle the claimed gunner is seated');
+  assert.equal(gunner.inside, v);
+  assert.equal(gunner.crewClaim, null);
+
+  // The player takes the gun while another soldier walks to it.
+  gunner.inside = undefined;
+  q.crew.gunner = null;
+  const other = trooper(30100, 0);
+  gunner.dead = true;
+  sh.claimCrews();
+  assert.equal(q.crew.gunClaim, other);
+  const me = trooper(30000, 0);
+  Object.assign(sh, { body: me, note: () => {}, keyText: () => '', nameOf: () => 'Tank' });
+  sh.takeGun(q);
+  assert.equal(q.crew.gunner, me);
+  assert.equal(q.crew.gunClaim, null, 'the player taking the gun ends the claim on it');
+  assert.equal(other.squad.noAI, false);
+  Object.assign(sh, { body: null, gunQ: null, gunD: null });
+  me.inside = undefined;
+  q.crew.gunner = null;
+
+  // Someone else got in while a driver claim was still walking: the frame step ends it.
+  const v2 = tank(31000, 0),
+    q2 = v2.squad,
+    walker = trooper(31300, 0);
+  sh.claimCrews();
+  assert.equal(q2.crew.claim, walker);
+  const thief = trooper(31000, 0);
+  q2.crew.in = thief;
+  thief.inside = v2;
+  sh.crewTick();
+  assert.equal(q2.crew.claim, null, 'a driver claim left over once the seat is taken ends');
+  assert.equal(walker.squad.noAI, false);
+
+  // The vehicle is destroyed while a driver and a gunner walk to it: both get their AI back.
+  const v3 = tank(32000, 0),
+    q3 = v3.squad,
+    a = trooper(32200, 0),
+    g = trooper(32300, 0);
+  q3.crew.guns = true;
+  sh.claim(q3, a, false);
+  sh.claim(q3, g, true);
+  assert.equal(a.squad.noAI, true);
+  assert.equal(g.squad.noAI, true);
+  q3.dead = true;
+  q3.members.length = 0;
+  sh.crewTick();
+  assert.equal(a.squad.noAI, false, 'a destroyed vehicle hands its driver claimant back to the AI');
+  assert.equal(g.squad.noAI, false, 'and its gunner claimant');
+  assert.equal(a.crewClaim, null);
+  assert.equal(g.crewClaim, null);
+  assert(!sh.crewed.has(q3));
+  for (const x of [q, q2]) sh.crewed.delete(x);
+}
+
+// Commander mode: an order to a soldier walking to a seat, or a peer taking him over, ends the claim.
+{
+  const v = tank(40000, 0),
+    q = v.squad,
+    s = trooper(40200, 0);
+  Object.assign(sh, { teamOf: new Map(), vstate: new Map() });
+  sh.claimCrews();
+  assert.equal(q.crew.claim, s);
+  const ov = { sh, held: new Set() };
+  Overlord.prototype.hold.call(ov, [s.squad], { c: 'move', x: 40500, y: 0 }, 0);
+  assert.equal(q.crew.claim, null, 'a commander order ends the crew claim');
+  assert.equal(s.crewClaim, null);
+  assert.equal(s.squad.noAI, true, 'he stays held for the order');
+  assert(s.squad.held, 'under the order');
+  const n = orders.length;
+  world.time += 2;
+  sh.crewTick();
+  assert.equal(orders.length, n, 'nothing orders him back to the vehicle');
+  s.squad.held = null;
+  s.squad.noAI = false;
+
+  sh.claimCrews();
+  assert.equal(q.crew.claim, s);
+  const N = { byId: new Map([[77, s]]) };
+  sh.game.shooterNet = N;
+  sh.peerSide = () => 0;
+  const take = Object.assign(Object.create(Overlord.prototype), { sh, on: true, held: new Set(), takeable: () => true });
+  const got = take.remoteTake(5, 77);
+  assert.equal(got.unit, s);
+  assert.equal(q.crew.claim, null, 'a peer taking over the soldier ends his claim');
+  assert.equal(s.crewClaim, null);
+  assert.equal(s.squad.noAI, true, "and he is the peer's now, not the AI's");
+  delete sh.game.shooterNet;
+  sh.remotes.delete(5);
+  sh.crewed.delete(q);
+}
+
 // Saving: a Battlefront battle cannot be saved, by hand or in the background.
 {
   const plain = { setup: { mode: 'land' } };
@@ -365,6 +572,6 @@ const step = (secs, q) => {
 }
 
 console.log(
-  'PASS: shooter crews - reachable claims, stall and deadline release, skip after giving up, no fighters / peers / player, board over claim, spawn guard count, one deploy at a time, late body discarded, possess releases the old body, peers keep their soldier, Battlefront save gating'
+  'PASS: shooter crews - reachable claims, stall and deadline release, detours count as progress, skip after giving up, no fighters / peers / player, board over claim, spawn guard count and lift, one deploy at a time, late body discarded, expired spawner wait answered, stale deploy, possess releases the old body, gunner claims, crew frame step, commander and peer take-over end claims, peers keep their soldier, Battlefront save gating'
 );
 process.exit(0);
