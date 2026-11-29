@@ -24,6 +24,7 @@ const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter } = await import('../public/js/game/shooter.js');
 const { ShooterNet } = await import('../public/js/game/shooternet.js');
 const { MOD } = await import('../public/js/game/combatmods.js');
+const { Overlord } = await import('../public/js/game/overlord.js');
 
 const han = db.type('Han_Solo'),
   vader = db.type('Darth_Vader'),
@@ -128,6 +129,35 @@ assert.equal(h.rapid, false, 'released hero is no longer rapid');
 assert.equal(world.combatFactor(h, MOD.FIRE_RATE), 1, 'and keeps no stale fire-rate mod');
 assert.equal(hq.noAI, false, 'and the AI has it back');
 
+// #7/#8 through commander mode: a peer taking a unit on the field is rapid on the host, and every hand-back to
+// the AI (the peer's sh-free, or the local player opening command view) leaves it clean.
+const ov = Object.assign(Object.create(Overlord.prototype), { sh, on: true, held: new Set() }),
+  tq = { members: [], side: 0 },
+  t = unit(trooper, 300, 0);
+t.squad = tq;
+tq.members.push(t);
+sh.game.shooterNet = { byId: new Map([[42, t]]), ids: new Map([[t, 42]]) };
+Object.assign(sh, { teamOf: new Map(), bots: new Set(), me: 0 });
+assert.deepEqual(ov.remoteTake(9, 42), { unit: t, seat: '' }, 'the peer takes the trooper');
+assert.equal(t.rapid, true, 'a unit a peer takes over fires rapid on the host, as on the client');
+const tb = { from: t, w: t.weapon, damage: 60, mult: 1 };
+sh.shotFired(tb);
+assert(Math.abs(tb.damage - 20) < 1e-9, 'so each of its bolts does a third');
+ov.remoteFree(9);
+assert.equal(t.rapid, false, 'freed by the peer, it is no longer rapid');
+assert.equal(world.combatFactor(t, MOD.FIRE_RATE), 1, 'and keeps no stale fire-rate mod');
+assert.equal(tq.noAI, false, 'and the AI has it back');
+Object.assign(sh, { body: t, gunQ: null, post: null, rideQ: null, netClient: false, untwist: () => {}, holder: null });
+t.holder = { visible: false };
+sh.rapid(t);
+assert.equal(ov.release(), tq, 'opening command view hands the body back');
+assert.equal(t.rapid, false, 'and the AI-run unit is not left rapid');
+assert.equal(world.combatFactor(t, MOD.FIRE_RATE), 1, 'nor with the rapid fire-rate mod');
+const tb2 = { from: t, w: t.weapon, damage: 60, mult: 1 };
+sh.shotFired(tb2);
+assert.equal(tb2.damage, 60, 'so its bolts do full damage again');
+sh.game.shooterNet = null;
+
 // #9: a barricade in front of the target covers it whether the shooter is a bot or the player.
 const W = 160,
   a = new Float32Array(W * W).fill(-Infinity),
@@ -144,14 +174,15 @@ const W = 160,
 sh.rocks = { cell: 8, w: W, a, lo };
 const Y = 100,
   bot = unit(trooper, 0, 1, { y: Y }),
-  player = unit(trooper, 60, 0, { y: Y }),
-  spot = { x: 60, y: Y, z: 5, spot: true },
+  // At x 58 the whole barricade [48, 56) lies within the target's rock radius (8.4), which the old rule skipped.
+  player = unit(trooper, 58, 0, { y: Y }),
+  spot = { x: 58, y: Y, z: 5, spot: true },
   cut = (from, target, hit, x1 = 62) => sh.rockCut({ from, target }, from.x, Y, 5, x1, Y, 5, hit);
 wall(48, 56);
 assert(cut(bot, player, player) > 0, 'a bot shot at a player crouched behind a thin barricade is stopped');
 // The player at x 0 aims at a bare spot; the bolt meets the bot standing where the player stood above.
 const p2 = { ...player, x: 0 },
-  b2 = { ...bot, x: 60 };
+  b2 = { ...bot, x: 58 };
 assert(
   sh.rockCut({ from: p2, target: spot }, 0, Y, 5, 62, Y, 5, b2) > 0,
   "and the player's spot shot at a bot behind it is stopped the same way"
@@ -161,9 +192,9 @@ wall(56, 64);
 assert.equal(cut(bot, player, player), -1, "rock in the target's own cell does not shield it");
 assert.equal(sh.rockCut({ from: p2, target: spot }, 0, Y, 5, 62, Y, 5, b2), -1, 'for a player shot too');
 wall(64, 72);
-assert.equal(cut(bot, player, player, 68), -1, 'rock just behind the target does not eat the shot');
+assert.equal(cut(bot, player, player, 66), -1, 'rock just behind the target does not eat the shot');
 wall(48, 56);
-const turret = unit(trooper, 60, 0, { y: Y, structure: true, hitRadius: 10 });
+const turret = unit(trooper, 58, 0, { y: Y, structure: true, hitRadius: 10 });
 assert.equal(cut(bot, turret, turret), -1, 'a structure is still hit through its own rasterised rock');
 wall(-8, -1);
 assert.equal(sh.lineClear(bot, player), true, 'open ground stays clear');
@@ -198,6 +229,6 @@ assert(
 assert.equal(sh.carsComing[0] || 0, 0, 'no vehicle slot taken by a hero');
 
 console.log(
-  'PASS: shooter combat - rapid fire per bolt, client hero rapid on host and released clean, symmetric cover, no free hero respawns'
+  'PASS: shooter combat - rapid fire per bolt, client hero and taken unit rapid on host and released clean, symmetric cover, no free hero respawns'
 );
 process.exit(0);
