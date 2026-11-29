@@ -169,7 +169,7 @@ export class ShooterNet {
         const r = this.squadRec(q, q.type?.name, seen);
         if (r) roster.push(r);
       }
-      this.session.send(from, { k: 'sh-all', t: this.world.time, r: roster, p: this.pointsRec() });
+      this.session.send(from, { k: 'sh-all', t: this.world.time, r: roster, p: this.pointsRec(), sky: this.game.shooter?.sky?.rec() || null });
       this.peers.add(from);
       for (const id of this.byId.keys()) this.sent.delete(id);
     }
@@ -465,6 +465,7 @@ export class ShooterNet {
     for (const u of w.units) if (!claimed.has(u) && !u.dead && !u.gone && (u.speed > 0 || u.weapon || u.guns)) this.remove(u);
     await Promise.all(pending);
     this.applyPoints(m.p);
+    this.game.shooter?.sky?.netFleet(m.sky);
     this.ready = true;
   }
 
@@ -592,6 +593,7 @@ export class ShooterNet {
     else if (ev[0] === 'shut') this.game.shooter?.waves?.visual(ev);
     else if (ev[0] === 'seat') this.game.shooter?.waves?.netSeats(+ev[1], ev[2]);
     else if (ev[0] === 'stand') this.game.shooter?.waves?.netStand(+ev[1], String(ev[2]));
+    else if (ev[0] === 'sky') this.game.shooter?.sky?.netFleet(ev[1]);
     else if (ev[0] === 'die') {
       const u = this.byId.get(ev[1]);
       if (!u || u.dead) return;
