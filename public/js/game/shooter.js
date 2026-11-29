@@ -20,6 +20,7 @@ import { pressed, held, keysOf, keyName } from './keybinds.js';
 import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
+import { SkyFleet } from './skyfleet.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -158,7 +159,7 @@ function usePalette(safe) {
   r.setProperty('--sh-enemy-soft', PAL.enemySoft);
 }
 const CFG_KEY = 'swr-shooter-settings',
-  CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true };
+  CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true, sky: true };
 function loadCfg() {
   let got = {};
   try {
@@ -561,6 +562,8 @@ export class Shooter {
     this.input();
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
+    this.sky = new SkyFleet(this);
+    this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
     game.ground?.traverse?.(o => {
@@ -2841,6 +2844,7 @@ export class Shooter {
     ]);
     check('Head bob', () => C.bob, v => this.setCfg('bob', v));
     check('Shuttle deploys', () => C.shuttle !== false, v => this.setCfg('shuttle', v));
+    check('Capital ships in the sky', () => C.sky !== false, v => this.setCfg('sky', v));
     const level = (label, name, key, id) => {
       const wrapEl = document.createElement('div'),
         i = document.createElement('input'),
@@ -4003,6 +4007,8 @@ export class Shooter {
         p.take = null;
         take(null);
       }
+    this.sky.plan();
+    this.sky.settle();
     this.waves.step();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
@@ -4049,6 +4055,7 @@ export class Shooter {
       this.warnLow();
     }
     this.waves.stepVisuals(dt);
+    this.sky.settle();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
     this.ov?.tickHeld();
@@ -7121,12 +7128,15 @@ export class Shooter {
   }
 
   frame(real, cam) {
+    // crafts flying from the capital ships are moved before the camera (a rider's bay follows one), drawn after it
+    this.sky.drive(real);
     if (this.state === 'command' && this.ov?.on) this.ov.frame(real, cam);
     else {
       if (this.state === 'alive') this.ov?.tickAlive(real);
       this.frameCore(real, cam);
     }
     this.ov?.after(cam);
+    this.sky.view(cam);
   }
 
   frameCore(real, cam) {
@@ -8722,6 +8732,7 @@ export class Shooter {
 
   dispose() {
     this.waves?.dispose();
+    this.sky?.dispose();
     if (this.game.audio) this.game.audio.falloff = 1;
     setParticleDepth(false);
     if (this.world?.terrain) this.world.terrain.padTop = null;
