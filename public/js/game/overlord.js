@@ -419,7 +419,6 @@ export class Overlord {
 
   release() {
     const sh = this.sh,
-      w = sh.world,
       b = sh.body;
     if (!b || b.dead) return null;
     if (sh.gunQ || sh.post) sh.leave(false);
@@ -441,8 +440,9 @@ export class Overlord {
     }
     sh.untwist();
     b.pilot = undefined;
+    // The AI gets the unit back at its own fire rate and full damage per bolt.
+    sh.unrapid(b);
     if (!sh.netClient) {
-      w.dropCombatMod(b, 'shooter-player');
       b.squad.noAI = false;
     } else sh.game.shooterNet?.session?.send(0, { k: 'sh-free' });
     b.squad.selectable = undefined;
@@ -570,6 +570,8 @@ export class Overlord {
     sh.teamOf.delete(body);
     sh.bots.delete(body);
     body.remote = { peer, s: [], kind: '', hero };
+    // The client's copy fires at the rapid rate (possess -> setupGun), so the host cuts each bolt the same way.
+    sh.rapid(body);
     sh.remotes.set(peer, body);
     if (ride) {
       ride.noAI = true;
@@ -607,7 +609,7 @@ export class Overlord {
     u.remote = null;
     u.squad.noAI = false;
     u.squad.selectable = undefined;
-    sh.world.dropCombatMod(u, 'shooter-player');
+    sh.unrapid(u);
   }
 
   leaveCommand() {
