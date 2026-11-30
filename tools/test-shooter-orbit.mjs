@@ -22,9 +22,9 @@ const THREE = await import('three');
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
 const { gfx } = await import('../public/js/gfx.js');
-const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip } = await import('../public/js/game/orbitstate.js');
+const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip, tierOf } = await import('../public/js/game/orbitstate.js');
 const { OrbitFront } = await import('../public/js/game/orbitfront.js');
-const { SkyFleet } = await import('../public/js/game/skyfleet.js');
+const { SkyFleet, SKY } = await import('../public/js/game/skyfleet.js');
 
 // A galactic land battle's campaign block, the way landBattleSetup builds it: snapshot fleet tuples
 // [type, carries, marker, flags], the battle's planet, sides [attacker, defender].
@@ -196,14 +196,11 @@ const stub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], cfg = {},
   sh.sky = new SkyFleet(sh);
   return sh;
 };
-const plainRecs = (() => {
-  const sh = stub({ setup: { mode: 'land' } });
-  delete sh.orbit;
-  sh.sky.plan();
-  const r = sh.sky.rec();
-  sh.sky.dispose();
-  return r;
-})();
+// The sky before orbit rules, pinned: the layout the pre-orbit plan() gave this stub world (side, ship, x, y, z, heading).
+const plainRecs = [
+  [0, 'Star_Destroyer', -1300, 1500, 2400, 4.71],
+  [1, 'Calamari_Cruiser', 4300, 1500, 2400, 1.57]
+];
 {
   // no record: exactly today's sky
   const sh = stub({ setup: { mode: 'land' } });
@@ -213,12 +210,12 @@ const plainRecs = (() => {
   assert.equal(sh.orbit.line(0), '');
   sh.sky.plan();
   assert.deepEqual(sh.sky.rec(), plainRecs, 'a plain Battlefront skirmish shows the same sky as before');
-  assert.deepEqual(
-    plainRecs.map(r => r[1]),
-    ['Star_Destroyer', 'Calamari_Cruiser'],
-    'one ship a side, named'
-  );
   sh.sky.dispose();
+  // two allies on one home: the second ship 0.9 capital lengths along the edge, as before
+  const a = stub({ setup: { mode: 'land' }, teams: [0, 1, 0], factions: ['EMPIRE', 'REBEL', 'EMPIRE'] });
+  a.sky.plan();
+  assert.deepEqual(a.sky.rec(), [...plainRecs, [2, 'Star_Destroyer', -1300, -300, 2400, 4.71]], "the allies' old spacing");
+  a.sky.dispose();
 }
 {
   // the setting off: no record either
@@ -276,12 +273,26 @@ let hostRec;
     sh.orbit.line(1).startsWith('ENEMY IN ORBIT: Imperial Star Destroyer'),
     'the defender sees whose fleet looms: ' + sh.orbit.line(1)
   );
-  // low detail: one hull
+  sh.sky.dispose();
+
+  // the lowest detail level: this machine shows one hull, but the host still hands its clients the whole fleet
   const was = gfx.level;
   gfx.level = 0;
-  assert.equal(sh.orbit.skyCount(0), 1, 'one hull on the lowest detail level');
+  const lo = stub({ setup: { mode: 'land', campaign: winCb } });
+  assert.equal(lo.orbit.skyCount(0), 3, 'the layout does not depend on the detail level');
+  lo.sky.plan();
+  assert.deepEqual(
+    lo.sky.ships.map(S => S.list[0].name),
+    ['Star_Destroyer'],
+    'one hull shown on the lowest detail level'
+  );
+  assert.deepEqual(lo.sky.rec(), hostRec, 'the whole layout for clients');
+  const loc = stub({ setup: { mode: 'land', campaign: winCb }, client: true });
+  loc.sky.netFleet(hostRec, loc.orbit.rec);
+  assert.equal(loc.sky.ships.length, 1, 'a client on the lowest detail level shows one hull of the host fleet');
   gfx.level = was;
-  sh.sky.dispose();
+  lo.sky.dispose();
+  loc.sky.dispose();
 
   // the human defends (teams follow the players, not the side index)
   const d = stub({ setup: { mode: 'land', campaign: winCb }, teams: [1, 0], factions: ['REBEL', 'EMPIRE'] });
@@ -319,6 +330,41 @@ let hostRec;
   sh.sky.dispose();
 }
 {
+  // hulls side by side along the edge never overlap: two Rebel capital ships and a frigate, each shown at its class's
+  // length with its long axis along the edge
+  const sh = stub({
+    setup: {
+      mode: 'land',
+      campaign: campaign({
+        fleets: [
+          { owner: 'Rebel', planet: 3, leg: null, units: [tuple('Home_One'), tuple('Calamari_Cruiser'), tuple('Calamari_Cruiser'), tuple('Nebulon_B_Frigate')] }
+        ]
+      })
+    },
+    factions: ['REBEL', 'EMPIRE']
+  });
+  sh.sky.plan();
+  const recs = sh.sky.rec(),
+    len = r => SKY.len[Math.max(0, tierOf(db.type(r[1])))];
+  assert.deepEqual(
+    recs.map(r => r[1]),
+    ['Calamari_Cruiser', 'Home_One', 'Nebulon_B_Frigate'],
+    'two capital ships, then the frigate'
+  );
+  const along = recs.map(r => r[3]).sort((a, b) => a - b),
+    byPos = [...recs].sort((a, b) => a[3] - b[3]);
+  assert(
+    recs.every(r => r[2] === recs[0][2]),
+    'all on one line along the edge'
+  );
+  for (let i = 1; i < byPos.length; i++)
+    assert(
+      along[i] - along[i - 1] >= (len(byPos[i]) + len(byPos[i - 1])) / 2,
+      `neighbours ${byPos[i - 1][1]} and ${byPos[i][1]} are at least half their shown lengths apart: ${along}`
+    );
+  sh.sky.dispose();
+}
+{
   // a raid: the defender's station hangs over its edge, the raiders have none
   const sh = stub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'] });
   sh.sky.plan();
@@ -347,14 +393,30 @@ let hostRec;
 {
   // a client: the host's 'sky' event gives it the same hulls at the same spots
   const csh = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { shuttle: false }, client: true });
-  csh.sky.netFleet(hostRec);
+  assert.equal(csh.orbit.line(0), '', "a client shows no orbit line before the host's word");
+  const hostOrb = stub({ setup: { mode: 'land', campaign: winCb } }).orbit.rec;
+  csh.sky.netFleet(hostRec, JSON.parse(JSON.stringify(hostOrb)));
   assert.deepEqual(
     csh.sky.ships.map(S => [S.side, S.list[0].name, S.x, S.y, S.z, S.heading]),
     hostRec,
     "the client shows the host's hulls"
   );
   assert.deepEqual(csh.sky.rec(), hostRec, 'and would hand the same layout on');
+  assert(csh.orbit.line(0).startsWith('ORBIT HELD'), "and the host's orbit line");
   csh.sky.dispose();
+
+  // the host decides: a client with its own 'Orbit rules' off still follows a host that has them on, and the reverse
+  const off = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { orbit: false }, client: true });
+  off.sky.netFleet(null, hostOrb);
+  assert.equal(off.orbit.role(1), 'home', "the host's record, whatever the client's setting");
+  const on = stub({ setup: { mode: 'land', campaign: winCb }, client: true });
+  on.sky.netFleet(null, null);
+  assert.equal(on.orbit.role(1), null, 'the host has no record: neither has the client');
+  assert.equal(on.orbit.line(1), '');
+  on.sky.netFleet(null, undefined);
+  assert.equal(on.orbit.role(1), null, 'a layout without the record keeps what the client has');
+  off.sky.dispose();
+  on.sky.dispose();
 }
 
 // The deploy panel line: painted under the faction line, in the holder's colour, only when there is a record.
@@ -367,8 +429,10 @@ let hostRec;
       return el;
     }
   };
+  // the line goes after the header row, not into it (a flex row: it would squeeze in beside the title)
   const after = [],
-    sub = { after: el => after.push(el) };
+    head = { after: el => after.push(el) },
+    sub = { after: () => assert.fail('not inside the header row'), closest: q => (q === '.sh-head' ? head : null) };
   const sh = stub({ setup: { mode: 'land', campaign: winCb } });
   sh.orbit.paint(sub, 0);
   assert.equal(after.length, 1);
@@ -384,6 +448,6 @@ let hostRec;
 }
 
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail), unchanged sky without a record, client net path, deploy line'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row'
 );
 process.exit(0);

@@ -9,6 +9,14 @@ export class OrbitFront {
     this.sh = sh;
     this.rec = sh.cfg?.orbit !== false ? orbitOf(sh.game?.setup) : null;
     this.el = null;
+    this.net = false;
+  }
+
+  // Client: the host's record (null when its "Orbit rules" are off or the battle has none). The host decides, as for
+  // the shuttle and the sky, so a client's HUD always matches the hulls the host put in its sky.
+  netRec(rec) {
+    this.rec = rec && typeof rec === 'object' && Array.isArray(rec.teams) ? rec : null;
+    this.net = true;
   }
 
   team(s) {
@@ -18,6 +26,8 @@ export class OrbitFront {
   role(s) {
     const R = this.rec,
       t = this.team(s);
+    // a client knows nothing until the host's word comes in
+    if (this.sh.netClient && !this.net) return null;
     return R && R.teams?.[t] ? roleOf(R, t, t === R.defender) : null;
   }
 
@@ -34,10 +44,15 @@ export class OrbitFront {
     return [...new Set(names.map(n => db.type(n)).filter(Boolean))];
   }
 
-  // How many hulls a side shows: up to three, one on the lowest detail level.
+  // How many hulls the host lays out for a side: up to three. Each machine shows only the first on its lowest
+  // detail level (few), so a host on low detail still hands its clients the whole fleet.
   skyCount(s) {
     const role = this.role(s);
-    return role ? Math.min(ORBIT[role].sky, gfx.level === 0 ? 1 : 3) : undefined;
+    return role ? Math.min(ORBIT[role].sky, 3) : undefined;
+  }
+
+  few() {
+    return gfx.level === 0;
   }
 
   // The deploy panel's orbit line, e.g. "ORBIT HELD: Star Destroyer, 2x Victory Destroyer overhead".
@@ -71,13 +86,16 @@ export class OrbitFront {
     return [...count].map(([n, k]) => (k > 1 ? `${k}x ` : '') + name(n)).join(', ') || 'no warships';
   }
 
-  // Deploy panel: the orbit line under the faction and tickets line, in the colour of whose orbit it is.
+  // Deploy panel: the orbit line on its own row under the header (the header is a flex row: inside it the line would
+  // squeeze in beside the title), right-aligned under the faction and tickets text, in the colour of whose orbit it is.
   paint(sub, s) {
-    const text = this.line(s);
-    if (!this.el && text && sub?.after) {
+    const text = this.line(s),
+      head = sub?.closest?.('.sh-head') || sub;
+    if (!this.el && text && head?.after) {
       this.el = document.createElement('div');
       this.el.className = 'sh-sub sh-orbit';
-      sub.after(this.el);
+      Object.assign(this.el.style, { padding: '0 6px 6px', marginTop: '-4px', textAlign: 'right' });
+      head.after(this.el);
     }
     if (!this.el || this.el.textContent === text) return;
     const role = this.role(s);

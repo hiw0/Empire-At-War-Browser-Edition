@@ -25,6 +25,7 @@ export const SKY = {
   driftT: 300,
   haze: [0.8, 0.55], // clear part of the ship's colour near and far, the rest is the map's fog tint
   hazeAt: [2500, 9000],
+  gap: 250, // between two hulls of one orbit fleet, side by side along the edge
   guess: { back: 900, up: 1600 } // where a LAND animation starts, before the craft is loaded
 };
 const DOWN = new THREE.Vector3(0, 0, -1),
@@ -197,6 +198,7 @@ export class SkyFleet {
   constructor(sh) {
     this.sh = sh;
     this.ships = [];
+    this.spare = [];
     this.types = [];
     this.planned = false;
     this.flying = new Set();
@@ -265,10 +267,18 @@ export class SkyFleet {
         y = at.y + uy * SKY.out;
       // orbit rules may show up to three hulls of different types (one without them)
       for (const t of list.slice(0, this.sh.orbit?.skyCount(s) ?? 1)) {
-        // allies share a home, a side may show several hulls: each next one moves along the edge, clear of the first
-        const near = bases.filter(b => Math.hypot(b.x - x, b.y - y) < SKY.len[0] * 0.8).length,
-          k = near ? (near % 2 ? 1 : -1) * Math.ceil(near / 2) * SKY.len[0] * 0.9 : 0;
-        bases.push({ x, y });
+        // allies share a home, a side may show several hulls: each next one moves along the edge, clear of the first,
+        // to either side in turn. An orbit fleet spaces them by their shown lengths (a hull's long axis lies along the
+        // edge, two capital ships 0.9 lengths apart would overlap); one hull a side keeps the allies' old spacing.
+        const near = bases.filter(b => Math.hypot(b.x - x, b.y - y) < SKY.len[0] * 0.8),
+          half = SKY.len[Math.max(0, tierOf(t))] / 2,
+          dir = near.length % 2 ? 1 : -1,
+          k = !near.length
+            ? 0
+            : this.sh.orbit?.skyCount(s) === undefined
+              ? dir * Math.ceil(near.length / 2) * SKY.len[0] * 0.9
+              : dir * (Math.max(...near.map(b => b.k * dir + b.half)) + SKY.gap + half);
+        bases.push({ x, y, k, half });
         recs.push([
           s,
           t.name,
@@ -281,18 +291,21 @@ export class SkyFleet {
     });
     for (const r of recs) this.add(r);
     const N = sh.game.shooterNet;
-    if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec()]);
+    // the host's orbit record goes with it, so a client's orbit line matches this sky
+    if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec(), sh.orbit?.rec ?? null]);
   }
 
   // What a client needs to show the host's ships: side, type, spot and heading of each. The type is the one being
   // loaded when it is not in yet (plan sends this at once).
   rec() {
     this.plan();
-    return this.planned ? this.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null;
+    return this.planned ? [...this.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]), ...this.spare] : null;
   }
 
-  // Client: the host's layout. Kept, so a client whose setting is off now shows it once turned on.
-  netFleet(list) {
+  // Client: the host's layout. Kept, so a client whose setting is off now shows it once turned on. orb is the host's
+  // orbit record (null for none), taken before the layout so both agree.
+  netFleet(list, orb) {
+    if (orb !== undefined) this.sh.orbit?.netRec(orb);
     if (!Array.isArray(list)) return;
     this.netRec = list;
     if (this.planned || !this.on()) return;
@@ -306,6 +319,8 @@ export class SkyFleet {
     const own = this.types[side] || [],
       list = [...new Set([db.type(name), ...own].filter(Boolean))];
     if (!list.length) return;
+    // an orbit fleet on this machine's lowest detail level: its first hull only, the rest kept for rec()
+    if (this.sh.orbit?.few() && this.ships.some(S => S.side === side)) return void this.spare.push([side, name, x, y, z, heading]);
     const S = { side, x, y, z, heading, type: null, list, inst: null, holder: null, ready: false, k: 1, fx: [] };
     this.ships.push(S);
     this.load(S);
