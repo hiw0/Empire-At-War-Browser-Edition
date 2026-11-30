@@ -2,16 +2,18 @@
 // owns input, camera and HUD and sends only intent, as a 'pilot' command; the battle thread moves and fires the craft
 // (spacepilotrules.js), so lockstep, replays and the desync hash work as for any other order.
 //
-// Mouse-aim: the mouse turns the camera, the craft steers toward where the camera looks at its own turn rate, and
-// the guns fire at the enemy under the reticle (a small assist cone snaps to one) or at the point the reticle shows.
+// Mouse-aim: the mouse turns the camera, the craft steers toward where the camera looks at its own turn rate (a ship
+// to the camera's heading, a squadron to a point ahead, height included), and the guns fire at the enemy under the
+// reticle (a small assist cone snaps to one), at the locked target, or at the point the reticle shows. Classic
+// (settings) is the battle's own direct control: W S throttle, A D turn, the mouse only looks around.
 import * as THREE from 'three';
 import { db } from '../gamedata.js';
 import { ChaseView } from './chaseview.js';
 import { directState } from './sim.js';
 import { pressed, held, keysOf, keyName } from './keybinds.js';
-import { RESPAWN, DEATH_CAM } from './shooter.js';
+import { RESPAWN, DEATH_CAM, PAD, CFG_KEY, loadCfg } from './shooter.js';
 import { activeLoadScreen } from './loadscreen.js';
-import { craftChoices, pilotWanted } from './spacepilotrules.js';
+import { craftChoices, pilotWanted, PILOT } from './spacepilotrules.js';
 import { PilotHud } from './spacepilothud.js';
 
 export { pilotWanted };
@@ -23,9 +25,10 @@ export const FEEL = {
   fighterGoal: 1.2,
   // throttle change per second while W or S is held
   throttleRate: 0.6,
-  // the assist cone in radians (0.06 on a gamepad, milestone 2), how long a target is kept after it leaves the cone,
-  // and how far the reticle looks for one
+  // the assist cone in radians (wider on a gamepad), how long a target is kept after it leaves the cone, and how far
+  // the reticle looks for one
   assist: 0.04,
+  assistPad: 0.06,
   hold: 0.3,
   reach: 6000,
   // mouse look sensitivity relative to ChaseView's own
@@ -33,11 +36,27 @@ export const FEEL = {
   // with the craft gone and no word from the battle thread, after this long the page counts it as shot down
   lostAfter: 1.5,
   // a take the battle thread does not answer is given up after this long
-  takeWait: 3
+  takeWait: 3,
+  // mouse-aim for a squadron: its goal, and the point its free shots go to, lie this far ahead along the camera's look
+  goalAhead: 1500,
+  // how far a fighter's camera may look up and down (a ship keeps the chase camera's own limits)
+  pitch: 1.3,
+  // holding the target key this long lets go of the lock
+  unlockHold: 0.5,
+  // a barrel roll: seconds, sideways offset of the goal, seconds before the next
+  roll: { time: 0.75, side: 260, cool: 1.4 },
+  // the cockpit camera's near plane (the battle camera's is 20, too far for a nose a few units ahead)
+  cockpitNear: 2,
+  // the radar's reach and how often it redraws
+  radar: 5000,
+  radarEvery: 0.1
 };
 
-// The eye rises a fifth of its distance above the pivot (chaseview.js LIFT).
-const LIFT = 0.2;
+// ChaseView's look rate and its camera eye's lift (chaseview.js LOOK, LIFT).
+const LOOK = 0.0025,
+  LIFT = 0.2;
+// The layer the flown craft's model moves to in the cockpit, which the camera does not draw.
+const HIDDEN_LAYER = 30;
 const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const gone = e => !e || e.dead || (e.isSquad && !e.fighters.some(f => !f.dead));
@@ -60,13 +79,20 @@ export function throttleOf(craft, lead, setting) {
   return Math.round(clamp(setting, 0, 1) * 16) / 16;
 }
 
-// The camera's eye and forward direction, as ChaseView.frame places it once blended in.
+// The camera's eye and forward direction, as ChaseView.frame places it once blended in (in the cockpit, the eye the
+// pilot set at the craft's nose).
 export function camRay(C, o = {}) {
   const cp = Math.cos(C.pitch),
     p = C.pivot;
   o.dx = Math.cos(C.yaw) * cp;
   o.dy = Math.sin(C.yaw) * cp;
   o.dz = -Math.sin(C.pitch);
+  if (C.cockpit && C.eye) {
+    o.x = C.eye.x;
+    o.y = C.eye.y;
+    o.z = C.eye.z;
+    return o;
+  }
   o.x = p.x - o.dx * C.dist;
   o.y = p.y - o.dy * C.dist;
   o.z = p.z + C.height - o.dz * C.dist + C.dist * LIFT;
@@ -83,6 +109,16 @@ export function aimSpot(R, z, far, out = {}) {
   return out;
 }
 
+// A squadron's mouse-aim goal: `ahead` from the lead along the camera's look, pushed `side` to the right of it (a
+// barrel roll), inside the height band the battle thread keeps it to.
+export function goalOf(lead, R, ahead, side = 0, out = {}) {
+  const h = Math.hypot(R.dx, R.dy) || 1;
+  out.x = lead.x + R.dx * ahead + (R.dy / h) * side;
+  out.y = lead.y + R.dy * ahead - (R.dx / h) * side;
+  out.z = clamp((lead.z || 0) + R.dz * ahead, -PILOT.goalBand, PILOT.goalBand);
+  return out;
+}
+
 // How far off the ray `u` is, in radians past its own hit radius (0 when the ray meets it), or Infinity when behind
 // or out of reach.
 export function offRay(R, u, reach) {
@@ -95,14 +131,16 @@ export function offRay(R, u, reach) {
   return Math.max(0, Math.acos(clamp(t / d, -1, 1)) - Math.atan((u.hitRadius || 0) / d));
 }
 
+const foe = (world, me, u) =>
+  !(u.dead || u.cloaked || u.hyper || u.isPad || u.targetableUnit === false || !(u.player?.id >= 0) || u.player.team === me.team) &&
+  !(world.fog && !world.canSee(me, u));
+
 // The visible enemy nearest the reticle within the assist cone: closest to the ray first, then nearest.
-export function assistPick(world, me, R, cone = FEEL.assist, reach = FEEL.reach) {
+export function assistPick(world, me, R, cone = FEEL.assist, reach = FEEL.reach, skip = null) {
   let best = null,
     bs = Infinity;
   for (const u of world.units) {
-    if (u.dead || u.cloaked || u.hyper || u.isPad || u.targetableUnit === false || !(u.player?.id >= 0) || u.player.team === me.team)
-      continue;
-    if (world.fog && !world.canSee(me, u)) continue;
+    if (!foe(world, me, u) || (skip && (u === skip || (u.squad && u.squad === skip.squad)))) continue;
     const off = offRay(R, u, reach);
     if (off > cone) continue;
     const s = off * 1e6 + Math.hypot(u.x - R.x, u.y - R.y);
@@ -112,6 +150,29 @@ export function assistPick(world, me, R, cone = FEEL.assist, reach = FEEL.reach)
     }
   }
   return best;
+}
+
+// The parts of a ship a pilot can single out: its live hardpoints that can be shot and destroyed.
+export const subsystemsOf = t => (t && t.hpDriven ? t.hardpoints.filter(h => h.alive && h.targetable && h.destroyable) : []);
+
+export const subsystemName = h =>
+  h
+    ? h.kind
+        .replace(/^HARD_POINT_/, '')
+        .toLowerCase()
+        .replace(/_/g, ' ')
+        .replace(/^./, c => c.toUpperCase())
+    : '';
+
+// The target key: lock the enemy under the reticle (or the one most nearly ahead); pressed again on the same one, step
+// through its subsystems, then on to the next enemy ahead, back to the whole ship when there is no other.
+export function nextLock(world, me, R, lock, hp, cone = FEEL.assist * 2, reach = FEEL.reach) {
+  const under = assistPick(world, me, R, cone, reach);
+  if (!lock || lock.dead || (under && under !== lock)) return { lock: under || assistPick(world, me, R, Math.PI / 3, reach), hp: null };
+  const subs = subsystemsOf(lock),
+    i = hp ? subs.indexOf(hp) : -1;
+  if (i + 1 < subs.length) return { lock, hp: subs[i + 1] };
+  return { lock: assistPick(world, me, R, Math.PI / 3, reach, lock) || lock, hp: null };
 }
 
 const q = (v, k) => Math.round(v * k) / k;
@@ -146,11 +207,59 @@ function lifeOf(e) {
   return { hull: H ? h / H : 0, shield: S ? s / S : null };
 }
 
-// The chase camera, drawing its reticle into the pilot HUD instead of ChaseView's own.
+// The chase camera, drawing its reticle into the pilot HUD instead of ChaseView's own, with a cockpit eye at the
+// craft's nose (the pilot sets `eye`), a wider pitch for fighters and the barrel roll's camera roll.
 export class PilotCam extends ChaseView {
   constructor(dom, hud) {
     super(dom);
     this.hud = hud;
+    this.cockpit = false;
+    this.eye = { x: 0, y: 0, z: 0 };
+    this.roll = 0;
+    this.lo = -0.6;
+    this.hi = 1.2;
+    this.nearWas = 0;
+    this.cam = null;
+  }
+
+  look(dx, dy) {
+    if (!this.on) return;
+    this.yaw -= dx * LOOK;
+    this.pitch = clamp(this.pitch + dy * LOOK, this.lo, this.hi);
+  }
+
+  frame(cam, lx, ly, lz, floor = null) {
+    super.frame(cam, lx, ly, lz, floor);
+    this.cam = cam;
+    const inside = this.cockpit && this.on && this.k >= 1;
+    if (inside) {
+      const E = this.eye,
+        cp = Math.cos(this.pitch);
+      cam.position.set(E.x, E.y, E.z);
+      cam.up.set(0, 0, 1);
+      cam.lookAt(E.x + Math.cos(this.yaw) * cp * 100, E.y + Math.sin(this.yaw) * cp * 100, E.z - Math.sin(this.pitch) * 100);
+    }
+    this.nearPlane(inside);
+    if (this.roll && this.active) cam.rotateZ(this.roll);
+  }
+
+  // The near plane comes in only while the eye sits at the nose, and goes back as soon as it leaves.
+  nearPlane(inside) {
+    const cam = this.cam;
+    if (!cam || inside === !!this.nearWas) return;
+    if (inside) {
+      this.nearWas = cam.near;
+      cam.near = FEEL.cockpitNear;
+    } else {
+      cam.near = this.nearWas;
+      this.nearWas = 0;
+    }
+    cam.updateProjectionMatrix();
+  }
+
+  destroy() {
+    this.nearPlane(false);
+    super.destroy();
   }
 
   showReticle(on) {
@@ -164,12 +273,18 @@ export class PilotCam extends ChaseView {
 
 const quietCam = () => ({
   on: false,
+  k: 0,
   yaw: 0,
   pitch: 0.18,
   dist: 100,
   height: 10,
   pivot: { x: 0, y: 0, z: 0 },
   locked: true,
+  cockpit: false,
+  eye: { x: 0, y: 0, z: 0 },
+  roll: 0,
+  lo: -0.6,
+  hi: 1.2,
   enter(x, y, z, size, heading) {
     this.on = true;
     this.yaw = heading || 0;
@@ -199,6 +314,8 @@ export class SpacePilot {
     this.world = game.world;
     this.me = game.human;
     this.headless = !!opts.headless;
+    // the land Battlefront's settings (sensitivity, invert, aim assist) plus the flight scheme and the view
+    this.cfg = { spaceAim: 'mouse', spaceView: 'chase', ...loadCfg() };
     this.state = 'deploy';
     this.craft = null;
     this.selected = null;
@@ -207,11 +324,23 @@ export class SpacePilot {
     this.fire = false;
     this.target = null;
     this.targetAt = 0;
+    this.lock = null;
+    this.lockHp = null;
+    this.lockKeyAt = 0;
+    this.rollAt = -Infinity;
+    this.rollDir = 1;
+    this.energy = 1;
+    this.boosting = false;
+    this.pad = { on: false, was: [], lx: 0, ly: 0, fire: false, boost: false, lockAt: 0 };
     this.spot = directState().spot;
+    this.goal = { x: 0, y: 0, z: 0 };
     this.ray = {};
     this.sentKey = '';
     this.sentAt = -1;
+    this.sentM = null;
     this.listTimer = 0;
+    this.radarAt = 0;
+    this.hidden = null;
     game.pilotEvent = (kind, pid, ...a) => this.event(kind, pid, a);
     if (this.headless) {
       this.cam = quietCam();
@@ -237,6 +366,19 @@ export class SpacePilot {
 
   lead() {
     return leadOf(this.craft);
+  }
+
+  classic() {
+    return this.cfg.spaceAim === 'classic';
+  }
+
+  // Shared with the land Battlefront's settings (one storage key): only the keys changed here are written over.
+  setCfg(key, value) {
+    this.cfg[key] = value;
+    if (key === 'spaceView') this.cam.cockpit = value === 'cockpit';
+    try {
+      localStorage.setItem(CFG_KEY, JSON.stringify({ ...loadCfg(), [key]: value }));
+    } catch {}
   }
 
   choices() {
@@ -278,7 +420,7 @@ export class SpacePilot {
     this.state = 'taking';
     this.takingSince = this.now();
     this.game.command({ c: 'pilot', op: 'take', u: [e.id] });
-    if (!this.headless) this.lock();
+    if (!this.headless) this.grabPointer();
   }
 
   leave() {
@@ -297,17 +439,28 @@ export class SpacePilot {
       this.lostAt = 0;
       this.leadNow = null;
       this.target = null;
+      this.lock = this.lockHp = null;
+      this.energy = 1;
+      this.boosting = false;
       this.sentKey = '';
       this.game.setSpeed?.(1);
       this.hud?.showDeploy(false);
       this.hud?.flying(true);
       const lead = this.lead();
       if (lead) {
+        const C = this.cam,
+          fresh = !C.on;
         // a take inside the blend-out of the last flight starts from this craft's own heading and size, not the old one's
-        if (!this.cam.on) this.cam.k = 0;
+        if (!C.on) C.k = 0;
         let spread = 0;
         if (e.isSquad) for (const f of e.fighters) if (!f.dead) spread = Math.max(spread, Math.hypot(f.x - lead.x, f.y - lead.y));
-        this.cam.enter(lead.x, lead.y, lead.z, lead.hitRadius, lead.heading, spread * 1.6, lead.obj);
+        C.enter(lead.x, lead.y, lead.z, lead.hitRadius, lead.heading, spread * 1.6, lead.obj);
+        // a fighter looks up and down far enough to climb and dive, and starts looking level so it flies level
+        const air = flies(e, lead);
+        C.lo = air ? -FEEL.pitch : -0.6;
+        C.hi = air ? FEEL.pitch : 1.2;
+        if (fresh && air && !this.classic()) C.pitch = 0;
+        C.cockpit = this.cfg.spaceView === 'cockpit';
       }
     } else if (kind === 'refused') {
       this.game.message?.(a[0] || 'You cannot fly that craft', 'bad');
@@ -327,7 +480,10 @@ export class SpacePilot {
     this.craft = null;
     this.fire = false;
     this.target = null;
+    this.lock = this.lockHp = null;
     this.listTimer = 0;
+    this.cam.roll = 0;
+    this.hideOwn(null);
     this.cam.exit();
     // a take the battle thread refused or never answered locked the pointer before the camera came on
     if (!this.headless && document.pointerLockElement === this.dom()) document.exitPointerLock?.();
@@ -344,6 +500,9 @@ export class SpacePilot {
     this.downTitle = killer ? `Shot down by ${nameOf(killer.squad || killer)}` : 'Your craft was destroyed';
     this.fire = false;
     this.target = null;
+    this.lock = this.lockHp = null;
+    this.cam.roll = 0;
+    this.hideOwn(null);
     this.game.setSpeed?.(1);
     this.hud?.flying(false);
     this.hud?.shotDown(this.downTitle, '');
@@ -356,6 +515,7 @@ export class SpacePilot {
       this.end();
       return;
     }
+    if (!this.headless) this.gamepad(real);
     if (this.state === 'deploy') {
       if (!this.waiting()) this.deployFrame(real);
       else if (this.hud?.deployShown()) this.hud.showDeploy(false);
@@ -382,7 +542,9 @@ export class SpacePilot {
     this.hud.drawDeploy(
       list,
       this.selected,
-      list.length ? `${keyName('Enter')} or double click to fly` : 'Waiting for your side to field a craft'
+      list.length
+        ? `${keyName('Enter')} or double click to fly - ${keyName(keysOf('SHOOTER_SETTINGS')[0] || null)} settings`
+        : 'Waiting for your side to field a craft'
     );
   }
 
@@ -412,31 +574,152 @@ export class SpacePilot {
     if (this.leadNow && lead !== this.leadNow && this.craft.isSquad) this.hud?.flash('Your wingman takes the lead');
     this.leadNow = lead;
     if (g.ui && !this.headless) g.ui.following = lead;
-    const C = this.cam;
+    const C = this.cam,
+      k = this.keys,
+      P = this.pad,
+      air = flies(craft, lead),
+      classic = this.classic();
     C.setPivot(lead.x, lead.y, lead.z);
-    const up = held(this.keys, 'SCROLL_UP') ? 1 : 0,
-      down = held(this.keys, 'SCROLL_DOWN') ? 1 : 0;
-    if (up || down) this.setting = clamp(this.setting + (up - down) * FEEL.throttleRate * real, 0, 1);
+    this.eyeAt(lead, C.eye);
+    if (!this.headless) this.hideOwn(C.cockpit && C.k >= 1 ? lead : null);
+    const up = (held(k, 'SCROLL_UP') ? 1 : 0) - (held(k, 'SCROLL_DOWN') ? 1 : 0);
+    if (!classic && (up || P.ly)) this.setting = clamp(this.setting + (up - P.ly) * FEEL.throttleRate * real, 0, 1);
+    if (this.lockKeyAt && (held(k, 'SHOOTER_TARGET') || P.lockAt) && this.now() - this.lockKeyAt > FEEL.unlockHold) {
+      this.lockKeyAt = P.lockAt = 0;
+      if (this.lock) this.hud?.flash('Target lock off');
+      this.lock = this.lockHp = null;
+    } else if (!held(k, 'SHOOTER_TARGET') && !P.lockAt) this.lockKeyAt = 0;
     const R = camRay(C, this.ray);
     this.pickTarget(R);
-    aimSpot(R, lead.z, C.dist + 3000, this.spot);
-    const t = this.target,
-      turn = steerTurn(craft, lead, C.yaw),
-      thr = throttleOf(craft, lead, this.setting);
+    this.keepLock(lead);
+    const t = this.lock || this.target,
+      hp = t && t === this.lock && this.lockHp?.alive ? this.lockHp : null,
+      roll = this.rollNow(air),
+      boost = this.boost(real, held(k, 'SHOOTER_SPRINT') || P.boost),
+      fire = this.fire || P.fire ? 1 : 0,
+      F = PILOT.flag;
+    C.roll = roll.angle;
+    let m;
+    if (classic) {
+      // the battle's own direct control (ui.js steerDirect): A D turn, W S throttle, all or nothing
+      const turn = clamp((held(k, 'SCROLL_RIGHT') ? 1 : 0) - (held(k, 'SCROLL_LEFT') ? 1 : 0) + P.lx, -1, 1),
+        thr = clamp(up - Math.sign(Math.round(P.ly * 2) / 2), -1, 1);
+      this.setting = thr > 0 ? 1 : thr < 0 ? 0 : 0.5;
+      aimSpot(R, lead.z, C.dist + 3000, this.spot);
+      m = [
+        q(turn, 1e3),
+        thr,
+        fire,
+        boost,
+        0,
+        Math.round(this.spot.x),
+        Math.round(this.spot.y),
+        Math.round(this.spot.z),
+        t ? 0 : F.spot,
+        -1
+      ];
+    } else if (air) {
+      // a squadron flies to a point ahead along the camera's look, climbing and diving with it, and loops over when
+      // the camera looks back; its free shots go where the reticle points
+      const G = goalOf(lead, R, FEEL.goalAhead, roll.side, this.goal);
+      Object.assign(this.spot, { x: G.x, y: G.y, z: G.z });
+      const flags = (t ? 0 : F.spot) | F.goal | F.pace | F.loops;
+      m = [0, q(this.setting, 16), fire, boost, 0, Math.round(this.goal.x), Math.round(this.goal.y), Math.round(this.goal.z), flags, -1];
+    } else {
+      // a ship turns to the camera's heading; turrets that cannot bear on the target pick their own
+      aimSpot(R, lead.z, C.dist + 3000, this.spot);
+      const flags = (t ? 0 : F.spot) | F.face | F.auto;
+      m = [
+        0,
+        q(this.setting, 16),
+        fire,
+        boost,
+        q(wrap(C.yaw), 1e3),
+        Math.round(this.spot.x),
+        Math.round(this.spot.y),
+        Math.round(this.spot.z),
+        flags,
+        -1
+      ];
+    }
+    if (hp) m[9] = t.hardpoints.indexOf(hp);
     C.aim(w.directBears(craft, t || this.spot) ? 'in' : 'out');
-    this.send(craft, t, [
-      q(turn, 1e3),
-      thr,
-      this.fire ? 1 : 0,
-      0,
-      0,
-      Math.round(this.spot.x),
-      Math.round(this.spot.y),
-      Math.round(this.spot.z),
-      t ? 0 : 1,
-      -1
-    ]);
-    if (this.hud) this.hud.update(this.hudInfo(craft, lead, t));
+    this.send(craft, t, m);
+    if (this.hud) {
+      this.hud.update(this.hudInfo(craft, lead, t, hp));
+      if ((this.radarAt -= real) <= 0) {
+        this.radarAt = FEEL.radarEvery;
+        this.hud.radar(lead, C.yaw, this.lock, FEEL.radar);
+      }
+    }
+  }
+
+  // The cockpit eye: a little ahead of the craft's middle and above it, along its nose.
+  eyeAt(lead, E) {
+    const r = Math.max(2, lead.hitRadius || 10),
+      p = lead.pitch || 0,
+      cp = Math.cos(p);
+    E.x = lead.x + Math.cos(lead.heading) * cp * r * 0.35;
+    E.y = lead.y + Math.sin(lead.heading) * cp * r * 0.35;
+    E.z = (lead.z || 0) + Math.sin(p) * r * 0.35 + r * 0.15;
+    return E;
+  }
+
+  // The flown craft's own model is not drawn while the eye sits inside it.
+  hideOwn(u) {
+    const H = this.hidden;
+    if ((H ? H.u : null) === (u || null)) return;
+    if (H) for (const [o, mask] of H.masks) o.layers.mask = mask;
+    this.hidden = null;
+    if (!u || !u.obj) return;
+    const masks = new Map();
+    u.obj.traverse(o => {
+      masks.set(o, o.layers.mask);
+      o.layers.set(HIDDEN_LAYER);
+    });
+    this.hidden = { u, masks };
+  }
+
+  // The barrel roll now: the camera's roll and the goal's sideways push, both easing in and out over the roll.
+  rollNow(air) {
+    const t = (this.now() - this.rollAt) / FEEL.roll.time;
+    if (!air || !(t >= 0 && t < 1)) return { angle: 0, side: 0 };
+    const s = t * t * (3 - 2 * t);
+    return { angle: -this.rollDir * Math.PI * 2 * s, side: this.rollDir * FEEL.roll.side * Math.sin(Math.PI * t) };
+  }
+
+  barrelRoll() {
+    const lead = this.lead();
+    if (!lead || !flies(this.craft, lead)) return;
+    const now = this.now();
+    if (now - this.rollAt < FEEL.roll.time + FEEL.roll.cool) return;
+    this.rollAt = now;
+    this.rollDir = held(this.keys, 'SCROLL_LEFT') || this.pad.lx < -0.3 ? -1 : 1;
+  }
+
+  // A craft with a Boost engines (or Sprint) ability boosts with it; any other spends the energy boost the battle
+  // thread grants (spacepilotrules.js), which the page follows with the same numbers for its meter.
+  boostAbility() {
+    const list = this.craft?.abilities || [];
+    return list.findIndex(st => PILOT.boostKinds.includes(st.def.kind));
+  }
+
+  boost(real, want) {
+    if (this.boostAbility() >= 0) {
+      if (want && !this.boostWas) {
+        const st = this.craft.abilities[this.boostAbility()];
+        if (!st.active) this.ability(this.boostAbility());
+      }
+      this.boostWas = want;
+      this.boosting = false;
+      return 0;
+    }
+    this.boostWas = want;
+    const B = PILOT.boost,
+      on = want && this.energy > 0 && (this.boosting || this.energy >= B.restart);
+    this.boosting = on;
+    this.energy = on ? Math.max(0, this.energy - real / B.drain) : Math.min(1, this.energy + real / B.refill);
+    return want ? 1 : 0;
   }
 
   // At most one 'fly' per battle step, and only when the quantized intent changed.
@@ -445,18 +728,24 @@ export class SpacePilot {
     if (key === this.sentKey || this.world.time === this.sentAt) return;
     this.sentKey = key;
     this.sentAt = this.world.time;
+    this.sentM = m;
     this.game.command({ c: 'pilot', op: 'fly', u: [craft.id], t: t ? t.id : 0, m });
+  }
+
+  cone() {
+    return this.cfg.assist === false ? 0 : this.pad.on ? FEEL.assistPad : FEEL.assist;
   }
 
   pickTarget(R) {
     const now = this.now(),
       cur = this.target,
-      ok = cur && !cur.dead && !cur.hyper;
-    if (ok && offRay(R, cur, FEEL.reach) <= FEEL.assist * 1.5) {
+      ok = cur && !cur.dead && !cur.hyper && !cur.cloaked,
+      cone = this.cone();
+    if (ok && offRay(R, cur, FEEL.reach) <= cone * 1.5) {
       this.targetAt = now;
       return cur;
     }
-    const t = assistPick(this.world, this.me, R);
+    const t = assistPick(this.world, this.me, R, cone);
     if (t) {
       this.target = t;
       this.targetAt = now;
@@ -464,36 +753,102 @@ export class SpacePilot {
     return this.target;
   }
 
-  hudInfo(craft, lead, t) {
+  lockNext() {
+    const lead = this.lead();
+    if (!lead) return;
+    const was = this.lock,
+      n = nextLock(this.world, this.me, camRay(this.cam, this.ray), this.lock, this.lockHp, Math.max(this.cone(), FEEL.assist) * 2);
+    this.lock = n.lock;
+    this.lockHp = n.hp;
+    if (!n.lock) this.hud?.flash('No enemy ahead to lock');
+    else if (n.hp) this.hud?.flash(`Subsystem: ${subsystemName(n.hp)}`);
+    else if (n.lock !== was) this.hud?.flash(`Locked: ${nameOf(n.lock.squad || n.lock)}`);
+  }
+
+  // A lock lasts while its enemy can be seen and is in reach; one fighter of a squadron shot down hands it to the next.
+  keepLock(lead) {
+    const L = this.lock;
+    if (!L) return;
+    if (this.lockHp && !this.lockHp.alive) this.lockHp = null;
+    if (L.dead && L.squad) {
+      let best = null,
+        bd = Infinity;
+      for (const f of L.squad.fighters) {
+        const d = (f.x - lead.x) ** 2 + (f.y - lead.y) ** 2;
+        if (!f.dead && d < bd) {
+          bd = d;
+          best = f;
+        }
+      }
+      this.lock = best;
+    }
+    const T = this.lock;
+    if (!T || !foe(this.world, this.me, T) || Math.hypot(T.x - lead.x, T.y - lead.y) > FEEL.reach * 1.5) this.lock = this.lockHp = null;
+  }
+
+  hudInfo(craft, lead, t, hp) {
     const own = lifeOf(craft),
       members = craft.isSquad ? craft.fighters.filter(f => !f.dead).length : 0,
-      speed = flies(craft, lead)
-        ? ['Low speed', 'Cruise', 'Full speed'][throttleOf(craft, lead, this.setting) + 1]
-        : `Throttle ${Math.round(this.setting * 100)}%`;
+      classic = this.classic(),
+      speed =
+        classic && flies(craft, lead)
+          ? ['Low speed', 'Cruise', 'Full speed'][throttleOf(craft, lead, this.setting) + 1]
+          : `Throttle ${Math.round(this.setting * 100)}%`,
+      K = id => keyName(keysOf(id)[0] || null);
+    const ab = this.boostAbility(),
+      boost =
+        ab >= 0
+          ? {
+              share: craft.abilities[ab].active ? 1 : 0,
+              on: !!craft.abilities[ab].active,
+              text: `${K('SHOOTER_SPRINT')} ${craft.abilities[ab].def.label || 'Boost'}`
+            }
+          : { share: this.energy, on: this.boosting, text: `${K('SHOOTER_SPRINT')} boost` };
     const info = {
       name: nameOf(craft),
       hull: own.hull,
       shield: own.shield,
       info: speed + (members ? ` - ${members} in the squadron` : ''),
+      boost,
       target: null,
-      nose: this.screen(lead.x + Math.cos(lead.heading) * 2000, lead.y + Math.sin(lead.heading) * 2000, lead.z),
+      nose: this.nose(lead),
       abilities: this.abilityRow(craft, lead),
       locked: document.pointerLockElement === this.dom(),
-      hint: `Mouse aims - ${keyName(keysOf('SCROLL_UP')[0])} / ${keyName(keysOf('SCROLL_DOWN')[0])} throttle - left button fires - ${keyName(keysOf('SHOOTER_ENTER')[0])} leaves the craft`
+      hint: classic
+        ? `${K('SCROLL_UP')} ${K('SCROLL_DOWN')} throttle - ${K('SCROLL_LEFT')} ${K('SCROLL_RIGHT')} turn - mouse looks - ${K('SHOOTER_TARGET')} lock - ${K('DIRECT_VIEW')} cockpit - ${K('SHOOTER_SETTINGS')} settings - ${K('SHOOTER_ENTER')} leave`
+        : `Mouse steers - ${K('SCROLL_UP')} ${K('SCROLL_DOWN')} throttle - ${K('SHOOTER_SPRINT')} boost - ${K('SHOOTER_TARGET')} lock and subsystems (hold to let go) - ${K('SHOOTER_DODGE')} roll - ${K('DIRECT_VIEW')} cockpit - ${K('SHOOTER_SETTINGS')} settings - ${K('SHOOTER_ENTER')} leave`
     };
     if (t) {
       const l = lifeOf(t.squad || t),
-        s = this.screen(t.x, t.y, t.z),
+        s = this.screen(t.x, t.y, t.z, t.hitRadius),
         d = Math.hypot(t.x - lead.x, t.y - lead.y, (t.z || 0) - (lead.z || 0));
+      let sub = null;
+      if (hp) {
+        const p = hp.worldPos((this.hpAt ||= { x: 0, y: 0, z: 0 }));
+        sub = { name: subsystemName(hp), health: hp.maxHealth ? hp.health / hp.maxHealth : 0, screen: this.screen(p.x, p.y, p.z, 8) };
+      }
       info.target = {
         name: nameOf(t.squad || t),
         hull: l.hull,
         shield: l.shield,
-        info: `${Math.round(d)} away`,
+        info: `${Math.round(d)} away${t === this.lock ? ' - locked' : ''}`,
+        locked: t === this.lock,
+        sub,
         screen: s && { x: s.x, y: s.y, size: s.r * 2.4 }
       };
     }
     return info;
+  }
+
+  nose(lead) {
+    const p = lead.pitch || 0,
+      cp = Math.cos(p);
+    return this.screen(
+      lead.x + Math.cos(lead.heading) * cp * 2000,
+      lead.y + Math.sin(lead.heading) * cp * 2000,
+      (lead.z || 0) + Math.sin(p) * 2000,
+      10
+    );
   }
 
   abilityRow(craft, lead) {
@@ -525,15 +880,16 @@ export class SpacePilot {
       return;
     }
     const on = !st.active,
+      t = this.lock || this.target,
       cmd = { c: 'ability', u: [craft.id], kind: def.kind, on };
     if (on && def.target === 'unit') {
-      if (!this.target) {
+      if (!t) {
         this.hud?.flash('Put the reticle on an enemy first');
         return;
       }
-      cmd.t = this.target.id;
+      cmd.t = t.id;
     } else if (on && def.target && def.target !== 'none') {
-      const p = this.target || this.spot;
+      const p = t || this.spot;
       cmd.x = p.x;
       cmd.y = p.y;
       cmd.z = p.z || 0;
@@ -541,7 +897,7 @@ export class SpacePilot {
     this.game.command(cmd);
   }
 
-  screen(x, y, z) {
+  screen(x, y, z, rad = 10) {
     const r = this.game.renderer;
     if (this.headless || !r?.camera) return null;
     const v = (this.v3 ||= new THREE.Vector3()).set(x, y, z || 0).project(r.camera);
@@ -550,10 +906,8 @@ export class SpacePilot {
       H = r.height,
       e = (this.v4 ||= new THREE.Vector3()).set(x, y, z || 0),
       d = e.distanceTo(r.camera.position) || 1,
-      t = this.target,
-      rad = t ? t.hitRadius || 10 : 10,
       f = H / 2 / Math.tan(((r.camera.fov || 50) * Math.PI) / 360);
-    return { x: ((v.x + 1) / 2) * W, y: ((1 - v.y) / 2) * H, r: (rad / d) * f };
+    return { x: ((v.x + 1) / 2) * W, y: ((1 - v.y) / 2) * H, r: ((rad || 10) / d) * f };
   }
 
   owns(e) {
@@ -562,22 +916,118 @@ export class SpacePilot {
     return true;
   }
 
-  lock() {
+  grabPointer() {
     const c = this.dom();
     try {
       if (c && document.pointerLockElement !== c) c.requestPointerLock?.()?.catch?.(() => {});
     } catch {}
   }
 
+  settingsOpen() {
+    return !!this.hud?.settingsShown();
+  }
+
+  openSettings() {
+    this.hud?.showSettings(true);
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    this.fire = false;
+    this.keys.clear();
+  }
+
+  closeSettings() {
+    this.hud?.showSettings(false);
+    if (this.state === 'flying') this.grabPointer();
+  }
+
+  toggleCockpit() {
+    this.setCfg('spaceView', this.cam.cockpit ? 'chase' : 'cockpit');
+    this.hud?.flash(this.cam.cockpit ? 'Cockpit view' : 'Chase view');
+  }
+
+  // A standard gamepad: right stick looks (and so steers), left stick throttle (and turns in classic), right trigger
+  // fires, left trigger or L3 boosts, LB locks (hold to let go), RB rolls, Y cockpit, X leaves, the d-pad abilities.
+  gamepad(real) {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [],
+      gp = [...pads].find(p => p && p.connected && p.mapping === 'standard') || [...pads].find(p => p && p.connected),
+      P = this.pad;
+    if (!gp) {
+      P.lx = P.ly = 0;
+      P.fire = P.boost = false;
+      P.lockAt = 0;
+      return;
+    }
+    const B = i => !!gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > PAD.trigger),
+      was = P.was,
+      down = i => B(i) && !was[i],
+      dz = v => (Math.abs(v) < PAD.dead ? 0 : Math.sign(v) * ((Math.abs(v) - PAD.dead) / (1 - PAD.dead)) ** 1.6),
+      ax = i => dz(gp.axes[i] || 0);
+    const lx = ax(0),
+      ly = ax(1),
+      rx = ax(2),
+      ry = ax(3);
+    if (!P.on && (lx || ly || rx || ry || gp.buttons.some(b => b && b.pressed))) {
+      P.on = true;
+      this.hud?.flash('Gamepad: right stick steers, left stick throttle, right trigger fires');
+    }
+    P.lx = P.ly = 0;
+    P.fire = P.boost = false;
+    if (this.settingsOpen()) {
+      if (down(9) || down(1)) this.closeSettings();
+    } else if (this.state === 'deploy') {
+      if (down(0) && this.hud?.deployShown()) this.deploySelected();
+      if (down(14) || down(15)) {
+        const list = this.choices(),
+          i = Math.max(
+            0,
+            list.findIndex(c => c.e === this.selected)
+          );
+        if (list.length) this.select(list[(i + (down(15) ? 1 : list.length - 1)) % list.length].e);
+      }
+      if (down(9)) this.openSettings();
+    } else if (this.state === 'flying') {
+      P.lx = lx;
+      P.ly = ly;
+      P.fire = B(7);
+      P.boost = B(6) || B(10);
+      const C = this.cfg,
+        rate = (PAD.look * (C.sens || 1) * real * (C.assist !== false && (rx || ry) && this.target ? PAD.assist : 1)) / LOOK;
+      if (rx || ry) this.cam.look(rx * rate, ry * rate * (C.invert ? -1 : 1));
+      if (down(4)) {
+        this.lockNext();
+        this.lockKeyAt = this.now();
+      }
+      P.lockAt = B(4) ? this.lockKeyAt : 0;
+      if (down(5)) this.barrelRoll();
+      if (down(3)) this.toggleCockpit();
+      if (down(2)) this.leave();
+      if (down(12)) this.ability(0);
+      if (down(14)) this.ability(1);
+      if (down(15)) this.ability(2);
+      if (down(9)) this.openSettings();
+    }
+    for (let i = 0; i < gp.buttons.length; i++) was[i] = B(i);
+  }
+
   input() {
     const on = (ev, fn, opts = {}) => addEventListener(ev, fn, { capture: true, signal: this.life.signal, ...opts });
     on('keydown', e => {
+      if (this.settingsOpen()) {
+        if (e.code === 'Escape' || pressed(e, 'SHOOTER_SETTINGS')) {
+          e.stopImmediatePropagation();
+          e.preventDefault();
+          this.closeSettings();
+        }
+        return;
+      }
       if (!this.owns(e) || (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))) return;
       if (this.state === 'deploy') {
         if ((e.code === 'Enter' || e.code === 'NumpadEnter') && this.hud?.deployShown()) {
           e.stopImmediatePropagation();
           e.preventDefault();
           this.deploySelected();
+        } else if (pressed(e, 'SHOOTER_SETTINGS') && this.hud?.deployShown()) {
+          e.stopImmediatePropagation();
+          this.openSettings();
         }
         return;
       }
@@ -588,20 +1038,29 @@ export class SpacePilot {
       if (e.repeat) return;
       if (pressed(e, 'SHOOTER_ENTER')) this.leave();
       for (let n = 1; n <= 3; n++) if (pressed(e, 'SHOOTER_ABILITY_' + n)) this.ability(n - 1);
+      if (pressed(e, 'SHOOTER_TARGET')) {
+        this.lockNext();
+        this.lockKeyAt = this.now();
+      }
+      if (pressed(e, 'SHOOTER_DODGE')) this.barrelRoll();
+      if (pressed(e, 'DIRECT_VIEW')) this.toggleCockpit();
+      if (pressed(e, 'SHOOTER_SETTINGS')) this.openSettings();
     });
     // a key let go reaches the battle ui too, so nothing it saw pressed before the flight stays held there
     on('keyup', e => this.keys.delete(e.code));
     on('mousemove', e => {
-      if (this.state !== 'flying' || !this.owns(e)) return;
+      if (this.state !== 'flying' || !this.owns(e) || this.settingsOpen()) return;
       e.stopImmediatePropagation();
-      if (document.pointerLockElement === this.dom()) this.cam.look((e.movementX || 0) * FEEL.look, (e.movementY || 0) * FEEL.look);
+      const s = FEEL.look * (this.cfg.sens || 1);
+      if (document.pointerLockElement === this.dom())
+        this.cam.look((e.movementX || 0) * s, (e.movementY || 0) * s * (this.cfg.invert ? -1 : 1));
     });
     on('mousedown', e => {
       if (this.state !== 'flying' || !this.owns(e) || e.target !== this.dom()) return;
       e.stopImmediatePropagation();
       e.preventDefault();
       if (document.pointerLockElement !== this.dom()) {
-        this.lock();
+        this.grabPointer();
         return;
       }
       if (e.button === 0) this.fire = true;
@@ -613,7 +1072,7 @@ export class SpacePilot {
     on(
       'wheel',
       e => {
-        if (this.state !== 'flying' || !this.owns(e)) return;
+        if (this.state !== 'flying' || !this.owns(e) || this.settingsOpen()) return;
         e.stopImmediatePropagation();
         e.preventDefault();
         this.cam.wheel(e.deltaY / 100);
@@ -643,9 +1102,12 @@ export class SpacePilot {
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.hideOwn(null);
+    this.cam.roll = 0;
     this.cam.exit();
     this.hud?.flying(false);
     this.hud?.showDeploy(false);
+    this.hud?.showSettings(false);
     this.hud?.shotDown(null);
     if (!this.headless) document.body.classList.remove('shooter-on');
   }
@@ -654,6 +1116,7 @@ export class SpacePilot {
     if (this.disposed) return;
     this.disposed = true;
     this.life?.abort();
+    this.hideOwn(null);
     this.cam?.destroy?.();
     if (!this.headless && this.game.renderer?.chase === this.cam) this.game.renderer.chase = null;
     this.hud?.dispose();

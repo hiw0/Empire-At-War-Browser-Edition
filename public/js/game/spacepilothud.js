@@ -1,6 +1,7 @@
-// Space Battlefront HUD: the reticle, the craft's own bars, the target box, the ability row, hints, the deploy screen
-// and the shot-down banner. It only draws what SpacePilot hands it; the frame and the deploy panel reuse the land
-// Battlefront's classes (SHOOTER_CSS) so both modes look alike.
+// Space Battlefront HUD: the reticle, the craft's own bars and boost, the target box with its locked subsystem, the
+// ability row, the radar, hints, the settings, the deploy screen and the shot-down banner. It only draws what
+// SpacePilot hands it; the frame, the deploy panel and the settings reuse the land Battlefront's classes (SHOOTER_CSS)
+// so both modes look alike.
 import { SHOOTER_CSS, PALETTES } from './shooter.js';
 import { eawSkin } from './eawskin.js';
 import { iconUrl } from '../icons.js';
@@ -15,7 +16,15 @@ body.space-pilot.shooter-on #hud > #messages { display: block !important; }
 .sp-ret[data-state="in"] { color: ${PAL.enemySoft}; }
 .sp-ret svg, .sp-nose svg { width: 100%; height: 100%; filter: drop-shadow(0 0 1px #000) drop-shadow(0 0 2px #000); }
 .sp-nose { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; color: rgba(255,215,106,.9); display: none; }
-.sp-box { position: absolute; border: 2px solid ${PAL.enemy}; box-shadow: 0 0 2px #000; display: none; }
+.sp-box { position: absolute; border: 2px dashed ${PAL.enemy}; box-shadow: 0 0 2px #000; display: none; }
+.sp-box.lock { border-style: solid; }
+.sp-sub { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border: 2px solid #ffd76a; transform: rotate(45deg); box-shadow: 0 0 2px #000; display: none; }
+.sp-tsub { color: #ffd76a; display: none; }
+.sp-boost { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
+.sp-boost .eaw-bar { flex: 1; margin: 0; }
+.sp-boost span { font: 400 calc(10px * var(--eaw-k, 1)) var(--eaw-font); letter-spacing: .06em; color: var(--eaw-dim); white-space: nowrap; }
+.sp-boost.on span { color: var(--eaw-gold); }
+.sp-radar { position: absolute; right: 22px; bottom: 22px; width: calc(170px * var(--eaw-k, 1)); height: calc(170px * var(--eaw-k, 1)); border-radius: 50%; }
 .sp-tgt { position: absolute; right: 22px; top: 120px; width: calc(230px * var(--eaw-k, 1)); padding: 4px 10px 6px; display: none; }
 .sp-tgt .sh-me-n { color: ${PAL.enemySoft}; }
 .sp-tgt .eaw-bar, .sp-me .eaw-bar { margin-top: 3px; }
@@ -71,6 +80,7 @@ export class PilotHud {
       '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 2l7 7-7 7-7-7z"/></svg>'
     );
     this.box = el('div', 'sp-box', root);
+    this.sub = el('div', 'sp-sub', root);
     this.me = el('div', 'sh-me sp-me eaw-frame-s', root);
     this.meName = el('div', 'sh-me-n', this.me);
     const bar = parent => el('i', '', el('div', 'eaw-bar', parent));
@@ -79,17 +89,24 @@ export class PilotHud {
     this.meHull.style.background = '#5fd35f';
     this.meShield.style.background = '#5fb3ff';
     this.meInfo = el('div', 'sh-me-s', this.me);
+    this.boostEl = el('div', 'sp-boost', this.me);
+    this.boostBar = bar(this.boostEl);
+    this.boostBar.style.background = '#ffd76a';
+    this.boostText = el('span', '', this.boostEl);
     this.tgt = el('div', 'sp-tgt eaw-frame-s', root);
     this.tgtName = el('div', 'sh-me-n', this.tgt);
     this.tgtHull = bar(this.tgt);
     this.tgtShield = bar(this.tgt);
     this.tgtHull.style.background = PAL.enemy;
     this.tgtShield.style.background = '#5fb3ff';
+    this.tgtSub = el('div', 'sh-me-s sp-tsub', this.tgt);
     this.tgtInfo = el('div', 'sh-me-s', this.tgt);
     this.abil = el('div', 'sp-abil sh-hudtext', root);
     this.hint = el('div', 'sp-hint sh-hudtext', root);
     this.lock = el('div', 'sp-lock sh-hudtext', root, 'Click to take the controls');
     this.flashEl = el('div', 'sp-flash sh-hudtext', root);
+    this.radarEl = el('canvas', 'sp-radar', root);
+    this.radarEl.width = this.radarEl.height = 200;
     this.down = el('div', 'sp-down', document.body, '<b></b><span class="sh-hudtext"></span>');
     this.buildDeploy();
   }
@@ -115,13 +132,20 @@ export class PilotHud {
     this.flashTimer = setTimeout(() => f.classList.remove('show'), 1800);
   }
 
-  // info: { name, kind, hull, shield, info, target, nose, abilities, locked, hint }
+  // info: { name, kind, hull, shield, info, boost, target, nose, abilities, locked, hint }
   update(o) {
     this.meName.textContent = o.name;
     this.meHull.style.width = pct(o.hull);
     this.meShield.parentElement.style.display = o.shield === null ? 'none' : '';
     if (o.shield !== null) this.meShield.style.width = pct(o.shield);
     this.meInfo.textContent = o.info;
+    const B = o.boost;
+    this.boostEl.style.display = B ? '' : 'none';
+    if (B) {
+      this.boostBar.style.width = pct(B.share);
+      this.boostEl.classList.toggle('on', !!B.on);
+      if (B.text !== this.boostText.textContent) this.boostText.textContent = B.text;
+    }
     const t = o.target;
     this.tgt.style.display = t ? 'block' : 'none';
     if (t) {
@@ -129,6 +153,8 @@ export class PilotHud {
       this.tgtHull.style.width = pct(t.hull);
       this.tgtShield.parentElement.style.display = t.shield === null ? 'none' : '';
       if (t.shield !== null) this.tgtShield.style.width = pct(t.shield);
+      this.tgtSub.style.display = t.sub ? 'block' : 'none';
+      if (t.sub) this.tgtSub.textContent = `Subsystem: ${t.sub.name} ${pct(t.sub.health)}`;
       this.tgtInfo.textContent = t.info;
     }
     const b = t && t.screen;
@@ -136,7 +162,11 @@ export class PilotHud {
     if (b) {
       const s = Math.max(16, Math.min(260, b.size));
       Object.assign(this.box.style, { left: b.x - s / 2 + 'px', top: b.y - s / 2 + 'px', width: s + 'px', height: s + 'px' });
+      this.box.classList.toggle('lock', !!t.locked);
     }
+    const h = t && t.sub && t.sub.screen;
+    this.sub.style.display = h ? 'block' : 'none';
+    if (h) Object.assign(this.sub.style, { left: h.x + 'px', top: h.y + 'px' });
     const n = o.nose;
     this.nose.style.display = n ? 'block' : 'none';
     if (n) Object.assign(this.nose.style, { left: n.x + 'px', top: n.y + 'px' });
@@ -149,6 +179,143 @@ export class PilotHud {
     if (ab !== this.abilKey) this.abil.innerHTML = this.abilKey = ab;
     if (o.hint !== this.hint.textContent) this.hint.textContent = o.hint;
     this.lock.style.display = o.locked ? 'none' : 'block';
+  }
+
+  // The radar around the flown craft, the camera's heading up: your side blue, the enemy red (not while cloaked), the
+  // locked target ringed, fighters small. A dot fades the further it is above or below you.
+  radar(lead, yaw, lock, range) {
+    const cv = this.radarEl,
+      g = cv.getContext('2d'),
+      w = this.pilot.world,
+      me = this.pilot.me,
+      W = cv.width,
+      c = W / 2,
+      k = (c - 6) / range,
+      ca = Math.cos(-yaw + Math.PI / 2),
+      sa = Math.sin(-yaw + Math.PI / 2);
+    g.clearRect(0, 0, W, W);
+    g.fillStyle = 'rgba(0,8,20,.6)';
+    g.beginPath();
+    g.arc(c, c, c - 2, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = 'rgba(160,200,255,.35)';
+    g.lineWidth = 1;
+    for (const r of [c - 2, (c - 2) / 2]) {
+      g.beginPath();
+      g.arc(c, c, r, 0, Math.PI * 2);
+      g.stroke();
+    }
+    const own = this.pilot.craft;
+    for (const u of w.units) {
+      if (u.dead || u.hyper || u.isPad || !(u.player?.id >= 0) || u === lead) continue;
+      const ally = u.player.team === me.team;
+      if (!ally && (u.cloaked || (w.fog && !w.canSee(me, u)))) continue;
+      const dx = u.x - lead.x,
+        dy = u.y - lead.y;
+      if (dx * dx + dy * dy > range * range) continue;
+      const x = c + (dx * ca - dy * sa) * k,
+        y = c - (dx * sa + dy * ca) * k,
+        r = u.isFighter ? 1.6 : Math.max(2.5, Math.min(7, (u.hitRadius || 20) * k * 1.2)),
+        dz = Math.abs((u.z || 0) - (lead.z || 0));
+      g.globalAlpha = Math.max(0.35, 1 - dz / 1500);
+      g.fillStyle = u.squad && u.squad === own ? '#ffd76a' : ally ? PAL.ally : PAL.enemy;
+      g.beginPath();
+      g.arc(x, y, r, 0, Math.PI * 2);
+      g.fill();
+      if (u === lock) {
+        g.globalAlpha = 1;
+        g.strokeStyle = '#ffd76a';
+        g.lineWidth = 2;
+        g.beginPath();
+        g.arc(x, y, r + 4, 0, Math.PI * 2);
+        g.stroke();
+      }
+    }
+    g.globalAlpha = 1;
+    g.fillStyle = '#ffd76a';
+    const a = lead.heading - yaw;
+    g.save();
+    g.translate(c, c);
+    g.rotate(-a);
+    g.beginPath();
+    g.moveTo(0, -7);
+    g.lineTo(5, 5);
+    g.lineTo(-5, 5);
+    g.closePath();
+    g.fill();
+    g.restore();
+  }
+
+  settingsShown() {
+    return !!this.setEl && this.setEl.style.display !== 'none';
+  }
+
+  showSettings(on) {
+    if (on && !this.setEl) this.buildSettings();
+    if (this.setEl) this.setEl.style.display = on ? 'flex' : 'none';
+  }
+
+  // The land Battlefront's settings dialog (SHOOTER_CSS), with the settings a pilot uses: flight scheme, view,
+  // mouse sensitivity, invert and aim assist. Saved under the same key as the land ones.
+  buildSettings() {
+    const P = this.pilot,
+      C = P.cfg,
+      E = (this.setEl = el('div', 'sh-set', document.body));
+    E.style.display = 'none';
+    E.innerHTML =
+      '<div class="sh-frame sh-set-box eaw-frame"><div class="sh-head"><div class="sh-title">Space Battlefront Settings</div></div><div class="sh-set-body"></div><div class="sh-foot"><div></div><button class="sh-go eaw-btn">Done</button></div></div>';
+    for (const ev of ['mousedown', 'mouseup', 'click', 'wheel', 'contextmenu']) E.addEventListener(ev, e => e.stopPropagation());
+    const body = E.querySelector('.sh-set-body');
+    const row = (label, input) => {
+      const r = el('label', 'sh-set-row', body);
+      el('span', '', r).textContent = label;
+      r.appendChild(input);
+    };
+    const pick = (label, key, opts) => {
+      const i = document.createElement('select');
+      i.className = 'eaw-select';
+      for (const [v, t] of opts) {
+        const o = el('option', '', i);
+        o.value = v;
+        o.textContent = t;
+      }
+      i.value = C[key];
+      i.onchange = () => P.setCfg(key, i.value);
+      row(label, i);
+    };
+    const check = (label, key) => {
+      const i = document.createElement('input');
+      i.type = 'checkbox';
+      i.className = 'eaw-check';
+      i.checked = key === 'invert' ? !!C[key] : C[key] !== false;
+      i.onchange = () => P.setCfg(key, i.checked);
+      row(label, i);
+    };
+    pick('Flight controls', 'spaceAim', [
+      ['mouse', 'Mouse aim: the craft flies where you look'],
+      ['classic', 'Classic: W S throttle, A D turn']
+    ]);
+    pick('View', 'spaceView', [
+      ['chase', 'Chase camera'],
+      ['cockpit', 'Cockpit']
+    ]);
+    const wrapEl = el('div', 'sh-set-range'),
+      i = el('input', 'eaw-range', wrapEl),
+      v = el('b', '', wrapEl);
+    i.type = 'range';
+    i.min = 0.2;
+    i.max = 3;
+    i.step = 0.05;
+    i.value = C.sens || 1;
+    v.textContent = (+i.value).toFixed(2);
+    i.oninput = () => {
+      P.setCfg('sens', +i.value);
+      v.textContent = (+i.value).toFixed(2);
+    };
+    row('Mouse sensitivity', wrapEl);
+    check('Invert looking up and down', 'invert');
+    check('Aim assist', 'assist');
+    E.querySelector('.sh-go').onclick = () => P.closeSettings();
   }
 
   shotDown(title, line) {
@@ -272,6 +439,7 @@ export class PilotHud {
     g.fillRect(0, 0, W, H);
     for (const u of w.units) {
       if (u.dead || u.hyper || !(u.player?.id >= 0) || u.isPad) continue;
+      if (u.cloaked && u.player.team !== me.team) continue;
       const [x, y] = at(u.x, u.y),
         r = u.isFighter ? 1.2 : Math.max(2, Math.min(6, (u.hitRadius || 20) / 60));
       g.fillStyle = u.player.team === me.team ? PAL.ally : PAL.enemy;
@@ -302,6 +470,7 @@ export class PilotHud {
     this.root.remove();
     this.down.remove();
     this.panel.remove();
+    this.setEl?.remove();
     document.body.classList.remove('space-pilot', 'chase-view');
   }
 }
