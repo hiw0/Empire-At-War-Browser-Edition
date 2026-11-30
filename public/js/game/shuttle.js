@@ -275,7 +275,7 @@ export class ShuttleWaves {
     let pick = null;
     for (const e of rest) {
       let z = e.who !== 'bot' && e.point ? this.near(zones, e.point) || e.point : null;
-      if (!z && zones.length) z = e.car ? zones[Math.floor(Math.random() * zones.length)] : (pick ||= this.sh.front?.pick(side, zones) || zones[(this.turn = ((this.turn ?? -1) + 1) % zones.length)]);
+      if (!z && zones.length) z = e.car ? this.sh.front?.pick(side, zones) || zones[Math.floor(Math.random() * zones.length)] : (pick ||= this.sh.front?.pick(side, zones) || zones[(this.turn = ((this.turn ?? -1) + 1) % zones.length)]);
       if (!z) {
         this.direct(side, e);
         continue;
@@ -445,11 +445,17 @@ export class ShuttleWaves {
           t.roomY = c.y;
         }
         const at = t ? { x: t.x, y: t.y } : F.o,
-          bots = [];
+          bots = [],
+          // shot down while its riders were still being made: the flight may be gone from step() already
+          down = () => !!t && !!(t.craft?.dead || t.craft?.gone);
         for (const e of F.load) {
           const u = await this.make(side, e, at, F.face);
           if (!u) {
             this.lose(e);
+            continue;
+          }
+          if (down()) {
+            this.drown(F, e, u);
             continue;
           }
           if (e.who === 'bot') {
@@ -463,6 +469,11 @@ export class ShuttleWaves {
           } else this.out(e, u);
         }
         F.forceAt = w.time + WAVE.out;
+        if (down()) {
+          // land.js would hold them in a craft it has already dropped
+          for (const u of bots) this.drown(F, byUnit.get(u), u);
+          return [];
+        }
         if (!t) {
           for (const u of bots) this.out(byUnit.get(u), u);
           F.gone = true;
@@ -570,18 +581,22 @@ export class ShuttleWaves {
   // Left for the force-out they walked out of the wreck later: the player was pulled into that body after
   // he had already been sent back to the deploy screen, or it stood there for good with its AI off.
   sunk(F) {
-    const w = this.sh.world;
     for (const [e, u] of [...F.inside]) {
       F.inside.delete(e);
       F.pos.delete(e.sid);
-      if (w.loseInTransport) w.loseInTransport(u);
-      else u.dead = u.gone = true;
-      if (e.who !== 'me') this.lose(e);
-      // roomFrame may have seen the wreck first and already sent the player back to the deploy screen
-      else if (this.room && this.room.F === F) {
-        this.endRoom();
-        this.sh.boardFailed(true);
-      }
+      this.drown(F, e, u);
+    }
+  }
+
+  drown(F, e, u) {
+    const w = this.sh.world;
+    if (w.loseInTransport) w.loseInTransport(u);
+    else u.dead = u.gone = true;
+    if (e.who !== 'me') this.lose(e);
+    // roomFrame may have seen the wreck first and already sent the player back to the deploy screen
+    else if (this.room && this.room.F === F) {
+      this.endRoom();
+      this.sh.boardFailed(true);
     }
   }
 

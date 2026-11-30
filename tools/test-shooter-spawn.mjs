@@ -424,7 +424,183 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   assert(h && !sh.front.safe(h), 'a hero taken over mid-fight does not');
 }
 
+// Bug 21, late riders: the craft is shot down while the riders are still being made. The flight is over by
+// then, so each one made afterwards goes down with it instead of waiting in the bay of a flight nobody steps.
+{
+  clear();
+  sh.waves = new ShuttleWaves(sh);
+  failed.length = 0;
+  possessed.length = 0;
+  Object.assign(sh, { state: 'dead', body: null, classes: () => [{ unit: soldierT, company: soldierT, foot: true, cost: 0 }] });
+  const W = sh.waves,
+    craft = { dead: false },
+    t = { craft, inst: null, x: 900, y: 100, holder: new THREE.Object3D() },
+    raw = sh.spawnClassRaw,
+    made = [];
+  let open = null,
+    peerGot = 'none',
+    botGot = 'none';
+  sh.spawnClassRaw = (c, o, face, side) =>
+    new Promise(r => {
+      const go = () => {
+        const q = trooper(o.x, o.y, side).squad;
+        made.push(q.members[0]);
+        r(q);
+      };
+      if (open === null) open = go;
+      else go();
+    });
+  W.add({ side: 0, who: 'me', cls: {}, unit: soldierT, company: soldierT, point: padB });
+  W.add({ side: 0, who: 5, cls: {}, unit: soldierT, company: soldierT, point: padB, resolve: u => (peerGot = u) });
+  const F = [...W.flights.values()][0];
+  W.seat(F, { side: 0, who: 'bot', unit: soldierT, company: soldierT, done: q => (botGot = q) });
+  assert.equal(F.load.length, 3, 'the player, a peer and a bot share the shuttle');
+  F.t = t;
+  const going = calls.at(-1).opts.cargo(t);
+  await tick();
+  assert(open, "the player's soldier is still being made");
+  craft.dead = true;
+  W.step();
+  assert(!W.flights.has(F.key), 'the empty flight of a downed craft is over');
+  open();
+  const list = await going;
+  assert.deepEqual(list, [], 'no bot is handed back to sit in the wreck');
+  const bot = world.units.find(u => u !== made[0] && u !== made[1]);
+  assert(made.length === 2 && made.every(u => u.dead && !u.inside), 'the player and the peer made after the crash go down with it');
+  assert(bot && bot.dead, 'and so does the bot');
+  assert.equal(F.inside.size, 0, 'nobody is left in the bay of a flight nobody steps');
+  assert.equal(peerGot, null, "the peer's deploy is answered: no body");
+  assert(botGot !== 'none', "the bot's spawn is settled");
+  assert.deepEqual(failed, [true], 'the player is told he was shot down');
+  assert(!W.inRoom());
+  assert.equal(possessed.length, 0);
+  sh.spawnClassRaw = raw;
+}
+
+// Bug 22, peers: Enter beside a shuttle with a vehicle in its bay takes the free vehicle next to it, as on the host.
+{
+  clear();
+  sh.crewed.clear();
+  sh.remotes.clear();
+  const crew = () => ({ in: null, claim: null, gunner: null, gunClaim: null, guns: false }),
+    bay = unit(tankT, 10, 0, 0, { kind: 'VEHICLE', hitRadius: 10, inside: { dead: false } }),
+    free = unit(tankT, 40, 0, 0, { kind: 'VEHICLE', hitRadius: 10 });
+  bay.squad.crew = crew();
+  free.squad.crew = crew();
+  sh.crewed.add(bay.squad);
+  sh.crewed.add(free.squad);
+  const peer = trooper(5, 0);
+  peer.remote = { peer: 3, s: [] };
+  sh.remotes.set(3, peer);
+  const got = sh.remoteSeat(3);
+  assert.equal(got && got.id, free, 'the peer gets into the free vehicle, not the one in the bay');
+  assert.equal(bay.squad.crew.in, null);
+  // and the bay vehicle is not offered to clients as a ride
+  sh.game.shooterNet = { idOf: v => v.squad.id };
+  free.squad.crew.in = null;
+  const ids = sh.freeRideIds();
+  assert.deepEqual(ids[0], [free.squad.id], 'only the vehicle on the ground is a ride: ' + JSON.stringify(ids));
+  sh.game.shooterNet = null;
+  sh.crewed.clear();
+  sh.remotes.clear();
+}
+
+// Spawn protection ends on getting into a vehicle (a light vehicle's crew dies with it) and on an ability that
+// goes off, not only on a shot; a failed cast keeps it.
+{
+  clear();
+  world.time = 900;
+  const u = trooper(0, 0);
+  sh.front.protect(u);
+  sh.castAs(u, () => 'Recharging (3s)');
+  assert(sh.front.safe(u), 'an ability that did not go off keeps the protection');
+  sh.castAs(u, () => true);
+  assert(!sh.front.safe(u), 'one that did ends it');
+  const d = trooper(0, 0),
+    g = trooper(0, 0),
+    v = unit(tankT, 0, 0, 0, { kind: 'VEHICLE', hitRadius: 10 });
+  v.squad.crew = { in: null, claim: null, gunner: null, gunClaim: null, guns: true };
+  sh.front.protect(d);
+  sh.front.protect(g);
+  sh.board(d, v.squad);
+  sh.seat(g, v.squad);
+  assert(!sh.front.safe(d) && !sh.front.safe(g), 'getting in ends it, for the driver and the gunner');
+  d.inside = undefined;
+  world.hurt(d, 40, null);
+  assert.equal(d.health, 60, 'so the hit that kills the crew of a wrecked light vehicle lands');
+}
+
+// A conquest life is held for a deploy from the deploy screen of a peer, and spent by a ride's soldier.
+{
+  clear();
+  sh.waves = new ShuttleWaves(sh);
+  const pool = { gid: 9, side: 0, type: soldierT, units: [soldierT], lives: 2, size: 4, alive: 1, pending: 1 },
+    card = { unit: soldierT, company: type('Pool'), units: [soldierT], foot: true, cost: 0, gid: 9 };
+  sh.conquest = { ready: true, pools: new Map([[9, pool]]), byUnit: new Map() };
+  Object.assign(sh, { classes: () => [card], tickets: null });
+  sh.cfg.shuttle = false;
+  assert.equal(await sh.remoteDeploy(11, 'Pool', 100, 100), null, 'no life to spare: no direct deploy for a peer');
+  sh.cfg.shuttle = true;
+  assert.equal(await sh.remoteDeploy(11, 'Pool', 100, 100), null, 'nor a shuttle seat');
+  pool.pending = 0;
+  let done = false;
+  sh.remoteDeploy(12, 'Pool', 100, 100).then(() => (done = true));
+  await tick();
+  assert.equal(pool.pending, 1, "a peer's shuttle seat holds the last life");
+  const F = [...sh.waves.flights.values()].find(f => f.load.some(e => e.who === 12));
+  sh.waves.lose(F.load.find(e => e.who === 12));
+  await tick();
+  assert(done && pool.pending === 0, 'and gives it back when he never lands');
+
+  // A ride's soldier from a conquest company counts against it; with no life to spare a crewman drives instead.
+  const v = unit(tankT, 0, 0, 0, { kind: 'VEHICLE', hitRadius: 10 });
+  v.squad.crew = { in: null, claim: null, gunner: null, gunClaim: null, guns: false };
+  pool.alive = 0;
+  const r = await sh.rideBody(v.squad, 0, card);
+  assert(r && sh.conquest.byUnit.get(r) === 9, "the ride's soldier is one of the company's");
+  assert.equal(pool.alive, 1);
+  assert.equal(pool.pending, 0);
+  pool.alive = 2;
+  const c2 = await sh.rideBody(v.squad, 0, card);
+  assert(c2 && !sh.conquest.byUnit.has(c2), 'a company with no life left sends a plain crewman');
+  assert.equal(pool.alive, 2, 'who costs it nothing');
+  assert.equal(pool.pending, 0);
+  sh.conquest = null;
+}
+
+// The front: enemy gun emplacements contest a post, and bot vehicles land by the fight like the soldiers.
+{
+  clear();
+  world.time += 5;
+  const mid = { x: 1000, y: 0, reinforce: true, side: 0 },
+    hot = { x: 1600, y: 0, reinforce: true, side: 0 },
+    far = { x: 0, y: 0, reinforce: true, side: 0 },
+    spots = [far, mid, hot];
+  world.points = [mid, hot, { x: 2400, y: 0, reinforce: true, side: 1 }];
+  trooper(1300, 50, 0);
+  trooper(1650, 300, 1);
+  trooper(1620, 20, 1);
+  unit(type('Turret'), 1050, 80, 1, { structure: true, speed: 0, weapon: {} });
+  assert(sh.front.contested(0, mid), 'an enemy turret beside a post contests it');
+  assert.equal(sh.front.choose(0, spots), far, 'and a post under its guns is not the default');
+  world.units.pop();
+  world.time += 2;
+  assert(!sh.front.contested(0, mid));
+  sh.points = () => spots;
+  sh.waves = new ShuttleWaves(sh);
+  calls.length = 0;
+  for (let i = 0; i < 3; i++) sh.waves.add({ side: 0, who: 'bot', unit: tankT, company: tankT, car: true, done: () => {} });
+  world.time = sh.waves.next[0];
+  sh.waves.step();
+  assert(calls.length >= 1);
+  assert(
+    calls.every(c => Math.hypot(c.x - mid.x, c.y - mid.y) <= 400),
+    'bot vehicle drops fly to the post by the fight too: ' + calls.map(c => [c.x, c.y])
+  );
+  sh.points = () => [padA, padB];
+}
+
 console.log(
-  'PASS: shooter spawn - conquest life held by a shuttle deploy, squad spawn beside the leader, riders lost with a downed shuttle, no boarding a vehicle in the bay, front-aware spawn points, contested posts, spawn protection'
+  'PASS: shooter spawn - conquest life held by a shuttle deploy, a peer deploy and a ride, squad spawn beside the leader, riders lost with a downed shuttle (in the bay or still being made), no boarding a vehicle in the bay (host or peer), front-aware spawn points for soldiers and vehicles, contested posts (turrets too), spawn protection ending on a shot, an ability or boarding'
 );
 process.exit(0);

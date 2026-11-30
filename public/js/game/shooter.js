@@ -4423,6 +4423,8 @@ export class Shooter {
   // anyone else still walking to this seat, who would otherwise stay frozen.
   board(u, q) {
     const v = q.members[0];
+    // spawn protection stays outside: a light vehicle's crew dies with it
+    this.front?.fired(u);
     u.inside = v;
     u.gunner = false;
     u.path.length = 0;
@@ -4438,6 +4440,7 @@ export class Shooter {
 
   seat(u, q) {
     const v = q.members[0];
+    this.front?.fired(u);
     u.inside = v;
     u.gunner = false;
     u.path.length = 0;
@@ -5694,7 +5697,8 @@ export class Shooter {
         if (u !== bot) this.discard(u.squad);
         return;
       }
-      this.role = foot ? this.roleOf(foot, this.classes()) : 'trooper';
+      // a crewman when the company had no life to spare
+      this.role = foot && u.type?.name === foot.unit.name ? this.roleOf(foot, this.classes()) : 'trooper';
       this.possess(u.squad, u, false);
       if (!q.dead && q.members.length && !q.crew.in) this.drive(q);
       return;
@@ -5933,7 +5937,7 @@ export class Shooter {
       bd = Infinity;
     for (const q of this.crewed) {
       const v = q.members[0];
-      if (!v || v.dead || q.crew.in || q.side !== u.side) continue;
+      if (!v || v.dead || v.inside || q.crew.in || q.side !== u.side) continue;
       const d = Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius;
       if (d < REMOTE.reach && d < bd) {
         bd = d;
@@ -6057,7 +6061,10 @@ export class Shooter {
       was = this.castBy;
     this.castBy = by;
     try {
-      return fn(a, b, c);
+      const why = fn(a, b, c);
+      // an ability that went off ends spawn protection, as a shot does
+      if (!(typeof why === 'string' && why)) this.front?.fired(by);
+      return why;
     } finally {
       this.castBy = was;
       for (let i = n0; E && i < E.length; i++) {
@@ -6814,12 +6821,24 @@ export class Shooter {
       this.eject(bot, q, false);
       return bot;
     }
-    const t = foot ? foot.unit : this.crewType(side);
-    if (!t || !v) return null;
+    // A conquest company's soldier spends one of its lives, like any deploy; with none to spare a crewman drives.
+    const free = foot && this.holdLife(foot),
+      t = free ? foot.unit : this.crewType(side);
+    if (!t || !v) {
+      if (free) free();
+      return null;
+    }
     const a = v.heading + Math.PI / 2,
-      o = w.nearestOpen(v.x + Math.cos(a) * (v.hitRadius + 12), v.y + Math.sin(a) * (v.hitRadius + 12)) || { x: v.x, y: v.y },
+      o = w.nearestOpen(v.x + Math.cos(a) * (v.hitRadius + 12), v.y + Math.sin(a) * (v.hitRadius + 12)) || { x: v.x, y: v.y };
+    let sq = null;
+    try {
       // Kept, like the crew in crewVehicles, so a lifted guard cannot trim him.
       sq = await this.spawnKept(t.name, o.x, o.y, v.heading, side);
+      // counted alive before the held life goes back
+      if (sq && free && foot.gid) this.claimFor(sq, foot.gid);
+    } finally {
+      if (free) free();
+    }
     return (sq && sq.members[0]) || null;
   }
 
@@ -8386,7 +8405,8 @@ export class Shooter {
     else this.pick = cls.find(c => c.unit === this.pick.unit && c.vehicle === this.pick.vehicle);
     // Until the player picks one himself, the spawn point follows the front.
     if (!this.from || !pts.includes(this.from)) this.fromSet = false;
-    if (!this.fromSet) this.from = this.front?.choose(this.me, pts, this.from) || pts[0] || null;
+    // Squad spots stay the player's own pick: they skip the shuttle, so the default keeps the waves.
+    if (!this.fromSet) this.from = this.front?.choose(this.me, pts.filter(p => !p.squad), this.from) || pts[0] || null;
     const key = cls.map(c => c.unit.name + c.cost + (c.vehicle ? 'v' : '')).join() + '|' + this.pick?.unit.name + '|' + heroOk;
     if (key !== this.listKey) {
       this.listKey = key;

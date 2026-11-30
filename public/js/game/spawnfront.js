@@ -23,16 +23,22 @@ export class SpawnFront {
   }
 
   // Who is where for one side, kept for a second: the foes it faces, and where it should land. That is its soldiers
-  // in a fight; with no fight anywhere, the posts it does not hold, then simply the foes.
+  // in a fight; with no fight anywhere, the posts it does not hold, then simply the foes. Enemy turrets and armed
+  // buildings do not move or make a front, but they shoot whoever lands beside them, so they count against a point.
   picture(side) {
     const sh = this.sh,
       w = sh.world;
     let P = this.seen.get(side);
     if (P && w.time < P.until) return P;
     const friends = [],
-      foes = [];
+      foes = [],
+      guns = [];
     for (const u of w.units) {
-      if (u.dead || u.gone || u.inside || u.structure || !(u.side >= 0) || u.side === w.wild || !(u.speed > 0) || u.squad?.native) continue;
+      if (u.dead || u.gone || u.inside || !(u.side >= 0) || u.side === w.wild || u.squad?.native) continue;
+      if (u.structure || !(u.speed > 0)) {
+        if ((u.weapon || u.guns?.length) && !w.ally(u.side, side)) guns.push(u);
+        continue;
+      }
       if (sh.isDummy?.(u.type)) continue;
       (w.ally(u.side, side) ? friends : foes).push(u);
     }
@@ -40,16 +46,18 @@ export class SpawnFront {
     let aim = friends.filter(f => foes.some(e => (e.x - f.x) ** 2 + (e.y - f.y) ** 2 < R2));
     if (!aim.length) aim = (w.points || []).filter(p => !(p.side >= 0 && w.ally(p.side, side)) && !p.home);
     if (!aim.length) aim = foes;
-    P = { until: w.time + FRONT.every, foes, aim };
+    P = { until: w.time + FRONT.every, foes, aim, guns };
     this.seen.set(side, P);
     return P;
   }
 
-  // Foes close to a spawn point, a vehicle counting as three; above zero the point is contested.
+  // Foes close to a spawn point, a vehicle or a gun emplacement counting as three; above zero the point is contested.
   threat(side, p) {
     let n = 0;
     if (!p) return n;
-    for (const e of this.picture(side).foes) if (dist(e, p) < FRONT.hot) n += e.foot ? 1 : 3;
+    const P = this.picture(side);
+    for (const e of P.foes) if (dist(e, p) < FRONT.hot) n += e.foot ? 1 : 3;
+    for (const g of P.guns) if (dist(g, p) < FRONT.hot) n += 3;
     return n;
   }
 
@@ -67,6 +75,7 @@ export class SpawnFront {
       if (d < FRONT.hot) s += (e.foot ? 1 : 3) * FRONT.foe;
       if (d < FRONT.close) s += FRONT.pinned;
     }
+    for (const g of P.guns) if (dist(g, p) < FRONT.hot) s += 3 * FRONT.foe;
     for (const a of P.aim) far = Math.min(far, dist(a, p));
     return s + (far < Infinity ? far : 0);
   }
@@ -97,8 +106,8 @@ export class SpawnFront {
   }
 
   // Spawn protection: no damage for a moment after landing, so a soldier is not shot before he can see where he is.
-  // It rides on the world's own invulnerability, so every kind of damage respects it; firing ends it early, so it
-  // cannot be used to win a fight. Kept apart from any longer invulnerability the unit has from elsewhere.
+  // It rides on the world's own invulnerability, so every kind of damage respects it; firing, casting an ability
+  // or getting into a vehicle ends it early, so it cannot be used to win a fight or to outlive a wrecked ride. Kept apart from any longer invulnerability the unit has from elsewhere.
   protect(u, secs = FRONT.safe) {
     if (!u || u.dead) return;
     const S = u.spawnSafe,
