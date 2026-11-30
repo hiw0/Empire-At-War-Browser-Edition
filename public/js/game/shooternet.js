@@ -157,6 +157,7 @@ export class ShooterNet {
     else if (m.k === 'sh-cmd') this.game.shooter?.ov?.remoteCommand(from, m.cmd);
     else if (m.k === 'sh-free') this.game.shooter?.ov?.remoteFree(from);
     else if (m.k === 'sh-sq') this.game.shooter?.orders?.remote(from, m);
+    else if (m.k === 'sh-orb') this.game.shooter?.orbit?.remoteCall(from, m);
     else if (m.k === 'sh-take') {
       const sh = this.game.shooter,
         got = sh?.ov?.remoteTake(from, +m.id || 0);
@@ -678,6 +679,7 @@ export class ShooterNet {
     else if (ev[0] === 'seat') this.game.shooter?.waves?.netSeats(+ev[1], ev[2]);
     else if (ev[0] === 'stand') this.game.shooter?.waves?.netStand(+ev[1], String(ev[2]));
     else if (ev[0] === 'sky') this.game.shooter?.sky?.netFleet(ev[1], ev[2]);
+    else if (ev[0] === 'orb' || ev[0] === 'orc') this.game.shooter?.orbit?.netEvent(ev);
     else if (ev[0] === 'die') {
       const u = this.byId.get(ev[1]);
       if (!u || u.dead) return;

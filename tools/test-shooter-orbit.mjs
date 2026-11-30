@@ -707,7 +707,286 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
   plain.sky.dispose();
 }
 
+// Orbital strikes for the player. A land world from the LandWorld prototype as in test-land-bombard.mjs, a shooter
+// stub on it with the orbit front: gating, opening barrage, reserve window, the strike key, peers, clients.
+const { LandWorld } = await import('../public/js/game/land.js');
+const { setupBombard, bombardOf, bombRunOf, canBombard, bombardCharge } = await import('../public/js/game/landbase.js');
+const { seedSim } = await import('../public/js/game/simrandom.js');
+const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
+seedSim(11);
+const MIN_BOMBARD = db.constants.num('Min_Bombard_Interval_Seconds', 260);
+const landWorld = (factions = ['Empire', 'Rebel'], teams = [0, 1]) =>
+  Object.assign(Object.create(LandWorld.prototype), {
+    factions,
+    team: teams,
+    campaign: false,
+    time: 0,
+    n: 150,
+    units: [],
+    squads: [],
+    sites: [],
+    points: [],
+    pings: [],
+    reveals: [],
+    revealUntil: [0, 0],
+    shields: [],
+    shots: [],
+    bombing: [],
+    effects: [],
+    owned: [new Set(), new Set()],
+    fowOn: false,
+    sidePlayers: [{}, {}],
+    groundZ: () => 0
+  });
+const striker = ({ setup, w, me = 0, cfg = {}, client = false, peers = [] }) => {
+  const flashes = [],
+    said = [],
+    sent = [],
+    events = [];
+  const sh = {
+    world: w,
+    me,
+    cfg,
+    state: 'alive',
+    aim: { x: 1500, y: 1500 },
+    netClient: client,
+    remotes: new Map(),
+    flashes,
+    said,
+    sent,
+    game: {
+      world: w,
+      factions: w.factions.map(f => f.toUpperCase()),
+      teams: w.team.slice(),
+      setup,
+      map: { playMin: [0, 0], playMax: [3000, 3000] },
+      shooterNet: { peers: new Set(peers), events, session: { send: (to, m) => sent.push([to, m]) } }
+    },
+    peerSide: p => (p >= 100 ? 1 : 0),
+    flash: t => flashes.push(t),
+    announce: (t, tone) => said.push([t, tone]),
+    keyText: () => 'U'
+  };
+  sh.orbit = new OrbitFront(sh);
+  return sh;
+};
+const step = (sh, until) => {
+  for (const w = sh.world; w.time < until; ) {
+    w.time = Math.round((w.time + 0.25) * 100) / 100;
+    sh.orbit.tick();
+  }
+};
+// invading after winning orbit, straight after the space battle
+const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 1000, planet: { lastSpaceConflict: 995 } });
+{
+  // gating: the skirmish rule armed both sides (as a Combined battle starts); the orbit leaves only the holder's
+  const w = landWorld();
+  setupBombard(w, null);
+  assert(bombardOf(w, 0).present && bombardOf(w, 1).present, 'the skirmish rule arms every playable faction');
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w });
+  assert.equal(sh.orbit.rec.fresh, true);
+  sh.orbit.strikes.gate();
+  assert.equal(bombardOf(w, 0).present, true, 'the holder keeps its bombardment');
+  assert.equal(bombardOf(w, 1).present, false, 'the side under an enemy orbit has none');
+  assert.equal(bombardOf(w, 0).readyAt, ORBIT.barrage, 'fresh from the space battle: the opening barrage is ready at 45 s');
+  // not fresh: the data interval
+  const w2 = landWorld();
+  setupBombard(w2, null);
+  const sh2 = striker({ setup: { mode: 'land', campaign: winCb }, w: w2 });
+  sh2.orbit.strikes.gate();
+  assert.equal(bombardOf(w2, 0).readyAt, MIN_BOMBARD, 'no barrage long after the space battle');
+  // a galactic battle as the land game sets it up: only the ships in orbit give bombardment
+  const w3 = landWorld();
+  setupBombard(w3, freshCb());
+  const sh3 = striker({ setup: { mode: 'land', campaign: freshCb() }, w: w3 });
+  step(sh3, 1);
+  assert(sh3.orbit.strikes.gated, 'gated on the first host tick past 0.5 s');
+  assert.equal(bombardOf(w3, 0).present, true);
+  assert(!w3.orbitals[1]?.present, 'the defender has none');
+  assert.equal(bombardOf(w3, 0).readyAt, 0.5 + ORBIT.barrage, 'barrage counted from the gating tick');
+  // without a record (a plain skirmish) the skirmish rule stands
+  const w4 = landWorld();
+  setupBombard(w4, null);
+  const sh4 = striker({ setup: { mode: 'land' }, w: w4 });
+  step(sh4, 1);
+  assert(bombardOf(w4, 0).present && bombardOf(w4, 1).present && bombardOf(w4, 0).readyAt === MIN_BOMBARD, 'a plain skirmish keeps both');
+}
+{
+  // a call before ready, then the reserve window: the AI is kept off the ready strike for 30 s while a human plays
+  const w = landWorld();
+  setupBombard(w, null);
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w });
+  step(sh, 1);
+  const ready = bombardOf(w, 0).readyAt;
+  assert.equal(sh.orbit.call(), 'Orbital bombardment ready in 0:45', 'a call before ready says when');
+  assert.deepEqual(sh.flashes, ['Orbital bombardment ready in 0:45']);
+  assert.equal(bombardOf(w, 0).run, null, 'and fires nothing');
+  assert.equal(sh.orbit.strikes.text(0), 'BOMBARDMENT 0:45', 'the chip counts down');
+  w.sidePlayers[0].bombardmentOff = false; // a script's Disable_Orbital_Bombardment(false)
+  step(sh, ready);
+  assert.equal(w.sidePlayers[0].bombardmentOff, true, 'ready: held back from the AI');
+  assert.equal(canBombard(w, 0), false, "the side's AI cannot call it");
+  assert(sh.orbit.held(0));
+  assert.equal(sh.orbit.strikes.text(0), 'U: BOMBARDMENT READY', 'the chip says ready, with the key');
+  assert.equal(sh.orbit.strikes.ready(0, 'orbital'), true, 'the player still can');
+  step(sh, ready + ORBIT.reserve + 0.5);
+  assert.equal(w.sidePlayers[0].bombardmentOff, false, "the window over: the script's value is back");
+  assert.equal(canBombard(w, 0), true, 'the AI may use it now');
+  step(sh, ready + ORBIT.reserve + 5);
+  assert.equal(w.sidePlayers[0].bombardmentOff, false, 'no second window on the same charge');
+  // the AI used it, the next charge opens a new window
+  bombardOf(w, 0).readyAt = w.time + 1;
+  bombardOf(w, 0).countdownStart = w.time;
+  step(sh, w.time + 0.5);
+  delete w.sidePlayers[0].bombardmentOff;
+  step(sh, w.time + 1);
+  assert.equal(w.sidePlayers[0].bombardmentOff, true, 'the next charge is held again');
+  step(sh, w.time + ORBIT.reserve + 1);
+  assert.equal(w.sidePlayers[0].bombardmentOff, undefined, 'and given back as it was (never set)');
+  // a strike a script switched off is not held, and the flag is not touched
+  w.sidePlayers[0].bombardmentOff = true;
+  bombardOf(w, 0).readyAt = w.time + 1;
+  step(sh, w.time + 2);
+  assert(!sh.orbit.held(0));
+  assert.equal(sh.orbit.call(), 'Orbital bombardment is not available now');
+  assert.equal(w.sidePlayers[0].bombardmentOff, true);
+  // no human on side 1: nothing held there
+  assert.equal(w.sidePlayers[1].bombardmentOff, undefined);
+}
+{
+  // the player's call at the crosshair, a peer's call, the clients' replay
+  const w = landWorld();
+  setupBombard(w, null);
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w, peers: [5, 100] });
+  step(sh, 46);
+  assert(sh.orbit.held(0), 'held for the player');
+  const N = sh.game.shooterNet;
+  const orc = N.events.filter(e => e[0] === 'orc');
+  assert(orc.length >= 2, 'the charge goes out when it changes');
+  N.events.length = 0;
+  // a peer of the side under the enemy orbit cannot call the holder's strike
+  sh.remotes.set(100, { side: 1, dead: false });
+  assert.equal(sh.orbit.remoteCall(100, { k: 'sh-orb', kind: 'orbital', x: 900, y: 900 }), 'The enemy holds the orbit: no strikes from there');
+  assert.deepEqual(sh.sent.at(-1), [100, { k: 'sh-why', t: 'The enemy holds the orbit: no strikes from there' }], 'refused with sh-why');
+  assert.equal(bombardOf(w, 0).run, null, "the holder's strike is untouched");
+  assert.equal(sh.orbit.remoteCall(9, { k: 'sh-orb', x: 1, y: 2 }), 'Deploy first to call a strike', 'a peer with no soldier');
+  assert.equal(sh.orbit.remoteCall(100, { k: 'sh-orb', x: 'x', y: 2 }), null, 'junk is dropped');
+  // a peer of the holding side: the spot is kept on the map
+  sh.remotes.set(5, { side: 0, dead: false });
+  assert.equal(sh.orbit.remoteCall(5, { k: 'sh-orb', kind: 'orbital', x: 9000, y: 1200 }), null);
+  const run = bombardOf(w, 0).run;
+  assert(run && run.x === 3000 && run.y === 1200, 'fired at the clamped spot');
+  assert(!sh.orbit.held(0) && w.sidePlayers[0].bombardmentOff === undefined, 'the window is closed by the call');
+  const orb = N.events.find(e => e[0] === 'orb');
+  assert.deepEqual(orb, ['orb', 'orbital', 0, 3000, 1200, run.di], 'the host queues the strike with its scatter start');
+  assert(sh.said.some(([t, tone]) => /^Strike inbound: our orbital bombardment/.test(t) && tone === 'good'), 'the host player is told');
+  assert.equal(sh.orbit.strikes.rings.length, 1, 'and gets the ring');
+  assert.equal(sh.orbit.call(), 'Orbital bombardment already under way', 'a second call while it falls');
+  step(sh, w.time + 1);
+  assert.equal(N.events.filter(e => e[0] === 'orb').length, 1, 'one event per strike');
+
+  // the client: the host's charge for its chip, the strike replayed on its own world, harmlessly
+  const cw = landWorld();
+  setupBombard(cw, null);
+  cw.time = 7;
+  let hurts = 0;
+  cw.hurt = () => hurts++;
+  const T = { bool: () => true, str: () => '', num: (k, d) => d, name: 'Dummy' },
+    victims = [0, 1].map(side => ({ side, x: 3000, y: 1200, z: 0, dead: false, health: 100, maxHealth: 100, armor: '', type: T }));
+  cw.units.push(...victims);
+  const cl = striker({ setup: { mode: 'land', campaign: freshCb() }, w: cw, me: 1, client: true });
+  assert.equal(cl.orbit.strikes.text(0), '', 'a client shows nothing before the host speaks');
+  cl.orbit.netEvent(['orc', sh.orbit.strikes.rows().out]);
+  assert.equal(cl.orbit.strikes.text(0), sh.orbit.strikes.text(0), "the client's chip matches the host's");
+  assert.equal(bombardOf(cw, 1).present, false, 'and the denied side shows none');
+  cl.orbit.netEvent(orb);
+  const crun = bombardOf(cw, 0).run;
+  assert(crun && crun.x === 3000 && crun.y === 1200, 'the client replays the strike');
+  assert.equal(crun.di, run.di, 'from the same scatter start');
+  assert(cl.said.some(([t, tone]) => /^Strike inbound: enemy orbital bombardment/.test(t) && tone === 'bad'), 'the enemy is warned');
+  assert.equal(cl.orbit.strikes.rings.length, 1, 'and gets the ring');
+  for (let i = 0; i < 200 && bombardOf(cw, 0).run; i++) {
+    cw.time += 0.1;
+    cl.orbit.clientTick(0.1);
+  }
+  assert.equal(bombardOf(cw, 0).run, null, 'the client steps the replay to its end');
+  assert(cw.shots.length > 2, 'its shells fall');
+  for (const s of cw.shots) s.onLand(s);
+  assert(hurts > 0, 'they land on the enemy');
+  assert(victims.every(u => u.health === 100 && !u.dead), "but the client's world takes no damage: the host's does");
+  cw.time += 30;
+  cl.orbit.clientTick(0.1);
+  assert.equal(cl.orbit.strikes.rings.length, 0, 'the ring goes with the strike');
+  // a client's key asks the host, with its guess of the strike
+  cl.orbit.netEvent(['orc', [[1, -50, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]]);
+  cl.me = 0;
+  cl.aim = { x: 812.34, y: 99.99 };
+  assert.equal(cl.orbit.call(), null);
+  assert.deepEqual(cl.sent.at(-1), [0, { k: 'sh-orb', kind: 'orbital', x: 812.3, y: 100 }]);
+  cl.state = 'dead';
+  assert.equal(cl.orbit.call(), 'Deploy first to call a strike');
+
+  // a bombing run, whoever calls it, is told too, with its bomber type
+  w.bombing.push({ side: 0, x: 700, y: 800, type: db.type('TIE_Bomber_Bombing_Run'), flown: false, bombs: [] });
+  step(sh, w.time + 0.5);
+  assert.deepEqual(N.events.filter(e => e[0] === 'orb').at(-1), ['orb', 'bomb', 0, 700, 800, 0, 'TIE_Bomber_Bombing_Run']);
+  sh.orbit.dispose();
+  assert.equal(sh.orbit.strikes.rings.length, 0);
+}
+{
+  // a Combined battle in a mirror match: the holder's bombers on its own side, not the first Empire side
+  const w = landWorld(['Empire', 'Empire']);
+  setupBombard(w, null);
+  const rec = {
+    v: 1,
+    src: 'combined',
+    raid: false,
+    fresh: false,
+    defender: 1,
+    teams: [
+      { faction: 'EMPIRE', ships: [], bombard: null, bombers: null, station: null },
+      { faction: 'EMPIRE', ships: ['Star_Destroyer'], bombard: 'Star_Destroyer', bombers: { type: 'TIE_Bomber_Bombing_Run', count: 3 }, station: null }
+    ]
+  };
+  const sh = striker({ setup: { mode: 'land', orbit: rec }, w, me: 1 });
+  step(sh, 1);
+  assert.equal(bombRunOf(w, 1).present, true, 'the holder gets the bombing run');
+  assert.equal(bombRunOf(w, 1).type, db.type('TIE_Bomber_Bombing_Run'));
+  assert.equal(bombRunOf(w, 0).present, false, 'the other Empire side does not');
+  assert.equal(bombardOf(w, 1).ship, db.type('Star_Destroyer'), "bombardment from the holder's real ship");
+  assert.equal(bombardOf(w, 0).present, false, 'the skirmish rule is lifted for the side that lost orbit');
+  const mmss = t => `${Math.floor(Math.ceil(t) / 60)}:${String(Math.ceil(t) % 60).padStart(2, '0')}`;
+  assert.equal(
+    sh.orbit.strikes.text(1),
+    `BOMBARDMENT ${mmss(bombardOf(w, 1).readyAt - w.time)}  ·  BOMBING RUN ${mmss(bombRunOf(w, 1).readyAt - w.time)}`,
+    'the chip lists both strikes with their time to go'
+  );
+  assert.equal(mmss(119.5), '2:00');
+  assert(bombardCharge(w, 1) < 1);
+}
+{
+  // "Orbit rules" off: nothing gated, held or sent, and the key says so
+  const w = landWorld();
+  setupBombard(w, null);
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w, cfg: { orbit: false }, peers: [5] });
+  step(sh, MIN_BOMBARD + 1);
+  assert(bombardOf(w, 1).present && bombardOf(w, 0).readyAt === MIN_BOMBARD, 'the land game rules as before');
+  assert.equal(w.sidePlayers[0].bombardmentOff, undefined, 'the AI keeps the strike');
+  assert.equal(sh.game.shooterNet.events.length, 0);
+  assert.equal(sh.orbit.call(), 'Orbital strikes are off (Orbit rules)');
+}
+{
+  // the strike key: Battlefront page, its own cell, a key no other field action uses
+  const a = ACTIONS.find(a => a.id === 'SHOOTER_STRIKE');
+  assert(a && a.page === 5 && a.extra.col === 1 && a.extra.row === 20 && /^Battlefront: /.test(a.label));
+  assert.deepEqual(keysOf('SHOOTER_STRIKE'), ['KeyU']);
+  const live = ACTIONS.filter(b => b.id !== a.id && (/^SHOOTER_/.test(b.id) || /^(DIRECT_VIEW|ABILITY_\d|SCROLL_\w+)$/.test(b.id)));
+  for (const b of live) assert(!b.keys.includes('KeyU'), 'U does not clash with ' + b.id);
+  const cells = ACTIONS.filter(b => b.page === 5 && b.extra).map(b => b.extra.col + ':' + b.extra.row);
+  assert.equal(new Set(cells).size, cells.length, 'each control has its own cell');
+}
+
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values, calls before ready, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key'
 );
 process.exit(0);

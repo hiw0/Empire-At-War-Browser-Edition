@@ -1364,6 +1364,7 @@ export class Shooter {
 
   drawTickets() {
     this.flow.tickets();
+    this.orbit?.chip();
   }
 
   skill(side) {
@@ -3286,6 +3287,7 @@ export class Shooter {
       ['Squad: follow, hold, post, release', `${K('SHOOTER_SQUAD_FOLLOW')}, ${K('SHOOTER_SQUAD_HOLD')}, ${K('SHOOTER_SQUAD_POST')}, ${K('SHOOTER_SQUAD_FREE')}`, '-'],
       ['View, map, scores', `${K('DIRECT_VIEW')}, ${K('SHOOTER_MAP')}, ${K('SHOOTER_SCORES')}`, 'Y, D-pad down, View'],
       ['Swap shoulder', K('SHOOTER_SHOULDER'), 'R3'],
+      ['Orbital strike at the crosshair', K('SHOOTER_STRIKE'), '-'],
       ['Settings', K('SHOOTER_SETTINGS'), 'Menu'],
       ['Show controls', K('SHOOTER_CONTROLS'), '-'],
       ...(this.ov?.on ? [['Tactical view', `${K('SHOOTER_OVERLORD')}, scroll out`, '-']] : [])
@@ -4301,6 +4303,7 @@ export class Shooter {
     this.sky.plan();
     this.sky.settle();
     this.waves.step();
+    this.orbit?.tick();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
     this.ov?.tickHeld();
@@ -4348,6 +4351,7 @@ export class Shooter {
     this.waves.stepVisuals(dt);
     this.sky.plan();
     this.sky.settle();
+    this.orbit?.clientTick(dt);
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
     this.ov?.tickHeld();
@@ -7594,6 +7598,7 @@ export class Shooter {
         else this.third = !this.third;
       }
       if (pressed(e, 'SHOOTER_SHOULDER')) swapShoulder(this);
+      if (pressed(e, 'SHOOTER_STRIKE')) this.orbit?.call();
       if (pressed(e, 'SHOOTER_SCORES')) this.scoreEl.style.display = 'block';
       if (pressed(e, 'SHOOTER_CONTROLS')) this.toggleControls();
       for (let n = 1; n <= 3; n++) if (pressed(e, 'SHOOTER_ABILITY_' + n) || (!rl && pressed(e, 'ABILITY_' + n))) this.ability(n - 1);
@@ -9292,6 +9297,7 @@ export class Shooter {
   dispose() {
     this.waves?.dispose();
     this.sky?.dispose();
+    this.orbit?.dispose();
     this.orders?.dispose();
     if (this.game.audio) this.game.audio.falloff = 1;
     setParticleDepth(false);

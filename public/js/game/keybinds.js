@@ -74,6 +74,8 @@ export const ACTIONS = [
   { id: 'SHOOTER_SQUAD_HOLD', page: 5, extra: { col: 0, row: 19 }, label: 'Battlefront: Squad Hold', keys: ['KeyX'] },
   { id: 'SHOOTER_SQUAD_POST', page: 5, extra: { col: 1, row: 19 }, label: 'Battlefront: Squad To Post', keys: ['KeyH'] },
   { id: 'SHOOTER_SQUAD_FREE', page: 5, extra: { col: 0, row: 20 }, label: 'Battlefront: Squad Release', keys: ['KeyN'] },
+  // Battlefront: call the side's orbital bombardment or bombing run at the crosshair (orbit rules)
+  { id: 'SHOOTER_STRIKE', page: 5, extra: { col: 1, row: 20 }, label: 'Battlefront: Orbital Strike', keys: ['KeyU'] },
   // galactic map: step the selection through the player's own planets
   { id: 'NEXT_PLANET', page: 5, extra: { col: 0, row: 17 }, label: 'Next Own Planet', keys: ['Period'] },
   { id: 'PREV_PLANET', page: 5, extra: { col: 1, row: 17 }, label: 'Previous Own Planet', keys: ['Comma'] },

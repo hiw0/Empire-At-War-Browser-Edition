@@ -1,6 +1,7 @@
 import { db } from '../gamedata.js';
 import { gfx } from '../gfx.js';
 import { orbitOf, roleOf, ORBIT } from './orbitstate.js';
+import { OrbitStrikes } from './orbitstrike.js';
 
 // Battlefront: what the orbit above a ground battle means for each side (see orbitstate.js). Every method answers
 // undefined without a record, so its hook keeps the old behaviour: a plain skirmish, or the "Orbit rules" setting off.
@@ -10,6 +11,46 @@ export class OrbitFront {
     this.rec = sh.cfg?.orbit !== false ? orbitOf(sh.game?.setup) : null;
     this.el = null;
     this.net = false;
+    this.strikes = new OrbitStrikes(this);
+  }
+
+  // Orbital strikes (orbitstrike.js): host tick, client tick, the strike key, a peer's call, the host's events.
+  tick() {
+    this.strikes.tick();
+  }
+
+  clientTick(dt) {
+    this.strikes.clientTick(dt);
+  }
+
+  call() {
+    return this.strikes.call();
+  }
+
+  remoteCall(peer, m) {
+    return this.strikes.remoteCall(peer, m);
+  }
+
+  netEvent(ev) {
+    this.strikes.netEvent(ev);
+  }
+
+  chip() {
+    this.strikes.chip();
+  }
+
+  // whether a side's AI is kept off a ready strike for its player just now
+  held(s) {
+    return this.strikes.heldBack(s);
+  }
+
+  // a restored battle: its strikes were saved with the land game, gating them again would hand out a second barrage
+  restored() {
+    this.strikes.gated = true;
+  }
+
+  dispose() {
+    this.strikes.dispose();
   }
 
   // Host: the record as clients get it (sh-all and the sky event), with the host's word on its waves: whether it has

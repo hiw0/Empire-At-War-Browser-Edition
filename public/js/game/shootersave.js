@@ -182,6 +182,8 @@ export function restoreShooter(sh, s, thing, squads) {
   }
   if (Array.isArray(s.nameCount)) sh.nameCount = s.nameCount.slice();
   if (Array.isArray(s.sent) && sh.waves?.sent) s.sent.forEach((n, i) => n > 0 && (sh.waves.sent[i] = 1));
+  // the strikes' state came back with the land game: the orbit's gating and opening barrage are done (orbitstrike.js)
+  sh.orbit?.restored();
 
   // The conquest record: which company each soldier belongs to, and which vehicles already had a crewman sent.
   if (C && K) {

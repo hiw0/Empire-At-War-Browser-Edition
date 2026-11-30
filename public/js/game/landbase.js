@@ -1725,3 +1725,5 @@ export function tickBase(world, dt) {
   tickGarrisons(world);
   tickHouses(world, step);
 }
+// Battlefront clients step the strikes they replay (orbitstrike.js): their world does not run tickBase
+export { tickBombing, tickBombard };
