@@ -9,7 +9,11 @@ const THREE = await import('three');
 const { Shooter } = await import('../public/js/game/shooter.js');
 const { ShooterNet } = await import('../public/js/game/shooternet.js');
 const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
-const { GUARD } = await import('../public/js/game/netguard.js');
+const { GUARD, guardClock } = await import('../public/js/game/netguard.js');
+// The host's checks run on wall time too; the test moves it by hand.
+const realNow = performance.now.bind(performance);
+let wallAdd = 0;
+performance.now = () => realNow() + wallAdd;
 globalThis.document ??= { pointerLockElement: null };
 
 // The link: every send is queued as JSON and delivered by pump(), like the reliable channel, in order.
@@ -307,11 +311,13 @@ const step = () => {
     assert(foe.dead);
     return sent(PEER, 'sh-cr').filter(m => m.c === 'kill').length;
   };
+  const feedBy = foe => HN.events.find(e => e[0] === 'kf' && e[2] === HN.idOf(foe))?.[1];
   assert.equal(
     kill(E2, () => {}),
     1,
     'with a bot driving, the gunner gets the kill (it went to nobody)'
   );
+  assert.equal(feedBy(E2), HN.idOf(P), 'the kill feed names the gunner, not the tank');
   hsh.rideQ = T.squad;
   assert.equal(
     kill(E3, () => {}),
@@ -319,6 +325,7 @@ const step = () => {
     'with the host driving, the gunner gets it'
   );
   assert.equal(hostKills.length, 0, 'and the host does not');
+  assert.equal(feedBy(E3), HN.idOf(P), "nor is it the host's in his own kill feed");
   hsh.rideQ = null;
   HN.peers.add(6);
   session(6);
@@ -345,11 +352,30 @@ const step = () => {
   assert(F.dead && hostKills.includes(F), "the host's own gun kill is his");
   assert.equal(sent(6, 'sh-cr').length, 0, 'not the driving peer');
   hsh.gunQ = null;
+
+  // A bot on the guns of a peer's tank fires as the host's AI, untagged: its kills are the driver's, as the host's
+  // would be in the same seat.
+  const F2 = make(hw, rebelT, 240, 20, 1, { kind: 'INFANTRY', foot: true });
+  F2.health = 1;
+  box.length = 0;
+  hostKills.length = 0;
+  hw.shots.length = 0;
+  hw.fire(T, F2, T.guns[0]);
+  assert.equal(hw.shots[0].peer, 6, "the bot gunner's bolt is the driver's");
+  hw.flyShot(hw.shots[0], 0.1);
+  assert(F2.dead);
+  assert.equal(sent(6, 'sh-cr').filter(m => m.c === 'kill').length, 1, 'the driving peer gets the kill');
+  assert.equal(hostKills.length, 0);
+  assert.equal(feedBy(F2), HN.idOf(T), 'and the feed names his tank');
   T.remote = null;
 }
 
 // Bug 25: a client gunner neither doubles nor echoes his own shots.
 {
+  // A report that names the guns he mans moves nothing (the host drives them) and throws nothing.
+  const tx = T.x;
+  hsh.remoteState(PEER, { id: HN.idOf(T), x: 900, y: 0, z: 0, h: 0 });
+  assert.equal(T.x, tx);
   csh.gunQ = Tc.squad;
   CN.later = [];
   const at = CN.clock;
@@ -423,10 +449,76 @@ const step = () => {
   }
   const far = Q.remote.s.at(-1).x;
   assert(far - got <= top * 1.0 + 1e-6, 'and after that it closes in no faster than its top speed: ' + (far - got));
+
+  // Reporting less often earns no fresh burst each time: over 5 s of reports 0.51 s apart he still covers only
+  // his top speed plus one burst. (The host's copy sits on his last accepted spot, as remoteStep leaves it.)
+  hw.time += 5;
+  Q.x = Q.remote.s.at(-1).x;
+  const x0 = Q.x;
+  for (let i = 0; i < 10; i++) {
+    hw.time += 0.51;
+    hsh.remoteState(7, { x: x0 + 1e5, y: 500, z: 0, h: 0 });
+    Q.x = Q.remote.s.at(-1).x;
+  }
+  const slow = Q.x - x0;
+  assert(slow <= top * 5.1 + top * GUARD.burst + GUARD.slack + 1e-6, 'sparse reports are held to his speed: ' + slow);
+
+  // A cut-short move takes the same share of the climb, not the reported height.
+  hw.time += 5;
+  Q.z = 0;
+  const g = Q.remote.go;
+  g.z = 0;
+  hsh.remoteState(7, { x: Q.x + 1e4, y: 500, z: 1000, h: 0 });
+  assert(Q.remote.s.at(-1).z < 20, 'the height of a teleport is cut with it: ' + Q.remote.s.at(-1).z);
+}
+
+// The checks count the client's real seconds: a host that is paused (or whose sim runs behind real time) does
+// not hold back a client that keeps running and firing.
+{
+  const R = {};
+  assert.equal(guardClock(R, 10, 100), 10);
+  assert.equal(guardClock(R, 10, 101), 11, 'paused sim: wall time moves it');
+  assert.equal(guardClock(R, 13, 101.5), 14, 'sped-up sim: sim time moves it');
+  const [Q] = pair(troopT, 900, 900, 0);
+  Q.remote = { peer: 8, s: [], kind: '', hero: false };
+  hsh.remotes.set(8, Q);
+  hw.time += 1;
+  let x = 900;
+  hsh.remoteState(8, { x, y: 900, z: 0, h: 0 });
+  for (let i = 0; i < 400; i++) {
+    wallAdd += 50;
+    x += Q.speed * 1.7 * 0.05;
+    hsh.remoteState(8, { x, y: 900, z: 0, h: 0 });
+  }
+  assert(Math.abs(Q.remote.s.at(-1).x - x) < 1e-9, 'twenty seconds of sprinting while the host is paused are taken as sent');
+  hw.shots.length = 0;
+  E.health = 1e9;
+  for (let i = 0; i < 200; i++) {
+    wallAdd += 50;
+    hsh.remoteFire(8, { w: 0, u: 0, t: HN.idOf(E), x: 0, y: 0, z: 0, h: 0 });
+  }
+  assert(hw.shots.length >= 20, 'and his rifle fires at its rate meanwhile: ' + hw.shots.length);
+  hsh.remotes.delete(8);
 }
 
 // Bug 10: the client feels the hits it takes and learns who killed it.
 {
+  // On the guns, his tank's hits are his too; the host's on the guns of his own are his.
+  assert.equal(T.squad.crew.gunner, P);
+  HN.pain?.clear();
+  hw.hurt(T, 40, E);
+  assert(Math.abs((HN.pain.get(PEER)?.l || 0) - 0.4) < 1e-6, 'a peer on the guns feels his tank hit');
+  HN.pain.clear();
+  T.health = 100;
+  T2.squad.crew.gunner = H;
+  hsh.gunQ = T2.squad;
+  hsh.pain = 0;
+  hw.hurt(T2, 20, E);
+  assert(hsh.pain > 0, 'and so does the host');
+  hsh.pain = 0;
+  hsh.gunQ = null;
+  T2.squad.crew.gunner = null;
+  T2.health = 100;
   cw.time = 50;
   csh.gunQ = null;
   P.inside = undefined;
@@ -517,6 +609,45 @@ const step = () => {
   assert.equal(hsh.remotes.get(PEER2), made);
   const again = await hsh.remoteDeploy(PEER2, 'Trooper_Co', 30, 30, 0, n => notes.push(n));
   assert.equal(again, made, 'a deploy while his old body lives hands him that body, not a refusal');
+
+  // Two deploys on their way at once (his client gave up on the first and asked again): the first body to arrive
+  // is his, the other stays with the AI, whichever order they land in.
+  const PEER3 = 10;
+  HN.peers.add(PEER3);
+  session(PEER3);
+  for (const firstLands of [true, false]) {
+    const waits = [];
+    hsh.spawnClass = () =>
+      new Promise(res => {
+        const m = make(hw, troopT, 40, 40, 0, { kind: 'INFANTRY', foot: true });
+        waits.push(() => res(m.squad));
+      });
+    const old = hsh.remotes.get(PEER3);
+    if (old) old.dead = true;
+    const d1 = hsh.remoteDeploy(PEER3, 'Trooper_Co', 40, 40, 0, () => {}),
+      d2 = hsh.remoteDeploy(PEER3, 'Trooper_Co', 40, 40, 0, () => {});
+    await Promise.resolve();
+    assert.equal(waits.length, 2, 'both spawns are on their way');
+    const order = firstLands ? [0, 1] : [1, 0];
+    waits[order[0]]();
+    const a = await (firstLands ? d1 : d2);
+    waits[order[1]]();
+    const b = await (firstLands ? d2 : d1);
+    assert.equal(b, a, 'the later deploy hands him the body he already has');
+    assert.equal(hsh.remotes.get(PEER3), a);
+    const others = hw.units.filter(u => u.x === 40 && u !== a && !u.dead);
+    assert.equal(others.length, 1);
+    assert(!others[0].remote && !others[0].squad.noAI, 'the later body is no ghost: the AI has it');
+    others[0].dead = true;
+  }
+
+  // A plain deploy while a hero of his still lives: he asked for a trooper, so he gets one and the hero goes to the AI.
+  const hero = hsh.remotes.get(PEER3);
+  hero.remote.hero = true;
+  hsh.spawnClass = async () => make(hw, troopT, 50, 50, 0, { kind: 'INFANTRY', foot: true }).squad;
+  const trooper = await hsh.remoteDeploy(PEER3, 'Trooper_Co', 50, 50, 0, () => {});
+  assert(trooper && trooper !== hero, 'he gets the trooper he asked for');
+  assert(!hero.remote && hero.squad.noAI === false, 'and the hero is the AI\'s');
 }
 
 console.log('shooter net ok');

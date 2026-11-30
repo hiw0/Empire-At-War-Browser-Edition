@@ -26,7 +26,7 @@ import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
 import { thiefOut } from './landabilities.js';
-import { moveAllowed, fireAllowed } from './netguard.js';
+import { moveAllowed, fireAllowed, guardClock } from './netguard.js';
 
 // Company spawners and other unselectable script objects, by type: never soldiers.
 const DUMMY_TYPES = new WeakMap();
@@ -820,8 +820,9 @@ export class Shooter {
       s.mult = (s.mult ?? 1) * RAPID.damage;
     }
     // Whose shot it is, for the scoring of peers: remoteFire's own (a gunner's bolts leave the vehicle, not him),
-    // a peer's ability, or his soldier's other bolts.
-    const by = this.firing ?? (this.castBy?.remote ? this.castBy.remote.peer : u?.remote && !u.remote.car ? u.remote.peer : null);
+    // a peer's ability, or his soldier's other bolts. A peer's ride firing on its own is a bot on its guns: his,
+    // as if he were the host, unless the host mans them.
+    const by = this.firing ?? (this.castBy?.remote ? this.castBy.remote.peer : u?.remote && (!u.remote.car || !this.gunQ || u.squad !== this.gunQ) ? u.remote.peer : null);
     if (by !== null) s.peer = by;
     if (!u || u.dead || s.w !== u.weapon || !this.antiArmor(u) || !this.aiShooter(u)) return;
     const left = Math.max(0, this.rocketsLeft(u) - 1);
@@ -4120,6 +4121,12 @@ export class Shooter {
         if (lost > 0 && (u === this.body || (this.rideQ && u.squad === this.rideQ))) this.hurtMe(lost / Math.max(1, u.maxHealth));
         // A peer's world does no damage: the host tells him what hurt his soldier or ride.
         else if (lost > 0 && u.remote) this.game.shooterNet?.hurtPeer(u.remote.peer, by, lost / Math.max(1, u.maxHealth));
+        // Whoever mans the guns feels his vehicle's hits too.
+        const G = lost > 0 ? u.squad?.crew?.gunner : null;
+        if (G && G !== u && !G.dead) {
+          if (G === this.body) this.hurtMe(lost / Math.max(1, u.maxHealth));
+          else if (G.remote) this.game.shooterNet?.hurtPeer(G.remote.peer, by, lost / Math.max(1, u.maxHealth));
+        }
         if (foe && lost > 0 && !u.dead) this.hitFeel('hit');
         if (peerFoe !== null && lost > 0 && !u.dead) this.peerHitFeel(peerFoe);
         if (mineHit) this.dealt.set(u, (this.dealt.get(u) || 0) + Math.max(0, hp0 - Math.max(0, u.health)));
@@ -4141,7 +4148,9 @@ export class Shooter {
           if (this.tickets && u.side >= 0 && u.side < this.tickets.length && !u.structure)
             this.spend(u.side, u.foot ? TICKETS.foot : TICKETS.vehicle, this.conquest?.ready ? u : null);
           if (mineBy && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
-          if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native) this.logKill(by, u);
+          // A peer's bolt from guns he mans in someone else's vehicle: the feed names him, not the vehicle or its driver.
+          if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native)
+            this.logKill(byPeer !== null && by && by.remote?.peer !== byPeer ? this.remotes?.get(byPeer) || by : by, u);
           this.wrecked(u);
           if (u.structure && !u.squad?.craft) this.rocksDirty = true;
         }
@@ -5852,12 +5861,18 @@ export class Shooter {
       had = this.remotes.get(peer),
       N = this.game.shooterNet,
       // He may leave while his body is on its way: then it stays with the AI, not bound to nobody.
-      left = () => !!N && !N.peers.has(peer);
+      left = () => !!N && !N.peers.has(peer),
+      // His client gave up on a slow deploy and asked again, so two are on their way: the first body to arrive is
+      // his, and the later one stays with the AI instead of taking his place and leaving the first a frozen ghost.
+      won = () => {
+        const b = this.remotes.get(peer);
+        return b && b !== had && !b.dead && b.remote?.peer === peer ? b : null;
+      };
     // A body still bound to him means his client stopped waiting for it, as a deploy comes only from the dead:
-    // a plain deploy gets him that one back, a ride or a hero hands it to the AI first.
+    // a plain deploy gets him that one back (not a hero he no longer asked for), a ride or a hero hands it to the AI first.
     if (had && !had.dead) {
       const c0 = vid ? null : this.classes(side).find(k => k.company.name === name && !k.vehicle);
-      if (!vid && !c0?.hero && !c0?.heroSpawn) return had;
+      if (!vid && !c0?.hero && !c0?.heroSpawn && !had.remote?.hero) return had;
       N?.release(peer);
     }
     if (vid) {
@@ -5871,6 +5886,7 @@ export class Shooter {
       if (notify) notify({});
       const u = await this.guarded(() => this.rideBody(q, side, foot));
       if (!u || left()) return null;
+      if (won()) return won();
       const sq = u.squad;
       sq.noAI = true;
       sq.selectable = false;
@@ -5897,10 +5913,10 @@ export class Shooter {
       if (notify) notify({ in: this.waves.launchIn(side) });
       const got = await new Promise(res => this.waves.add({ side, who: peer, cls: c, unit: c.unit, company: c.company, point: { x, y }, resolve: res, notify }));
       q = got && !got.dead ? got.squad : null;
-      if (q && left()) {
+      if (q && (left() || won())) {
         q.noAI = false;
         q.selectable = undefined;
-        return null;
+        return left() ? null : won();
       }
     } else {
       const a = simRandom() * Math.PI * 2,
@@ -5908,6 +5924,7 @@ export class Shooter {
       if (notify) notify({});
       q = await this.guarded(() => this.spawnClass(c, o, a + Math.PI, side));
       if (left()) return null;
+      if (won()) return won();
     }
     const u = q && q.members[0];
     if (!u) return null;
@@ -6128,7 +6145,7 @@ export class Shooter {
     const W = nade ? (shooter === u ? this.nadeWeapon() : null) : m.w === 0 ? shooter.weapon : shooter.guns?.[m.w - 1];
     if (!W || ![m.x, m.y, m.z].every(Number.isFinite)) return;
     if (nade) R.nadeAt = now + 0.8;
-    else if (!fireAllowed(R, W, w.fireDelay(shooter), now)) return;
+    else if (!fireAllowed(R, W, w.fireDelay(shooter), guardClock(R, now, performance.now() / 1000))) return;
     const tu = m.t ? N.byId.get(m.t) : null,
       t = tu && !tu.dead ? tu : (R.spot ||= { x: 0, y: 0, z: 0, aimZ: 0, hitRadius: 0, kind: 'INFANTRY', dead: true, side: -1, mvx: 0, mvy: 0, mvz: 0, path: [], spot: true });
     if (t === R.spot) {
@@ -6158,13 +6175,14 @@ export class Shooter {
     const ride = this.remotes.get(peer)?.remote?.ride;
     if (ride && (ride.dead || !ride.members.length || ride.members.every(x => x.dead))) this.remoteExit(peer);
     const u = this.remoteUnit(peer, m.id | 0);
-    if (!u) return;
+    // The guns he mans are the host's to move.
+    if (!u || !u.remote) return;
     const n = [m.x, m.y, m.z, m.h];
     if (!n.every(Number.isFinite)) return;
     const R = u.remote,
       w = this.world,
-      at = moveAllowed(R, u, m.x, m.y, w.time, (u.mod ? u.mod.speed : 1) * (w.combatFactor ? w.combatFactor(u, MOD.SPEED) : 1));
-    R.s.push({ t: this.world.time, x: at.x, y: at.y, z: m.z, h: m.h, r: Number.isFinite(m.r) ? m.r : 0, p: Number.isFinite(m.p) ? m.p : 0, kind: typeof m.a === 'string' ? m.a.slice(0, 40) : R.kind });
+      at = moveAllowed(R, u, m.x, m.y, guardClock(R, w.time, performance.now() / 1000), (u.mod ? u.mod.speed : 1) * (w.combatFactor ? w.combatFactor(u, MOD.SPEED) : 1), m.z);
+    R.s.push({ t: this.world.time, x: at.x, y: at.y, z: at.z, h: m.h, r: Number.isFinite(m.r) ? m.r : 0, p: Number.isFinite(m.p) ? m.p : 0, kind: typeof m.a === 'string' ? m.a.slice(0, 40) : R.kind });
     if (R.s.length > REMOTE.keep) R.s.splice(0, R.s.length - REMOTE.keep);
   }
 
