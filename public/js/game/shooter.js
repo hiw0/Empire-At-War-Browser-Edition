@@ -1210,6 +1210,21 @@ export class Shooter {
     }
   }
 
+  // A conquest life held for a deploy still on its way (a shuttle wave, a spawner's script), so
+  // a bot cannot field a soldier on the same life meanwhile. Null when the company has none to
+  // spare; otherwise the release, which is safe to call more than once.
+  holdLife(c) {
+    const P = c && c.gid && this.conquest?.pools.get(c.gid);
+    if (!P) return () => {};
+    if (Math.min(P.lives, P.size) - P.alive - P.pending <= 0) return null;
+    P.pending++;
+    let held = true;
+    return () => {
+      if (held) P.pending = Math.max(0, P.pending - 1);
+      held = false;
+    };
+  }
+
   // A deploy whose spawn never settles must not lock the player out for the rest
   // of the match. Should its body still turn up later, the state check after the
   // wait finds the player alive and discards it.
@@ -5683,13 +5698,16 @@ export class Shooter {
     if (this.tickets && this.tickets[this.me] <= 0) return;
     if (!p || w.credits[this.me] < cost) return;
     if (this.netClient) return this.netDeploy(c, p);
-    if (this.waves.on() && !heroic) {
-      if (this.waves.waiting(this.me, 'me')) return;
+    const wave = this.waves.on() && !heroic;
+    if (wave && this.waves.waiting(this.me, 'me')) return;
+    const free = this.holdLife(c);
+    if (!free) return this.flash('No reinforcements left in that company');
+    if (wave) {
       this.probe(c, this.me);
       w.credits[this.me] -= cost;
       this.boardCost = cost;
       this.boardHero = heroic;
-      this.waves.add({ side: this.me, who: 'me', cls: c, unit: c.unit, company: c.company, point: p });
+      this.waves.add({ side: this.me, who: 'me', cls: c, unit: c.unit, company: c.company, point: p, free });
       this.refreshDeploy(true);
       return;
     }
@@ -5697,7 +5715,7 @@ export class Shooter {
       o = w.nearestOpen(p.x + Math.cos(a) * 40, p.y + Math.sin(a) * 40) || { x: p.x, y: p.y };
     const face = Math.atan2(this.game.view.y - o.y, this.game.view.x - o.x);
     w.credits[this.me] -= cost;
-    const q = await this.deployWait(() => this.spawnClass(c, o, face, this.me));
+    const q = await this.deployWait(() => this.spawnClass(c, o, face, this.me)).finally(free);
     const u = q && q.members[0];
     if (!u || this.state === 'alive') {
       if (u) this.discard(q);
@@ -5849,13 +5867,17 @@ export class Shooter {
       q = c.hero;
     } else if (this.waves.on()) {
       if (this.waves.waiting(side, peer)) return null;
+      const free = this.holdLife(c);
+      if (!free) return null;
       if (notify) notify({ in: this.waves.launchIn(side) });
-      const got = await new Promise(res => this.waves.add({ side, who: peer, cls: c, unit: c.unit, company: c.company, point: { x, y }, resolve: res, notify }));
+      const got = await new Promise(res => this.waves.add({ side, who: peer, cls: c, unit: c.unit, company: c.company, point: { x, y }, resolve: res, notify, free }));
       q = got && !got.dead ? got.squad : null;
     } else {
       const a = simRandom() * Math.PI * 2,
-        o = w.nearestOpen(x + Math.cos(a) * 40, y + Math.sin(a) * 40) || { x, y };
-      q = await this.guarded(() => this.spawnClass(c, o, a + Math.PI, side));
+        o = w.nearestOpen(x + Math.cos(a) * 40, y + Math.sin(a) * 40) || { x, y },
+        free = this.holdLife(c);
+      if (!free) return null;
+      q = await this.guarded(() => this.spawnClass(c, o, a + Math.PI, side)).finally(free);
     }
     const u = q && q.members[0];
     if (!u) return null;

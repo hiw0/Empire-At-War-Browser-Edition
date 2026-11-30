@@ -370,12 +370,21 @@ export class ShuttleWaves {
     } catch {
       q = null;
     }
+    this.unhold(e);
     if (e.who === 'bot') this.settle(e, q);
     else if (q) {
       q.noAI = true;
       q.selectable = false;
     }
     return (q && q.members[0]) || null;
+  }
+
+  // A player's seat holds a conquest life from the deploy on (bots hold theirs through done); it is given
+  // back once the soldier is made, who then counts as alive, or once he never will be.
+  unhold(e) {
+    const f = e.free;
+    e.free = null;
+    if (f) f();
   }
 
   settle(e, q) {
@@ -393,6 +402,7 @@ export class ShuttleWaves {
   }
 
   lose(e) {
+    this.unhold(e);
     if (e.who === 'bot') this.settle(e, null);
     else if (e.who === 'me') {
       this.endRoom();
