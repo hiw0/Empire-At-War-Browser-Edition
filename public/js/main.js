@@ -284,8 +284,9 @@ class Game {
 
   async start() {
     const { mapFile, credits, popCap, teamFactions } = this.setup;
-    // Space Battlefront: set before the world takes its fog and the battle thread its setup
-    if (pilotWanted(this.setup)) {
+    // Space Battlefront: set before the world takes its fog and the battle thread its setup. Only the battle thread
+    // runs the pilot, so a page-world battle (?nospaceworker) stays a plain one, fog and saves as before.
+    if (pilotWanted(this.setup) && this.wantsWorker()) {
       this.setup.pilot ||= { tickets: globalThis.shooterTickets || 150 };
       this.setup.fog = false;
     }
