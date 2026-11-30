@@ -51,6 +51,21 @@ export class ShuttleWaves {
     return false;
   }
 
+  // A peer who left: his seats in flights still to land are given up, and a rider of his still aboard gets out,
+  // so that remoteDeploy, finding him gone, leaves the soldier to the AI.
+  drop(who) {
+    for (const q of this.queues) for (let i = (q || []).length - 1; i >= 0; i--) if (q[i].who === who) this.lose(q.splice(i, 1)[0]);
+    for (const F of this.flights.values())
+      for (const e of F.load.filter(x => x.who === who)) {
+        if (F.inside.has(e)) this.riderOut(F, e, null);
+        else if (!F.landed) {
+          F.load.splice(F.load.indexOf(e), 1);
+          this.seatEvent(F);
+          this.lose(e);
+        }
+      }
+  }
+
   add(e) {
     this.clock();
     if (!e.car && e.who !== 'bot') return this.board(e);

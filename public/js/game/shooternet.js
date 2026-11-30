@@ -149,7 +149,8 @@ export class ShooterNet {
     else if (m.k === 'sh-ab') this.game.shooter?.remoteAbility(from, m);
     else if (m.k === 'sh-exit') this.game.shooter?.remoteExit(from);
     else if (m.k === 'sh-enter') {
-      const got = this.game.shooter?.remoteSeat(from);
+      const v = +m.id ? this.byId.get(+m.id) : null,
+        got = this.game.shooter?.remoteSeat(from, v ? { seat: String(m.seat || ''), v } : null);
       this.session.send(from, got ? { k: 'sh-in', r: m.r, ok: 1, seat: got.seat, id: this.idOf(got.id) } : { k: 'sh-in', r: m.r, ok: 0 });
     }
     else if (m.k === 'sh-deploy') this.deployFor(from, m);
@@ -187,9 +188,27 @@ export class ShooterNet {
     if (this.peers.has(peer)) this.session.send(peer, { k: 'sh-cr', ...m });
   }
 
+  // Host: what hurt a peer's soldier or ride since the last snapshot. hostStep sends it ahead of the events,
+  // so his client knows who shot him by the time his death arrives.
+  hurtPeer(peer, from, lost) {
+    if (!this.peers.has(peer) || !(lost > 0)) return;
+    const P = (this.pain ||= new Map());
+    let e = P.get(peer);
+    if (!e) P.set(peer, (e = { l: 0, a: [] }));
+    e.l += lost;
+    if (!from || from.x === undefined || !from.type) return;
+    const id = this.idOf(from),
+      i = e.a.indexOf(id);
+    if (i >= 0) e.a.splice(i, 1);
+    e.a.push(id);
+    if (e.a.length > 4) e.a.shift();
+  }
+
   release(peer) {
     const sh = this.game.shooter,
       u = sh?.remotes.get(peer);
+    // Seats he still waits for in a dropship are given up, so no soldier lands bound to him.
+    sh?.waves?.drop?.(peer);
     if (!u) return;
     sh.remoteExit(peer);
     sh.remotes.delete(peer);
@@ -288,9 +307,9 @@ export class ShooterNet {
     return this.players;
   }
 
-  requestEnter() {
+  requestEnter(want = null) {
     const r = (this.req = (this.req || 0) + 1);
-    this.session.send(0, { k: 'sh-enter', r });
+    this.session.send(0, { k: 'sh-enter', r, ...(want && want.id ? { seat: want.seat, id: want.id } : {}) });
     return new Promise(res => {
       this.wantIn = { r, res };
       setTimeout(() => {
@@ -300,6 +319,27 @@ export class ShooterNet {
         }
       }, SEND.wait * 1000);
     });
+  }
+
+  // Host: who sits in each vehicle a soldier may enter, [id, 1 driver | 2 gunner], for the client's Enter and its hint.
+  crewRec() {
+    const out = [];
+    for (const q of this.game.shooter?.crewed || []) {
+      const v = q.members[0];
+      if (!v || v.dead || !this.ids.has(v)) continue;
+      out.push([this.ids.get(v), (q.crew.in ? 1 : 0) | (q.crew.gunner ? 2 : 0)]);
+    }
+    return out;
+  }
+
+  // Client: those crews as Shooter.pickSeat reads them.
+  crewRows() {
+    const out = [];
+    for (const [id, f] of this.crews || []) {
+      const v = this.byId.get(+id);
+      if (v && !v.dead && v.squad) out.push({ q: v.squad, v, in: !!(f & 1), gunner: !!(f & 2) });
+    }
+    return out;
   }
 
   pointsRec() {
@@ -344,11 +384,22 @@ export class ShooterNet {
     const ev = this.events.splice(0),
       msg = { k: 'sh-s', t: w.time, u: out, p: this.pointsRec(), ...(ori.length ? { o: ori } : {}) },
       hk = hid.join();
+    if (this.pain?.size) {
+      for (const [p, e] of this.pain) if (this.peers.has(p)) this.session.send(p, { k: 'sh-hu', l: Math.round(e.l * 1000) / 1000, a: e.a });
+      this.pain.clear();
+    }
     if (ev.length) for (const p of this.peers) this.session.send(p, { k: 'sh-e', t: w.time, e: ev });
     if (hk !== this.hidSent || w.time >= (this.hidAt || 0)) {
       this.hidSent = hk;
       this.hidAt = w.time + ROSTER.every;
       msg.h = hid;
+    }
+    const cw = this.crewRec(),
+      ck = cw.join();
+    if (ck !== this.crewSent || w.time >= (this.crewAt || 0)) {
+      this.crewSent = ck;
+      this.crewAt = w.time + ROSTER.every;
+      msg.cw = cw;
     }
     if (sh?.tickets) {
       msg.T = sh.tickets.slice();
@@ -382,6 +433,8 @@ export class ShooterNet {
     const shot = w.onShot;
     w.onShot = s => {
       if (shot) shot(s);
+      // A shot the host already fired, replayed here: sending it back would fire it twice.
+      if (this.replaying) return;
       const sh = this.game.shooter,
         b = sh?.body,
         f = s.from,
@@ -409,6 +462,7 @@ export class ShooterNet {
       this.wantYou.id = +m.id || 0;
     }
     else if (m.k === 'sh-cr') this.game.shooter?.netCredit(m);
+    else if (m.k === 'sh-hu') this.hurtNote(m);
     else if (m.k === 'sh-rp') this.game.shooter?.waves?.netPos(m);
     else if (m.k === 'sh-q' && this.wantYou && this.wantYou.r === m.r) {
       const sh = this.game.shooter;
@@ -426,6 +480,19 @@ export class ShooterNet {
       W.res(m.ok && unit ? { seat: String(m.seat), unit } : null);
     }
     else if (m.k === 'sh-why') this.game.shooter?.flash(String(m.t || '').slice(0, 80));
+  }
+
+  // Client: the host's word that our soldier or ride was hurt, for the pain vignette, the arcs pointing at
+  // who did it, and his name when we die.
+  hurtNote(m) {
+    const sh = this.game.shooter,
+      b = sh?.body;
+    if (!b || b.dead || !Array.isArray(m.a)) return;
+    for (const id of m.a) {
+      const f = this.byId.get(+id);
+      if (f && !f.gone) sh.hurtSeen(b, f);
+    }
+    sh.hurtMe(Math.max(0, Math.min(1, +m.l || 0)));
   }
 
   async roster(m) {
@@ -533,6 +600,7 @@ export class ShooterNet {
     }
     for (const ev of m.e || []) this.event(ev, m.t);
     if (Array.isArray(m.h)) this.hidden(m.h);
+    if (Array.isArray(m.cw)) this.crews = m.cw.filter(Array.isArray);
     for (const [id, r, p] of Array.isArray(m.o) ? m.o : []) {
       const T = this.track.get(id);
       if (T) T.o = [r / 100, p / 100, m.t];
@@ -634,7 +702,8 @@ export class ShooterNet {
     } else if (ev[0] === 'sh') {
       const u = this.byId.get(ev[1]),
         sh = this.game.shooter;
-      if (!u || u.dead || u === sh?.body || (sh?.rideQ && u.squad === sh.rideQ)) return;
+      // Our own soldier and ride, and the guns we man, already fired here.
+      if (!u || u.dead || u === sh?.body || (sh?.rideQ && u.squad === sh.rideQ) || (sh?.gunQ && u.squad === sh.gunQ && ev[2] > 0)) return;
       const W = ev[2] === 0 ? u.weapon : ev[2] === -2 ? sh?.nadeWeapon() : u.guns?.[ev[2] - 1];
       if (!W) return;
       const tu = ev[3] ? this.byId.get(ev[3]) : null,
@@ -658,7 +727,13 @@ export class ShooterNet {
           this.later[k++] = f;
           continue;
         }
-        if (!f.u.dead && !f.u.gone && (!f.t.dead || f.t.spot)) w.fire(f.u, f.t, f.W);
+        if (f.u.dead || f.u.gone || (f.t.dead && !f.t.spot)) continue;
+        this.replaying = true;
+        try {
+          w.fire(f.u, f.t, f.W);
+        } finally {
+          this.replaying = false;
+        }
       }
       this.later.length = k;
     }
