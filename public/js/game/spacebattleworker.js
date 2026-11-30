@@ -26,6 +26,7 @@ import { loadSpaceBrain } from './spacebrain.js';
 import { placeSpecialWeapons, specialWeaponSource } from './superweapon.js';
 import { InstantRules } from './instantrules.js';
 import { campaignBattle } from './spacecampaignworker.js';
+import { Pilots } from './spacepilotrules.js';
 
 const TICK = 1 / 30;
 const AI_STEP_MS = 4,
@@ -352,7 +353,8 @@ async function minds(w, m, map, events, thing, refs) {
   };
   for (const ai of ais) freeStore(ai, await aiFreeStore(ai.player.factionName).catch(() => null));
   const takeovers = new Map();
-  if (m.net)
+  // Space Battlefront: the commander AI runs the pilot's side, so its brain is ready as for a multiplayer leaver
+  if (m.net || m.setup?.pilot)
     for (const p of w.players.filter(p => p.human))
       takeovers.set(p, {
         brain: await loadSpaceBrain(p.factionName).catch(() => null),
@@ -405,6 +407,7 @@ async function minds(w, m, map, events, thing, refs) {
   const takeOver = p => {
     const pre = takeovers.get(p);
     if (!pre || !pre.brain || p.defeated) return;
+    if (ais.some(a => a.player === p)) return;
     p.human = false;
     p.difficulty = 'medium';
     const ai = new SkirmishAI(w, p, 'medium', pre.brain);
@@ -444,6 +447,11 @@ async function run(m) {
   const told = w.onEvent;
   hookBattle(w, events, spawns);
   w.onEvent = told;
+  const pilots = m.setup?.pilot ? new Pilots(w, m.setup.pilot, (...a) => events.push(['game', 'pilotEvent', a.map(x => plain(x))])) : null;
+  if (pilots) {
+    w.pilots = pilots;
+    for (const p of w.players.filter(p => p.human)) takeOver(p);
+  }
   const rules = m.setup?.instant
     ? new InstantRules(
         w,
@@ -538,6 +546,7 @@ async function run(m) {
     guard(said, 'the computer players and scripts', () => think(phaseMs));
     const rulesFrom = performance.now();
     if (rules) guard(said, 'the battle rules', () => rules.step(TICK));
+    if (pilots) guard(said, 'battlefront', () => pilots.step(TICK));
     phaseMs.rules += performance.now() - rulesFrom;
     stepMs += performance.now() - s;
     steps++;
