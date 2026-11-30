@@ -1,10 +1,10 @@
 // Battlefront save round trips (bug 6): a battle saved mid-fight loads back as a Battlefront battle, with its tickets,
 // the played soldier (on foot, driving, dead, or still in a landed dropship's bay), vehicle crews, the conquest
-// record and the sky fleet. The land save's own squads are stood in for here by a list made again in save order,
-// named the way landgame's thingRef / savedThing name them.
+// record and the sky fleet. The save and the load go through landgame's own landSnapshot, landRestore, thingRef and
+// savedThing, on a world that stands in for the real one (its spawn makes a plain squad and counts the calls).
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { openGame } from './megfs.mjs';
 let gameDir = fileURLToPath(new URL('../../Star Wars Empire at War', import.meta.url));
 for (let up = new URL('../../../', import.meta.url); !existsSync(gameDir) && up.pathname.split('/').length > 3; up = new URL('../', up))
@@ -24,6 +24,7 @@ globalThis.window ??= globalThis;
 globalThis.parent ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 globalThis.location ??= { search: '' };
+globalThis.addEventListener ??= () => {};
 const THREE = await import('three');
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
@@ -32,6 +33,8 @@ const { Shooter, shooterWanted } = await import('../public/js/game/shooter.js');
 const { shooterSnapshot, restoreShooter } = await import('../public/js/game/shootersave.js');
 const { shooterNoSave } = await import('../public/js/game/savegame.js');
 const { saveable } = await import('../public/js/game/resume.js');
+const { LandGame } = await import('../public/js/game/landgame.js');
+const { hostOf, putInside } = await import('../public/js/game/landbase.js');
 
 const T = name => {
   const t = db.type(name);
@@ -60,14 +63,41 @@ const makeWorld = () =>
     unstamp: () => {},
     order: () => {},
     scene: { remove: () => {}, add: () => {} },
-    spawn: async () => null
+    // what landSnapshot reads and landRestore writes back, empty here
+    weather: { i: 0, left: 0, out: false, phases: [] },
+    spawners: new Map(),
+    queues: [
+      { units: [], upgrades: [] },
+      { units: [], upgrades: [] }
+    ],
+    owned: [new Set(), new Set()],
+    orbitals: [],
+    bombRuns: [],
+    credits: [0, 0],
+    ready: [[], []],
+    scriptPoints: [],
+    points: [],
+    sites: [],
+    garrisons: new Map(),
+    energyOf: () => null,
+    reinforce: async () => null,
+    spawned: 0,
+    // a saved squad comes back as its first member's type, at his place and health
+    async spawn(name, x, y, h, side, members) {
+      this.spawned++;
+      const m = members && members[0],
+        company = m && m.type !== name ? name : null,
+        u = spawn(this, m ? m.type : name, side, x, y, company);
+      if (m) u.health = m.hp;
+      return u.squad;
+    }
   });
 
 // One squad of one unit, as Battlefront fields them; a vehicle squad is a company of vehicles.
 const spawn = (w, name, side, x, y, company = null) => {
   const t = T(name),
     vehicle = !/infantry/i.test(t.str('MovementClass')),
-    q = { type: company ? T(company) : t, side, members: [], native: false, abilities: [] },
+    q = { type: company ? T(company) : t, side, members: [], native: false, abilities: [], mates: null },
     u = {
       type: t,
       x,
@@ -87,6 +117,8 @@ const spawn = (w, name, side, x, y, company = null) => {
       path: [],
       kind: vehicle ? 'VEHICLE' : 'INFANTRY',
       foot: !vehicle,
+      shield: 0,
+      off: { x: 0, y: 0 },
       holder: new THREE.Object3D()
     };
   u.weapon = { proj: db.type(t.list('Projectile_Types')[0]), damage: 10, recharge: 1, cooldown: 0, left: 0, pulses: 1 };
@@ -176,50 +208,41 @@ const makeShooter = (w, setup = {}) => {
   return sh;
 };
 
-// landgame's references: a live squad by its place in the save, a unit by its squad and its place in it.
-const refsOf = w => {
-  const live = w.squads.filter(q => !q.structure && !q.arriving && q.members.length);
-  const ref = x => {
-    if (!x || x.dead) return null;
-    if (x.members) {
-      const i = live.indexOf(x);
-      return i >= 0 ? 'q' + i : null;
-    }
-    const i = live.indexOf(x.squad);
-    return i >= 0 ? 'q' + i + '.' + x.squad.members.indexOf(x) : null;
-  };
-  return { live, ref };
-};
-const thingOf = squads => r => {
-  const m = /^q(\d+)(?:\.(\d+))?$/.exec(String(r || ''));
-  if (!m) return null;
-  const q = squads[+m[1]];
-  return m[2] === undefined ? q || null : q?.members[+m[2]] || null;
-};
-// A save, then a load: the land part makes every squad again in save order, then the Battlefront part goes back on.
-const roundTrip = (shA, wA, setup = {}) => {
-  const { live, ref } = refsOf(wA),
-    land = json(
-      live.map(q => ({
-        type: q.members[0].type.name,
-        company: q.type !== q.members[0].type ? q.type.name : null,
-        side: q.side,
-        x: q.members[0].x,
-        y: q.members[0].y,
-        hp: q.members[0].health
-      }))
-    ),
-    saved = json(shooterSnapshot(shA, ref));
-  const wB = makeWorld();
-  wB.time = wA.time;
-  const squads = land.map(s => {
-    const u = spawn(wB, s.type, s.side, s.x, s.y, s.company);
-    u.health = s.hp;
-    return u.squad;
+// A save, then a load, the way landgame does them: landSnapshot writes the land battle with the Battlefront part
+// under it, landRestore makes every squad again in save order, then the hook in LandGame.start puts the Battlefront
+// part back with savedThing.
+const gameOf = (w, sh) =>
+  Object.assign(Object.create(LandGame.prototype), {
+    world: w,
+    setup: {
+      mode: 'land',
+      mapFile: 'test.ted',
+      teamFactions: ['EMPIRE', 'REBEL'],
+      players: [{ human: true, team: 0 }, { team: 1 }],
+      ...sh.game.setup
+    },
+    map: { planet: 'Test' },
+    speed: 1,
+    view: { x: 0, y: 0, dist: 500, yaw: 0, pitch: -1 },
+    me: 0,
+    shooter: sh,
+    scripts: null,
+    factions: ['EMPIRE', 'REBEL'],
+    say: () => {}
   });
-  const shB = makeShooter(wB, setup);
-  restoreShooter(shB, saved, thingOf(squads), squads);
-  return { shB, wB, squads, saved };
+// (map: what the map itself makes again on a load, before the save goes back on)
+const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
+  const snap = json(gameOf(wA, shA).landSnapshot('', { version: 1, build: 'test' }));
+  const wB = makeWorld(),
+    shB = makeShooter(wB, setup),
+    gB = gameOf(wB, shB);
+  gB.setup.restore = snap;
+  map(wB);
+  const made = await gB.landRestore(snap.battle),
+    spawned = wB.spawned;
+  restoreShooter(shB, snap.battle.shooter, gB.savedThing(made), made.squads);
+  await new Promise(r => setTimeout(r, 0));
+  return { shB, wB, squads: made.squads, made, saved: snap.battle.shooter, snap, spawned };
 };
 
 // A skirmish: tickets, the soldier on foot, a crewed enemy tank, the scores, the sky fleet.
@@ -252,16 +275,34 @@ const roundTrip = (shA, wA, setup = {}) => {
   sh.stats.heads = 4;
   sh.losses = [12, 30];
   sh.record(me).kills = 7;
-  sh.record(foe).kills = 2;
+  sh.record(foe).kills = 12;
   sh.nameFor(bot);
+  // a long battle: many more bots on the table than a save keeps, all of them ahead of the player
+  for (let i = 0; i < 45; i++) sh.ledger.set({}, { name: 'Bot ' + i, side: 1, kills: 10, vkills: 0, caps: 0, me: false });
+  // a Battlefront dropship coming down, and a plain reinforcement landing
+  w.transports.push(
+    { stage: 'land', typeName: 'Rebel_Trooper', side: 1, x: 800, y: 800, cargo: async () => [] },
+    { stage: 'land', typeName: 'Squad_Stormtrooper', side: 0, x: 200, y: 220 }
+  );
   sh.sky.planned = true;
   sh.sky.ships.push(
     { side: 0, type: T('Star_Destroyer'), list: [], x: -1600, y: 400, z: 2600, heading: 1.57 },
     { side: 1, type: null, list: [T('Calamari_Cruiser')], x: 3200, y: 400, z: 2600, heading: -1.57 }
   );
 
-  const { shB, wB, squads, saved } = roundTrip(sh, w);
+  const { shB, wB, squads, saved, snap, made, spawned } = await roundTrip(sh, w);
   assert.equal(saved.v, 1);
+  assert.equal(snap.setup.shooter, true, 'the save says it is a Battlefront battle');
+  assert.equal(snap.battle.shooter, saved, 'with the mode under the battle, where shooterWanted looks');
+  assert(snap.name.includes('(Battlefront)'));
+  assert.deepEqual(
+    snap.battle.landing.map(l => l.type),
+    ['Squad_Stormtrooper'],
+    'a Battlefront dropship in the air is not saved, a plain landing is'
+  );
+  assert.equal(made.landing.length, 1);
+  assert.equal(spawned, w.squads.length + 1, 'the load makes every squad and the one landing');
+  assert.equal(wB.spawned, spawned, 'and the Battlefront part spawns nothing more');
   assert.deepEqual(shB.tickets, [97, 64], 'the tickets come back');
   assert.equal(shB.ticketStart, 150);
   assert.deepEqual(
@@ -299,8 +340,9 @@ const roundTrip = (shA, wA, setup = {}) => {
     'the scores and the hero unlock'
   );
   assert.deepEqual(shB.losses, [12, 30]);
-  assert.equal(shB.ledger.get('me').kills, 7, 'the player keeps his line on the end of battle table');
-  assert.equal(shB.ledger.get(squads[4].members[0])?.kills, 2, 'and a bot his');
+  assert.equal(shB.ledger.get('me').kills, 7, 'the player keeps his line on the end of battle table, though behind 40 bots');
+  assert.equal(shB.ledger.size, 41, 'which keeps only the best 40 bots');
+  assert.equal(shB.ledger.get(squads[4].members[0])?.kills, 12, 'and a bot his');
   assert.equal(shB.names.get(squads[0].members[0]), sh.names.get(bot), 'bots keep their names');
   assert.deepEqual(
     shB.sky.ships.map(S => [S.side, S.type?.name, S.x, S.z]),
@@ -315,7 +357,7 @@ const roundTrip = (shA, wA, setup = {}) => {
   globalThis.shooterCap = 120;
   assert.equal(shB.fieldCap(), saved.cap, 'whatever the option says now');
   delete globalThis.shooterCap;
-  assert.equal(wB.units.length, w.units.length, 'nothing extra is spawned');
+  assert.equal(wB.units.length, w.units.length + 1, 'the saved units and the landed squad, nothing more');
 }
 
 // Conquest: the player drives a walker; the companies keep the lives they had, and the tickets are their sum.
@@ -348,7 +390,8 @@ const roundTrip = (shA, wA, setup = {}) => {
   sh.drive(walker.squad);
   assert.equal(sh.rideQ, walker.squad);
 
-  const { shB, squads } = roundTrip(sh, w, { campaign });
+  const { shB, squads, wB, spawned } = await roundTrip(sh, w, { campaign });
+  assert.equal(wB.spawned, spawned, 'no crewman is sent again to a vehicle that had one');
   const C = shB.conquest;
   assert(C.ready, 'the conquest record is back');
   assert.equal(C.pools.get(11).lives, 140, 'each company keeps the lives it had left');
@@ -376,14 +419,14 @@ const roundTrip = (shA, wA, setup = {}) => {
   spawn(w, 'Squad_Stormtrooper', 0, 100, 100);
   sh.state = 'dead';
   sh.readyAt = 54;
-  const { shB } = roundTrip(sh, w);
+  const { shB } = await roundTrip(sh, w);
   assert.equal(shB.state, 'deploy', 'a dead player picks his next deploy');
   assert.equal(shB.body, null);
   assert.equal(shB.readyAt, 54, 'once his respawn wait is over');
   assert.equal(shB.introAt, 1, 'without the opening fly-over');
 
   sh.state = 'command';
-  const cmd = roundTrip(sh, w);
+  const cmd = await roundTrip(sh, w);
   assert.equal(cmd.shB.state, 'deploy', 'without the commander mode on, the deploy screen');
   const shC = makeShooter(makeWorld());
   shC.ov = { on: true };
@@ -398,12 +441,98 @@ const roundTrip = (shA, wA, setup = {}) => {
   // what the soldier before him had left is not his
   sh.nades = 0;
   sh.gun.heat = 0.9;
-  const back = roundTrip(sh, w);
+  const back = await roundTrip(sh, w);
   assert.equal(back.shB.state, 'alive', 'a player still in the bay of a landed dropship lands with the load');
   assert.equal(back.shB.body, back.squads[1].members[0]);
   assert.equal(back.shB.body.inside, undefined);
   assert(back.shB.nades > 0, 'with a full set of grenades');
   assert.equal(back.shB.gun.heat, 0, 'and a cold gun');
+}
+
+// A rocket trooper saved while reloading goes on reloading; a launcher saved empty with no reload going (an older
+// save) starts one.
+{
+  const w = makeWorld(),
+    sh = makeShooter(w);
+  w.time = 200;
+  const me = spawn(w, 'Plex_Soldier', 0, 300, 300);
+  sh.possess(me.squad, me, false);
+  assert.equal(sh.gun.kind, 'ammo', 'a launcher');
+  sh.gun.ammo = 0;
+  sh.reload();
+  w.time += 1;
+  const { shB, wB, saved } = await roundTrip(sh, w);
+  const g = shB.gun;
+  assert.equal(g.ammo, 0);
+  assert(Math.abs(g.reloadAt - wB.time - 2) < 0.11, 'his reload goes on with the time it had left');
+  assert.equal(shB.canFire(), false);
+  wB.time = g.reloadAt;
+  shB.coolGun(0.1);
+  assert.equal(g.ammo, g.max, 'and fills the launcher');
+
+  delete saved.player.weapon.reload;
+  const shC = makeShooter(wB),
+    soldier = spawn(wB, 'Plex_Soldier', 0, 400, 400);
+  restoreShooter(shC, saved, r => (r === saved.player.body ? soldier : null), []);
+  assert(shC.gun.reloadAt > wB.time, 'an empty launcher without a reload starts one');
+}
+
+// A soldier firing from a bunker that is not on a build site (the land save puts back only those) is back inside it.
+{
+  const w = makeWorld(),
+    sh = makeShooter(w);
+  w.time = 220;
+  const me = spawn(w, 'Squad_Stormtrooper', 0, 300, 300),
+    bunker = { type: T('Garrison_Bunker_Empire'), structure: true, side: 0, x: 310, y: 300, z: 0, heading: 0.7, dead: false };
+  hostOf(bunker);
+  w.units.push(bunker);
+  sh.possess(me.squad, me, false);
+  assert(putInside(w, me.squad, bunker), 'he goes into the bunker');
+  sh.post = bunker;
+  // the map makes its bunker again, empty
+  const bunkerB = { ...bunker };
+  hostOf(bunkerB);
+  const { shB, saved } = await roundTrip(sh, w, {}, wB => wB.units.push(bunkerB));
+  assert.match(saved.player.post, /^at:Garrison_Bunker_Empire:/);
+  assert.equal(shB.post, bunkerB, 'he is back in the bunker');
+  assert.equal(shB.body.inside, bunkerB);
+  assert.equal(shB.body.gunner, false);
+  assert(bunkerB.holds.includes(shB.body.squad));
+}
+
+// A reserve hero the player called in to play, still landing: the load brings him down and hands him to the player.
+{
+  const w = makeWorld(),
+    sh = makeShooter(w);
+  w.time = 400;
+  spawn(w, 'Squad_Stormtrooper', 0, 100, 100);
+  const vader = T('Darth_Vader');
+  sh.heroLanding = { unit: vader, until: w.time + 70 };
+  w.transports.push({ stage: 'land', typeName: 'Darth_Vader', side: 0, x: 500, y: 500 });
+  const { shB, wB, saved } = await roundTrip(sh, w);
+  assert.deepEqual(saved.player.hero, { unit: 'Darth_Vader', left: 70 });
+  assert.equal(shB.state, 'deploy');
+  assert.equal(shB.heroLanding?.unit, vader, 'the deploy screen waits for the hero');
+  assert.equal(shB.heroLanding.until, wB.time + 70);
+  shB.takeLandedHero();
+  assert.equal(shB.body?.type, vader, "who is the player's as soon as he is down");
+  assert.equal(shB.role, 'hero');
+  assert.equal(shB.heroLanding, null);
+}
+
+// The Battlefront part goes back on in LandGame.start once the land save (or a galactic battle's) has made its
+// squads, and before the battle scripts and the HUD come up.
+{
+  const src = readFileSync(new URL('../public/js/game/landgame.js', import.meta.url), 'utf8'),
+    hook = src.indexOf('restoreShooter(this.shooter, save.shooter, this.savedThing(this.loadedLand), this.loadedLand.squads)');
+  assert(hook > 0, 'the restore hook');
+  assert(
+    src.indexOf('this.restoreLandCampaign(setup.restore.campaign, (this.loadedLand = await this.landRestore(save)))') < hook,
+    'after a galactic battle is loaded'
+  );
+  assert(src.indexOf('} else if (save) this.loadedLand = await this.landRestore(save);') < hook, 'after a skirmish is loaded');
+  assert(src.indexOf('this.savedScripts =') > hook, 'before the battle scripts');
+  assert(src.indexOf('world.onReady =') > hook);
 }
 
 // Which battles load as Battlefront ones, and which can be saved.
@@ -425,6 +554,6 @@ const roundTrip = (shA, wA, setup = {}) => {
 }
 
 console.log(
-  'PASS: shooter save - tickets, history, scores, the played soldier on foot / driving / dead / in a dropship bay, crews, conquest lives, sky fleet, field cap, load and save gating'
+  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, sky fleet, field cap, dropships in the air, load and save gating'
 );
 process.exit(0);

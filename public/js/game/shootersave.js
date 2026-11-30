@@ -1,4 +1,5 @@
 import { db } from '../gamedata.js';
+import { putInside } from './landbase.js';
 
 // Battlefront's own part of a land battle save. The land save already holds every squad, so this keeps only what the
 // mode adds on top: tickets and their history, the conquest record, the played soldier, vehicle crews, the sky fleet
@@ -50,10 +51,13 @@ export function shooterSnapshot(sh, ref) {
       units
     };
   }
+  // the best bots' lines, and always the player's own, which the end of battle table and its awards go on adding to
   const ledger = [...sh.ledger]
-    .map(([k, r]) => ({ ...r, key: k === 'me' ? 'me' : (k && !k.dead && ref(k)) || null }))
+    .filter(([k]) => k !== 'me')
+    .map(([k, r]) => ({ ...r, key: (k && !k.dead && ref(k)) || null }))
     .sort((p, q) => q.kills + q.vkills * 2 + q.caps - (p.kills + p.vkills * 2 + p.caps))
     .slice(0, LEDGER_KEEP);
+  if (sh.ledger.has('me')) ledger.push({ ...sh.ledger.get('me'), key: 'me' });
   const names = [];
   for (const [u, n] of sh.names) {
     const r = u && !u.dead && ref(u);
@@ -91,14 +95,29 @@ export function shooterSnapshot(sh, ref) {
       body: body ? ref(body) : null,
       ride: body && sh.rideQ ? ref(sh.rideQ) : null,
       gun: body && sh.gunQ ? ref(sh.gunQ) : null,
+      post: body && sh.post && !sh.post.dead ? ref(sh.post) : null,
       role: sh.role,
       yaw: +(sh.yaw || 0).toFixed(3),
       pitch: +(sh.pitch || 0).toFixed(3),
       third: !!sh.third,
       // the gun and grenades of a soldier still in a dropship's bay are fresh, not those of the one before
       nades: body && body === sh.body ? sh.nades : null,
-      weapon: body && body === sh.body ? { kind: g.kind, heat: +g.heat.toFixed(3), hot: !!g.hot, ammo: g.ammo } : null,
-      readyIn: r1(Math.max(0, (sh.readyAt || 0) - w.time))
+      weapon:
+        body && body === sh.body
+          ? {
+              kind: g.kind,
+              heat: +g.heat.toFixed(3),
+              hot: !!g.hot,
+              ammo: g.ammo,
+              ...(g.reloadAt ? { reload: r1(Math.max(0, g.reloadAt - w.time)) } : {})
+            }
+          : null,
+      readyIn: r1(Math.max(0, (sh.readyAt || 0) - w.time)),
+      // a reserve hero he called in to play, whose dropship the land save brings down again
+      hero:
+        !body && sh.heroLanding && sh.heroLanding.until > w.time
+          ? { unit: sh.heroLanding.unit.name, left: r1(sh.heroLanding.until - w.time) }
+          : null
     },
     crews,
     conquest,
@@ -193,7 +212,18 @@ export function restoreShooter(sh, s, thing, squads) {
       if (g.kind === 'heat') {
         g.heat = Math.max(0, Math.min(1, +was.heat || 0));
         g.hot = !!was.hot;
-      } else g.ammo = Math.max(0, Math.min(g.max, +was.ammo || 0));
+      } else {
+        g.ammo = Math.max(0, Math.min(g.max, +was.ammo || 0));
+        // a launcher saved mid reload goes on reloading; one saved empty starts again, as only a shot starts it
+        if (was.reload > 0) g.reloadAt = w.time + Math.min(10, +was.reload);
+        else if (!g.ammo) sh.reload();
+      }
+    }
+    // back inside the bunker or turret he was firing from: one on a build site the land save put him in already
+    const h = P.post && !sh.seated() ? thing(P.post) : null;
+    if (h && !h.dead && h.slots && (body.inside === h || putInside(w, body.squad, h)) && body.inside === h) {
+      body.gunner = false;
+      sh.post = h;
     }
     if (Number.isFinite(P.yaw)) sh.yaw = sh.P.yaw = P.yaw;
     if (Number.isFinite(P.pitch)) sh.pitch = P.pitch;
@@ -204,6 +234,8 @@ export function restoreShooter(sh, s, thing, squads) {
     sh.deadAt = -1e9;
     sh.lastCam = null;
     sh.readyAt = w.time + Math.max(0, +P.readyIn || 0);
+    const H = P.hero && db.type(P.hero.unit);
+    if (H && P.hero.left > 0) sh.heroLanding = { unit: H, until: w.time + Math.min(+P.hero.left, 90) };
   }
   // the opening fly-over is for the start of a battle
   sh.introAt = 1;
