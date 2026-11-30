@@ -39,9 +39,9 @@ export class OrbitFront {
     this.strikes.chip();
   }
 
-  // whether a side's AI is kept off a ready strike for its player just now
-  held(s) {
-    return this.strikes.heldBack(s);
+  // whether a side's AI is kept off a ready strike ('orbital' or 'bomb', either without one) for its player just now
+  held(s, kind) {
+    return this.strikes.heldBack(s, kind);
   }
 
   // a restored battle: its strikes were saved with the land game, gating them again would hand out a second barrage

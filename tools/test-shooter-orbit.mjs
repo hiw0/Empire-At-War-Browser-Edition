@@ -713,6 +713,10 @@ const { LandWorld } = await import('../public/js/game/land.js');
 const { setupBombard, bombardOf, bombRunOf, canBombard, bombardCharge } = await import('../public/js/game/landbase.js');
 const { seedSim } = await import('../public/js/game/simrandom.js');
 const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
+const { HOLD } = await import('../public/js/game/orbitstrike.js');
+const { Mind } = await import('../public/js/game/landbrain.js');
+const { LandScripts } = await import('../public/js/game/landscripts.js');
+const { canBomb } = await import('../public/js/game/landbase.js');
 seedSim(11);
 const MIN_BOMBARD = db.constants.num('Min_Bombard_Interval_Seconds', 260);
 const landWorld = (factions = ['Empire', 'Rebel'], teams = [0, 1]) =>
@@ -824,7 +828,7 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   assert.equal(sh.orbit.strikes.text(0), 'BOMBARDMENT 0:45', 'the chip counts down');
   w.sidePlayers[0].bombardmentOff = false; // a script's Disable_Orbital_Bombardment(false)
   step(sh, ready);
-  assert.equal(w.sidePlayers[0].bombardmentOff, true, 'ready: held back from the AI');
+  assert.equal(w.sidePlayers[0].bombardmentOff, HOLD, 'ready: held back from the AI');
   assert.equal(canBombard(w, 0), false, "the side's AI cannot call it");
   assert(sh.orbit.held(0));
   assert.equal(sh.orbit.strikes.text(0), 'U: BOMBARDMENT READY', 'the chip says ready, with the key');
@@ -835,12 +839,12 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   step(sh, ready + ORBIT.reserve + 5);
   assert.equal(w.sidePlayers[0].bombardmentOff, false, 'no second window on the same charge');
   // the AI used it, the next charge opens a new window
-  bombardOf(w, 0).readyAt = w.time + 1;
+  bombardOf(w, 0).readyAt = w.time + 3;
   bombardOf(w, 0).countdownStart = w.time;
   step(sh, w.time + 0.5);
   delete w.sidePlayers[0].bombardmentOff;
-  step(sh, w.time + 1);
-  assert.equal(w.sidePlayers[0].bombardmentOff, true, 'the next charge is held again');
+  step(sh, w.time + 3);
+  assert.equal(w.sidePlayers[0].bombardmentOff, HOLD, 'the next charge is held again');
   step(sh, w.time + ORBIT.reserve + 1);
   assert.equal(w.sidePlayers[0].bombardmentOff, undefined, 'and given back as it was (never set)');
   // a strike a script switched off is not held, and the flag is not touched
@@ -852,6 +856,119 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   assert.equal(w.sidePlayers[0].bombardmentOff, true);
   // no human on side 1: nothing held there
   assert.equal(w.sidePlayers[1].bombardmentOff, undefined);
+}
+{
+  // the window opens just before the strike is ready: the land scripts and the frame's world steps run before the
+  // shooter's tick, so no AI step sees it ready first
+  const w = landWorld();
+  setupBombard(w, null);
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w });
+  step(sh, 1);
+  const ready = bombardOf(w, 0).readyAt;
+  step(sh, ready - 0.5);
+  assert.equal(w.sidePlayers[0].bombardmentOff, HOLD, 'held half a second early');
+  w.time = ready;
+  assert.equal(canBombard(w, 0), false, 'so on the tick it comes ready the AI cannot take it');
+  sh.orbit.tick();
+  assert.equal(sh.orbit.strikes.held[0].orbital.until, ready + ORBIT.reserve, 'the 30 s count from ready');
+  // a script disables the strike during the window: it stays disabled for the player and after the window
+  w.sidePlayers[0].bombardmentOff = true;
+  assert.equal(sh.orbit.strikes.ready(0, 'orbital'), false, 'the player cannot call what a script switched off');
+  assert.equal(sh.orbit.call(), 'Orbital bombardment is not available now');
+  step(sh, w.time + 1);
+  assert(!sh.orbit.held(0), 'the window closes');
+  assert.equal(w.sidePlayers[0].bombardmentOff, true, "and the script's disable stands");
+  step(sh, ready + ORBIT.reserve + 2);
+  assert.equal(w.sidePlayers[0].bombardmentOff, true, 'also after the window would have ended');
+  assert.equal(bombardOf(w, 0).run, null);
+  // the script lets it go again: a fresh window for the player
+  w.sidePlayers[0].bombardmentOff = false;
+  step(sh, w.time + 0.5);
+  assert.equal(w.sidePlayers[0].bombardmentOff, HOLD);
+  // the same, a script disabling during a window opened on a flag it never set
+  const w2 = landWorld();
+  setupBombard(w2, null);
+  const sh2 = striker({ setup: { mode: 'land', campaign: freshCb() }, w: w2 });
+  step(sh2, ORBIT.barrage + 2);
+  assert(sh2.orbit.held(0, 'orbital'));
+  w2.sidePlayers[0].bombardmentOff = true;
+  step(sh2, ORBIT.barrage + ORBIT.reserve + 2);
+  assert.equal(w2.sidePlayers[0].bombardmentOff, true, 'not reset to never set');
+}
+{
+  // the host's player in the tactical view uses the land HUD, whose buttons read the same flags: no window there
+  const w = landWorld();
+  setupBombard(w, null);
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w });
+  step(sh, ORBIT.barrage + 2);
+  assert(sh.orbit.held(0));
+  sh.state = 'command';
+  step(sh, w.time + 0.5);
+  assert(!sh.orbit.held(0), 'scrolled out to command: the hold is lifted');
+  assert.equal(w.sidePlayers[0].bombardmentOff, undefined);
+  assert.equal(canBombard(w, 0), true, 'the land HUD button works');
+  step(sh, w.time + 5);
+  assert.equal(w.sidePlayers[0].bombardmentOff, undefined, 'and stays usable while he commands');
+  sh.state = 'alive';
+  step(sh, w.time + 0.5);
+  assert.equal(w.sidePlayers[0].bombardmentOff, HOLD, 'back on the ground, the window is his again');
+}
+{
+  // a bombing ticket (a captured or built structure) ignores bombingRunOff in the land brain and in bombingRun: the
+  // window keeps the side's AI and plan scripts off it too
+  const w = landWorld();
+  setupBombard(w, null);
+  const names = [...db.types.values()].map(t => t.name),
+    probe = n => ((w.owned[0] = new Set([n])), canBomb(w, 0)),
+    ticket = names.find(n => /BOMBING_RUN/i.test(n) && probe(n));
+  assert(ticket, 'the data has a bombing ticket the brain knows by name');
+  w.owned = [new Set([ticket]), new Set([ticket])];
+  w.teamSides = s => [s];
+  w.map = { zones: [] };
+  w.ally = (a, b) => w.team[a] === w.team[b];
+  const sh = striker({ setup: { mode: 'land' }, w });
+  w.shooter = sh;
+  const brain = { eq: new Map(), fnOf: new Map() },
+    sees = side => new Mind(brain, w, side).see('Variable_Self.IsBombingRunAvailable', [], null);
+  assert.equal(sees(0), 1, 'without the window the brain sees the ticket');
+  step(sh, 1);
+  assert(sh.orbit.held(0, 'bomb'), "the ticket's run is held for the player");
+  assert.equal(sh.orbit.held(0, 'orbital'), false, 'and only that strike');
+  assert.equal(sees(0), 0, 'the land AI (landai) does not see it available');
+  assert.equal(sees(1), 1, 'the AI-only side still does');
+  const scripts = new LandScripts({ world: w, factions: w.factions });
+  assert.equal(scripts.view.bombingRun({ id: 0 }, 900, 900), 'No bombing run available', 'a plan script is refused');
+  assert(w.owned[0].has(ticket) && !w.bombing.length, 'the ticket is kept');
+  // with an orbit run ready as well (a galactic battle): the held orbit run is not spent either
+  Object.assign(bombRunOf(w, 0), { present: true, running: false, readyAt: 0, countdownStart: 0, interval: 120 });
+  step(sh, 2);
+  assert.equal(sees(0), 0);
+  assert.equal(scripts.view.bombingRun({ id: 0 }, 900, 900), 'No bombing run available');
+  assert.equal(bombRunOf(w, 0).running, false, 'the orbit run is kept for the player');
+  step(sh, 1 + ORBIT.reserve + 1);
+  assert(!sh.orbit.held(0, 'bomb'), 'the window over');
+  assert.equal(sees(0), 1, 'the AI may have it');
+  // a Battlefront without the orbit rules: the brain as before
+  const sh2 = striker({ setup: { mode: 'land' }, w, cfg: { orbit: false } });
+  w.shooter = sh2;
+  step(sh2, w.time + 1);
+  assert.equal(sh2.orbit.held(0, 'bomb'), false);
+  assert.equal(sees(0), 1);
+}
+{
+  // the host's own call: aimed at the sky it is refused, off the map it is kept on it as a peer's is
+  const w = landWorld();
+  setupBombard(w, null);
+  const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w });
+  step(sh, ORBIT.barrage + 1);
+  sh.eyeAt = { x: 100, y: 1200, z: 60 };
+  sh.aim = { x: 100 + 1590, y: 1200, z: 60 + Math.sqrt(1600 ** 2 - 1590 ** 2) };
+  assert.equal(sh.orbit.call(), 'Aim at the ground to call a strike', 'the ray met nothing: the sky');
+  assert.equal(bombardOf(w, 0).run, null, 'nothing spent');
+  sh.aim = { x: -400, y: 1200, z: 0 };
+  assert.equal(sh.orbit.call(), null);
+  const run = bombardOf(w, 0).run;
+  assert(run && run.x === 0 && run.y === 1200, 'fired at the spot kept on the map');
 }
 {
   // the player's call at the crosshair, a peer's call, the clients' replay
@@ -987,6 +1104,6 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
 }
 
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values, calls before ready, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key'
 );
 process.exit(0);

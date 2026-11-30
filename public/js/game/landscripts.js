@@ -289,6 +289,8 @@ class LandView {
     return this.w.sites.filter(s => this.w.siteOptions(s, p.id).length).map(s => this.site(s));
   }
   bombingRun(p, x, y) {
+    // Battlefront: a run held for the side's player (orbitstrike.js)
+    if (this.w.shooter?.orbit?.held(p.id, 'bomb')) return 'No bombing run available';
     return bombingRun(this.w, p.id, x, y);
   }
   orbitalBombard(p, x, y) {

@@ -36,8 +36,13 @@ const KINDS = {
   bomb: { flag: 'bombingRunOff', bit: 2, name: 'Bombing run', short: 'BOMBING RUN' }
 };
 // seconds: how often the charge is looked at for the clients, how often clients are told the charge anyway (late
-// joiners), how long a warning ring lasts at most; the bombing run ring's radius (its three bombers fly 70 apart)
-const STRIKE = { every: 0.25, sync: 10, ring: 20, runR: 180 };
+// joiners), how long a warning ring lasts at most, how early the reserve window opens before the strike is ready (the
+// land scripts and a frame's several world steps run before the shooter's tick); the bombing run ring's radius (its
+// three bombers fly 70 apart); shooter.js REACH, how far the aim ray looks (an aim that far met nothing: the sky)
+const STRIKE = { every: 0.25, sync: 10, ring: 20, look: 1, runR: 180, reach: 1600 };
+// The AI flag's value while the reserve window holds a strike: truthy like a script's true, but told apart from it, so
+// a script that disables the strike during the window keeps its say when the window ends.
+export const HOLD = 'held';
 const r1 = v => Math.round(v * 10) / 10;
 const clock = s => {
   const c = Math.ceil(s);
@@ -115,14 +120,20 @@ export class OrbitStrikes {
     w.bombRuns[found] = was;
   }
 
-  // Run fn with a side's AI flag for this kind as it was before the reserve window took it (a script's say).
+  // A side's AI flag for this kind as a script set it, the reserve window aside.
+  scripted(s, kind) {
+    const p = this.sh.world.sidePlayers?.[s],
+      v = p?.[KINDS[kind].flag];
+    return v === HOLD ? this.held[s]?.[kind]?.prev : v;
+  }
+
+  // Run fn with a side's AI flag for this kind as a script set it.
   bare(s, kind, fn) {
     const p = this.sh.world.sidePlayers?.[s],
-      H = this.held[s]?.[kind],
       flag = KINDS[kind].flag;
-    if (!p || !H) return fn();
+    if (!p || p[flag] !== HOLD) return fn();
     const was = p[flag];
-    p[flag] = H.prev;
+    p[flag] = this.scripted(s, kind);
     try {
       return fn();
     } finally {
@@ -135,6 +146,19 @@ export class OrbitStrikes {
     const w = this.sh.world;
     if (kind === 'orbital') return this.bare(s, kind, () => canBombard(w, s));
     return !!w.bombing && !!w.owned?.[s] && this.bare(s, kind, () => canBomb(w, s));
+  }
+
+  // Host: whether a strike comes ready within STRIKE.look seconds (a bombing ticket is ready at once).
+  soon(s, kind) {
+    const w = this.sh.world,
+      t = w.time + STRIKE.look;
+    if (this.scripted(s, kind)) return false;
+    if (kind === 'orbital') {
+      const r = w.orbitals?.[s];
+      return !!r && bombardEnabled(w, s) && !r.run && r.readyAt <= t;
+    }
+    const R = w.bombRuns?.[s];
+    return !!w.bombing && !!w.owned?.[s] && !!R?.present && !R.running && R.readyAt <= t && !w.bombing.some(b => b.side === s && !b.flown);
   }
 
   // The strike the key calls: bombardment first.
@@ -154,9 +178,16 @@ export class OrbitStrikes {
     return false;
   }
 
+  // The host's player in the tactical view (overlord.js) works the strikes from the land HUD, whose buttons read the
+  // same flags: no window for him there.
+  commanding(s) {
+    return s === this.sh.me && this.sh.state === 'command';
+  }
+
   // The reserve window. When a strike comes ready on a side a human plays, the side's AI is kept off it for
-  // ORBIT.reserve seconds (the flags the original's Disable_Bombing_Run / Disable_Orbital_Bombardment set), then let
-  // have it. The flag goes back to what a script had set.
+  // ORBIT.reserve seconds (the flags the original's Disable_Bombing_Run / Disable_Orbital_Bombardment set; the land
+  // brain's IsBombingRunAvailable also asks held(), as a bombing ticket ignores the flag), then let have it. The window
+  // opens just before the strike is ready, so no AI step sees it ready first. The flag goes back to what a script set.
   reserve() {
     const w = this.sh.world;
     for (let s = 0; s < this.sides(); s++) {
@@ -164,17 +195,21 @@ export class OrbitStrikes {
       if (!p) continue;
       const H = (this.held[s] ||= {}),
         done = (this.spent[s] ||= {}),
-        human = this.human(s);
+        keep = this.human(s) && !this.commanding(s);
       for (const kind in KINDS) {
-        const ready = this.ready(s, kind);
-        if (!ready) done[kind] = false;
-        if (H[kind]) {
-          if (ready && human && w.time < H[kind].until) continue;
-          if (ready) done[kind] = true;
+        const ready = this.ready(s, kind),
+          want = ready || this.soon(s, kind),
+          h = H[kind];
+        if (!want) done[kind] = false;
+        if (h) {
+          if (ready && h.until === Infinity) h.until = w.time + ORBIT.reserve;
+          if (want && keep && w.time < h.until) continue;
+          // run out on this charge: the AI may have it now
+          if (ready && w.time >= h.until) done[kind] = true;
           this.release(s, kind);
-        } else if (ready && human && !done[kind]) {
-          H[kind] = { until: w.time + ORBIT.reserve, prev: p[KINDS[kind].flag] };
-          p[KINDS[kind].flag] = true;
+        } else if (want && keep && !done[kind]) {
+          H[kind] = { until: ready ? w.time + ORBIT.reserve : Infinity, prev: p[KINDS[kind].flag] };
+          p[KINDS[kind].flag] = HOLD;
         }
       }
     }
@@ -187,12 +222,12 @@ export class OrbitStrikes {
       flag = KINDS[kind].flag;
     if (!h) return;
     H[kind] = null;
-    // a script that switched the strike back on meanwhile is left as it said
-    if (p && p[flag] === true) p[flag] = h.prev;
+    // a script that set the flag meanwhile, on or off, is left as it said
+    if (p && p[flag] === HOLD) p[flag] = h.prev;
   }
 
-  heldBack(s) {
-    return !!(this.held[s]?.orbital || this.held[s]?.bomb);
+  heldBack(s, kind) {
+    return kind ? !!this.held[s]?.[kind] : !!(this.held[s]?.orbital || this.held[s]?.bomb);
   }
 
   // Host: a side calls its ready strike at a spot, through the land command as the RTS would. A why when it cannot.
@@ -222,17 +257,24 @@ export class OrbitStrikes {
         : `${K.name} is not available now`;
   }
 
-  // The player's strike key: at the crosshair. A client asks the host.
+  // The player's strike key: at the crosshair, kept on the map as a peer's is. A client asks the host.
   call() {
     const sh = this.sh;
     if (sh.state !== 'alive' || !sh.aim) return this.say('Deploy first to call a strike');
-    const x = +sh.aim.x || 0,
-      y = +sh.aim.y || 0;
+    if (this.sky()) return this.say('Aim at the ground to call a strike');
+    const [x, y] = this.clamp(+sh.aim.x || 0, +sh.aim.y || 0);
     if (sh.netClient) {
       sh.game.shooterNet?.session?.send(0, { k: 'sh-orb', kind: this.pick(sh.me) || '', x: r1(x), y: r1(y) });
       return null;
     }
     return this.say(this.fire(sh.me, x, y));
+  }
+
+  // Whether the crosshair's ray met nothing: the aim is then a point in the air as far as the ray looks.
+  sky() {
+    const e = this.sh.eyeAt,
+      a = this.sh.aim;
+    return !!e && Math.hypot(a.x - e.x, a.y - e.y, (a.z || 0) - (e.z || 0)) >= STRIKE.reach - 1;
   }
 
   say(why) {
