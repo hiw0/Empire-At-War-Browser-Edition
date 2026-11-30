@@ -8281,6 +8281,7 @@ export class Shooter {
         }
       }
     }
+    if (big) this.orders?.drawMap(x, F);
     if (big && this.body) {
       const b = this.body,
         px = F.X(b.x),
