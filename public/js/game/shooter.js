@@ -22,6 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
+import { SpawnFront } from './spawnfront.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -597,6 +598,7 @@ export class Shooter {
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
     this.sky = new SkyFleet(this);
+    this.front = new SpawnFront(this);
     this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
@@ -812,6 +814,7 @@ export class Shooter {
 
   shotFired(s) {
     const u = s.from;
+    this.front?.fired(u);
     // Rapid fire trades damage for rate on the gun's own bolts only, so grenades, abilities and auras are untouched.
     if (u && u.rapid && s.w === u.weapon) {
       s.damage *= RAPID.damage;
@@ -3128,6 +3131,7 @@ export class Shooter {
         if (pts.length) {
           const i = Math.max(0, pts.indexOf(this.from));
           this.from = pts[(i + (down(5) ? 1 : pts.length - 1)) % pts.length];
+          this.fromSet = true;
           this.refreshDeploy(true);
         }
       }
@@ -4850,7 +4854,7 @@ export class Shooter {
     }
     const kinds = pick.units || [pick.unit],
       t = kinds[Math.floor(Math.random() * kinds.length)],
-      p = pts[Math.floor(Math.random() * pts.length)],
+      p = this.front?.pick(s, pts) || pts[Math.floor(Math.random() * pts.length)],
       a = Math.random() * Math.PI * 2,
       r = 30 + Math.random() * 50,
       o = w.nearestOpen(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r, t.str('MovementClass').match(/infantry/i) ? 1 : 3);
@@ -4869,6 +4873,7 @@ export class Shooter {
         if (car) this.carsComing[s] = Math.max(0, (this.carsComing[s] || 1) - 1);
         if (pool) pool.pending = Math.max(0, pool.pending - 1);
         if (q && pick.gid) this.claimFor(q, pick.gid);
+        if (q) for (const m of q.members) this.front?.protect(m);
       };
     if (this.waves.on()) {
       this.waves.add({ side: s, who: 'bot', unit: t, company: pick.company, car: !pick.foot, done });
@@ -5726,6 +5731,7 @@ export class Shooter {
     }
     if (heroic) this.heroUsed();
     this.possess(q, u, heroic);
+    this.front?.protect(u);
   }
 
   boarded(e, u) {
@@ -5786,6 +5792,8 @@ export class Shooter {
     }
     if (hero) this.heroUsed();
     this.possess(u.squad, u, hero);
+    // Only shown here: the host holds the real protection on its copy.
+    if (!c.hero) this.front?.protect(u);
   }
 
   async netRide(c) {
@@ -5885,6 +5893,8 @@ export class Shooter {
     }
     const u = q && q.members[0];
     if (!u) return null;
+    // A fresh soldier, not a hero taken over where he stands.
+    if (!c.hero) this.front?.protect(u);
     q.noAI = true;
     q.selectable = false;
     q.foe = null;
@@ -6454,6 +6464,7 @@ export class Shooter {
   }
 
   recoil(from, s) {
+    if (from === this.body) this.front?.fired(from);
     if (from !== this.body || this.melee) return;
     if (s && s.w === this.nadeW) return;
     if (s && this.role === 'scout' && this.zoom) this.scopedShots.add(s);
@@ -8192,6 +8203,7 @@ export class Shooter {
     const p = this.mapPoint(e);
     if (!p) return;
     this.from = p;
+    this.fromSet = true;
     this.game.view.x = p.x;
     this.game.view.y = p.y;
     this.refreshDeploy(true);
@@ -8281,6 +8293,7 @@ export class Shooter {
         }
       }
     }
+    this.front?.drawContested(x, F, mine, t);
     if (big && this.body) {
       const b = this.body,
         px = F.X(b.x),
@@ -8371,7 +8384,9 @@ export class Shooter {
       heroOk = this.heroUnlocked();
     if (!this.pick || !cls.some(c => c.unit === this.pick.unit && c.vehicle === this.pick.vehicle)) this.pick = cls[0] || null;
     else this.pick = cls.find(c => c.unit === this.pick.unit && c.vehicle === this.pick.vehicle);
-    if (!this.from || !pts.includes(this.from)) this.from = pts[0] || null;
+    // Until the player picks one himself, the spawn point follows the front.
+    if (!this.from || !pts.includes(this.from)) this.fromSet = false;
+    if (!this.fromSet) this.from = this.front?.choose(this.me, pts, this.from) || pts[0] || null;
     const key = cls.map(c => c.unit.name + c.cost + (c.vehicle ? 'v' : '')).join() + '|' + this.pick?.unit.name + '|' + heroOk;
     if (key !== this.listKey) {
       this.listKey = key;
@@ -8481,7 +8496,9 @@ export class Shooter {
             ? 'Hold a reinforcement point to spawn'
             : this.from?.squad && !free
               ? `Spawn with squad ${this.from.n} - press Enter or Deploy`
-              : 'Press Enter or Deploy';
+              : this.from && !free && this.front?.contested(this.me, this.from)
+                ? 'Enemies near this spawn point - press Enter or Deploy'
+                : 'Press Enter or Deploy';
     this.go.disabled = !!this.heroLanding || !!pc?.aiOnly || out || locked || left > 0 || !this.pick || (!this.from && !free) || (!this.tickets && !this.pick?.hero && money < (this.pick?.cost || 0));
   }
 
@@ -8496,6 +8513,7 @@ export class Shooter {
       ride = this.rideQ,
       u = ride ? ride.members[0] : b;
     if (!u) return;
+    this.front?.drawHud(b);
     this.name.textContent = this.nameOf(u.type);
     const tip = `<b>${this.keyText('SHOOTER_CONTROLS')}</b> Show controls`;
     if (this.controlsTip.innerHTML !== tip) this.controlsTip.innerHTML = tip;

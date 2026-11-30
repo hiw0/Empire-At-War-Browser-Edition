@@ -275,7 +275,7 @@ export class ShuttleWaves {
     let pick = null;
     for (const e of rest) {
       let z = e.who !== 'bot' && e.point ? this.near(zones, e.point) || e.point : null;
-      if (!z && zones.length) z = e.car ? zones[Math.floor(Math.random() * zones.length)] : (pick ||= zones[(this.turn = ((this.turn ?? -1) + 1) % zones.length)]);
+      if (!z && zones.length) z = e.car ? zones[Math.floor(Math.random() * zones.length)] : (pick ||= this.sh.front?.pick(side, zones) || zones[(this.turn = ((this.turn ?? -1) + 1) % zones.length)]);
       if (!z) {
         this.direct(side, e);
         continue;
@@ -398,6 +398,8 @@ export class ShuttleWaves {
 
   out(e, u, F = null) {
     const sh = this.sh;
+    // off the ramp, or set down without a craft: the moment a soldier lands
+    sh.front?.protect(u);
     if (e.who === 'me') {
       // only the room of this flight: the player may sit in another one by now
       if (!F || this.room?.F === F) this.endRoom();
