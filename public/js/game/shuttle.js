@@ -151,8 +151,11 @@ export class ShuttleWaves {
     this.shield();
     this.keepClear();
     for (const F of this.flights.values()) {
+      // A craft only leaves once its bay is empty, so one gone with riders still inside was shot down.
+      const sunk = !!F.t && (F.t.craft?.gone || F.t.craft?.dead);
+      if (sunk && F.inside.size) this.sunk(F);
       if (F.inside.size && now >= F.forceAt) for (const e of [...F.inside.keys()]) this.riderOut(F, e, null);
-      if (F.gone || (F.t && (F.t.craft?.gone || F.t.craft?.dead) && !F.inside.size)) this.flights.delete(F.key);
+      if (F.gone || (sunk && !F.inside.size)) this.flights.delete(F.key);
     }
   }
 
@@ -287,7 +290,7 @@ export class ShuttleWaves {
     let pick = null;
     for (const e of rest) {
       let z = e.who !== 'bot' && e.point ? this.near(zones, e.point) || e.point : null;
-      if (!z && zones.length) z = e.car ? zones[Math.floor(Math.random() * zones.length)] : (pick ||= zones[(this.turn = ((this.turn ?? -1) + 1) % zones.length)]);
+      if (!z && zones.length) z = e.car ? this.sh.front?.pick(side, zones) || zones[Math.floor(Math.random() * zones.length)] : (pick ||= this.sh.front?.pick(side, zones) || zones[(this.turn = ((this.turn ?? -1) + 1) % zones.length)]);
       if (!z) {
         this.direct(side, e);
         continue;
@@ -385,6 +388,7 @@ export class ShuttleWaves {
     } catch {
       q = null;
     }
+    this.unhold(e);
     if (e.who === 'bot') this.settle(e, q);
     else if (q) {
       q.noAI = true;
@@ -393,21 +397,38 @@ export class ShuttleWaves {
     return (q && q.members[0]) || null;
   }
 
+  // A player's seat holds a conquest life from the deploy on (bots hold theirs through done); it is given
+  // back once the soldier is made, who then counts as alive, or once he never will be.
+  unhold(e) {
+    const f = e.free;
+    e.free = null;
+    if (f) f();
+  }
+
   settle(e, q) {
     if (e.settled) return;
     e.settled = true;
     if (e.done) e.done(q);
   }
 
-  out(e, u) {
+  out(e, u, F = null) {
     const sh = this.sh;
+    // off the ramp, or set down without a craft: the moment a soldier lands
+    sh.front?.protect(u);
     if (e.who === 'me') {
-      this.endRoom();
+      // only the room of this flight: the player may sit in another one by now
+      if (!F || this.room?.F === F) this.endRoom();
       if (sh.state !== 'alive') sh.boarded(e, u);
+      else if (u.squad) {
+        // He has a body already: this one fights on as a bot rather than stand frozen.
+        u.squad.noAI = false;
+        u.squad.selectable = undefined;
+      }
     } else if (e.who !== 'bot' && e.resolve) e.resolve(u);
   }
 
   lose(e) {
+    this.unhold(e);
     if (e.who === 'bot') this.settle(e, null);
     else if (e.who === 'me') {
       this.endRoom();
@@ -439,11 +460,17 @@ export class ShuttleWaves {
           t.roomY = c.y;
         }
         const at = t ? { x: t.x, y: t.y } : F.o,
-          bots = [];
+          bots = [],
+          // shot down while its riders were still being made: the flight may be gone from step() already
+          down = () => !!t && !!(t.craft?.dead || t.craft?.gone);
         for (const e of F.load) {
           const u = await this.make(side, e, at, F.face);
           if (!u) {
             this.lose(e);
+            continue;
+          }
+          if (down()) {
+            this.drown(F, e, u);
             continue;
           }
           if (e.who === 'bot') {
@@ -457,6 +484,11 @@ export class ShuttleWaves {
           } else this.out(e, u);
         }
         F.forceAt = w.time + WAVE.out;
+        if (down()) {
+          // land.js would hold them in a craft it has already dropped
+          for (const u of bots) this.drown(F, byUnit.get(u), u);
+          return [];
+        }
         if (!t) {
           for (const u of bots) this.out(byUnit.get(u), u);
           F.gone = true;
@@ -560,10 +592,33 @@ export class ShuttleWaves {
     return !(kind & (TERRAIN.STEEP | TERRAIN.OBSTACLE | TERRAIN.REBELWALL | TERRAIN.EMPIREWALL | TERRAIN.WATER | TERRAIN.IMPASSABLE));
   }
 
+  // Riders still in the bay when the craft is shot down go down with it, and their deploy is given back.
+  // Left for the force-out they walked out of the wreck later: the player was pulled into that body after
+  // he had already been sent back to the deploy screen, or it stood there for good with its AI off.
+  sunk(F) {
+    for (const [e, u] of [...F.inside]) {
+      F.inside.delete(e);
+      F.pos.delete(e.sid);
+      this.drown(F, e, u);
+    }
+  }
+
+  drown(F, e, u) {
+    const w = this.sh.world;
+    if (w.loseInTransport) w.loseInTransport(u);
+    else u.dead = u.gone = true;
+    if (e.who !== 'me') this.lose(e);
+    // roomFrame may have seen the wreck first and already sent the player back to the deploy screen
+    else if (this.room && this.room.F === F) {
+      this.endRoom();
+      this.sh.boardFailed(true);
+    }
+  }
+
   riderOut(F, e, local) {
     const u = F.inside.get(e),
       t = F.t;
-    if (!u || !t) return;
+    if (!u || !t || t.craft?.dead) return;
     F.inside.delete(e);
     u.inside = null;
     u.boarding = false;
@@ -576,7 +631,7 @@ export class ShuttleWaves {
     this.exit(u, t, F.face, 0, local || bayExit(F.H, 1));
     if (u.holder) u.holder.visible = !u.scriptHidden;
     F.pos.delete(e.sid);
-    this.out(e, u);
+    this.out(e, u, F);
   }
 
   remotePos(peer, m) {

@@ -22,6 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
+import { SpawnFront } from './spawnfront.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -600,6 +601,7 @@ export class Shooter {
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
     this.sky = new SkyFleet(this);
+    this.front = new SpawnFront(this);
     this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
@@ -815,6 +817,7 @@ export class Shooter {
 
   shotFired(s) {
     const u = s.from;
+    this.front?.fired(u);
     // Rapid fire trades damage for rate on the gun's own bolts only, so grenades, abilities and auras are untouched.
     if (u && u.rapid && s.w === u.weapon) {
       s.damage *= RAPID.damage;
@@ -1178,7 +1181,7 @@ export class Shooter {
     let n = 0;
     for (const q of [...this.crewed]) {
       const v = q.members[0];
-      if (!v || v.dead || q.crew.in || C.crewed.has(q) || q.side < 0 || n >= CONQUEST.crewMax) continue;
+      if (!v || v.dead || v.inside || q.crew.in || C.crewed.has(q) || q.side < 0 || n >= CONQUEST.crewMax) continue;
       C.crewed.add(q);
       const t = this.crewType(q.side);
       if (!t) continue;
@@ -1216,6 +1219,21 @@ export class Shooter {
     } finally {
       if (this.deploying === tok) this.deploying = null;
     }
+  }
+
+  // A conquest life held for a deploy still on its way (a shuttle wave, a spawner's script), so
+  // a bot cannot field a soldier on the same life meanwhile. Null when the company has none to
+  // spare; otherwise the release, which is safe to call more than once.
+  holdLife(c) {
+    const P = c && c.gid && this.conquest?.pools.get(c.gid);
+    if (!P) return () => {};
+    if (Math.min(P.lives, P.size) - P.alive - P.pending <= 0) return null;
+    P.pending++;
+    let held = true;
+    return () => {
+      if (held) P.pending = Math.max(0, P.pending - 1);
+      held = false;
+    };
   }
 
   // A deploy whose spawn never settles must not lock the player out for the rest
@@ -3121,6 +3139,7 @@ export class Shooter {
         if (pts.length) {
           const i = Math.max(0, pts.indexOf(this.from));
           this.from = pts[(i + (down(5) ? 1 : pts.length - 1)) % pts.length];
+          this.fromSet = true;
           this.refreshDeploy(true);
         }
       }
@@ -4329,7 +4348,7 @@ export class Shooter {
       const needGun = C.in && C.guns && !C.gunner && !C.gunClaim && this.gunQ !== q && this.rideQ !== q;
       if (!needGun && (C.in || C.claim)) continue;
       const v = q.members[0];
-      if (!v || (!C.in && v.health < v.maxHealth * VEH.bail)) continue;
+      if (!v || v.inside || (!C.in && v.health < v.maxHealth * VEH.bail)) continue;
       const near = [];
       for (const s of w.squads) {
         const m = s.members[0];
@@ -4437,6 +4456,8 @@ export class Shooter {
   // anyone else still walking to this seat, who would otherwise stay frozen.
   board(u, q) {
     const v = q.members[0];
+    // spawn protection stays outside: a light vehicle's crew dies with it
+    this.front?.fired(u);
     u.inside = v;
     u.gunner = false;
     u.path.length = 0;
@@ -4452,6 +4473,7 @@ export class Shooter {
 
   seat(u, q) {
     const v = q.members[0];
+    this.front?.fired(u);
     u.inside = v;
     u.gunner = false;
     u.path.length = 0;
@@ -4504,7 +4526,8 @@ export class Shooter {
     const w = this.world,
       rows = this.netClient ? this.game.shooterNet?.crewRows() || [] : [...this.crewed].map(q => ({ q, v: q.members[0], in: !!q.crew.in, gunner: !!q.crew.gunner })),
       gap = v => Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius,
-      car = (seat, r, more) => !!r.v && !r.v.dead && r.q.side === side && gap(r.v) < SEAT.reach + more && (seat === 'drive' ? !r.in : seat === 'gun' && r.in && !r.gunner && !!r.v.guns?.length),
+      // a reinforcement vehicle still inside its shuttle is hidden in the bay, not yet a ride
+      car = (seat, r, more) => !!r.v && !r.v.dead && !r.v.inside && r.q.side === side && gap(r.v) < SEAT.reach + more && (seat === 'drive' ? !r.in : seat === 'gun' && r.in && !r.gunner && !!r.v.guns?.length),
       post = (h, more) => !h.dead && !!h.slots && h.side === side && gap(h) < SEAT.post + more && canGarrison(w, u.squad, h);
     if (want && want.v) {
       const r = want.seat === 'post' ? null : rows.find(r => r.v === want.v);
@@ -4877,7 +4900,7 @@ export class Shooter {
     }
     const kinds = pick.units || [pick.unit],
       t = kinds[Math.floor(Math.random() * kinds.length)],
-      p = pts[Math.floor(Math.random() * pts.length)],
+      p = this.front?.pick(s, pts) || pts[Math.floor(Math.random() * pts.length)],
       a = Math.random() * Math.PI * 2,
       r = 30 + Math.random() * 50,
       o = w.nearestOpen(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r, t.str('MovementClass').match(/infantry/i) ? 1 : 3);
@@ -4896,6 +4919,7 @@ export class Shooter {
         if (car) this.carsComing[s] = Math.max(0, (this.carsComing[s] || 1) - 1);
         if (pool) pool.pending = Math.max(0, pool.pending - 1);
         if (q && pick.gid) this.claimFor(q, pick.gid);
+        if (q) for (const m of q.members) this.front?.protect(m);
       };
     if (this.waves.on()) {
       this.waves.add({ side: s, who: 'bot', unit: t, company: pick.company, car: !pick.foot, done });
@@ -5707,7 +5731,7 @@ export class Shooter {
       const q = c.vehicle,
         v = q.members[0],
         foot = this.classes().find(x => !x.hero && !x.heroSpawn && !x.vehicle);
-      if (!v || v.dead || q.side !== this.me || (q.crew.in && (foot || !this.botCrew(q)))) return;
+      if (!v || v.dead || v.inside || q.side !== this.me || (q.crew.in && (foot || !this.botCrew(q)))) return;
       if (this.tickets && this.tickets[this.me] <= 0) return;
       const bot = foot ? null : this.botCrew(q),
         u = await this.deployWait(() => this.rideBody(q, this.me, foot));
@@ -5717,7 +5741,8 @@ export class Shooter {
         if (u !== bot) this.discard(u.squad);
         return;
       }
-      this.role = foot ? this.roleOf(foot, this.classes()) : 'trooper';
+      // a crewman when the company had no life to spare
+      this.role = foot && u.type?.name === foot.unit.name ? this.roleOf(foot, this.classes()) : 'trooper';
       this.possess(u.squad, u, false);
       if (!q.dead && q.members.length && !q.crew.in) this.drive(q);
       return;
@@ -5726,13 +5751,18 @@ export class Shooter {
     if (this.tickets && this.tickets[this.me] <= 0) return;
     if (!p || w.credits[this.me] < cost) return;
     if (this.netClient) return this.netDeploy(c, p);
-    if (this.waves.on() && !heroic) {
-      if (this.waves.waiting(this.me, 'me')) return;
+    // A squad spot is the squad leader where he stands, not a landing zone: a shuttle would set
+    // the player down at the post nearest to him instead.
+    const wave = this.waves.on() && !heroic && !p.squad;
+    if (wave && this.waves.waiting(this.me, 'me')) return;
+    const free = this.holdLife(c);
+    if (!free) return this.flash('No reinforcements left in that company');
+    if (wave) {
       this.probe(c, this.me);
       w.credits[this.me] -= cost;
       this.boardCost = cost;
       this.boardHero = heroic;
-      this.waves.add({ side: this.me, who: 'me', cls: c, unit: c.unit, company: c.company, point: p });
+      this.waves.add({ side: this.me, who: 'me', cls: c, unit: c.unit, company: c.company, point: p, free });
       this.refreshDeploy(true);
       return;
     }
@@ -5740,7 +5770,7 @@ export class Shooter {
       o = w.nearestOpen(p.x + Math.cos(a) * 40, p.y + Math.sin(a) * 40) || { x: p.x, y: p.y };
     const face = Math.atan2(this.game.view.y - o.y, this.game.view.x - o.x);
     w.credits[this.me] -= cost;
-    const q = await this.deployWait(() => this.spawnClass(c, o, face, this.me));
+    const q = await this.deployWait(() => this.spawnClass(c, o, face, this.me)).finally(free);
     const u = q && q.members[0];
     if (!u || this.state === 'alive') {
       if (u) this.discard(q);
@@ -5749,6 +5779,7 @@ export class Shooter {
     }
     if (heroic) this.heroUsed();
     this.possess(q, u, heroic);
+    this.front?.protect(u);
   }
 
   boarded(e, u) {
@@ -5802,11 +5833,15 @@ export class Shooter {
     if (!N || this.deployBusy()) return;
     const u = await this.deployWait(() => N.requestDeploy(c.company.name, p.x, p.y));
     if (!u || u.dead || this.state === 'alive') {
+      // A shuttle shot down with the player aboard answers no body: out of its bay, back to the deploy screen.
+      if (!u) this.waves?.endRoom();
       if (!u) this.flash('Could not deploy');
       return;
     }
     if (hero) this.heroUsed();
     this.possess(u.squad, u, hero);
+    // Only shown here: the host holds the real protection on its copy.
+    if (!c.hero) this.front?.protect(u);
   }
 
   async netRide(c) {
@@ -5881,7 +5916,7 @@ export class Shooter {
       const v = this.game.shooterNet?.byId.get(vid),
         q = v && v.squad,
         foot = this.classes(side).find(k => !k.hero && !k.heroSpawn && !k.vehicle && k.company.name === name) || this.classes(side).find(k => !k.hero && !k.heroSpawn && !k.vehicle);
-      if (!v || v.dead || !q || !this.crewed.has(q) || q.side !== side || (q.crew.in && (foot || !this.botCrew(q)))) return null;
+      if (!v || v.dead || v.inside || !q || !this.crewed.has(q) || q.side !== side || (q.crew.in && (foot || !this.botCrew(q)))) return null;
       if (!foot && !this.footless(side)) return null;
       if (this.tickets && this.tickets[side] <= 0) return null;
       // The spawn may take a while: his client keeps waiting instead of giving up after a few seconds.
@@ -5912,8 +5947,10 @@ export class Shooter {
       q = c.hero;
     } else if (this.waves.on()) {
       if (this.waves.waiting(side, peer)) return null;
+      const free = this.holdLife(c);
+      if (!free) return null;
       if (notify) notify({ in: this.waves.launchIn(side) });
-      const got = await new Promise(res => this.waves.add({ side, who: peer, cls: c, unit: c.unit, company: c.company, point: { x, y }, resolve: res, notify }));
+      const got = await new Promise(res => this.waves.add({ side, who: peer, cls: c, unit: c.unit, company: c.company, point: { x, y }, resolve: res, notify, free }));
       q = got && !got.dead ? got.squad : null;
       if (q && (left() || won())) {
         q.noAI = false;
@@ -5922,14 +5959,18 @@ export class Shooter {
       }
     } else {
       const a = simRandom() * Math.PI * 2,
-        o = w.nearestOpen(x + Math.cos(a) * 40, y + Math.sin(a) * 40) || { x, y };
+        o = w.nearestOpen(x + Math.cos(a) * 40, y + Math.sin(a) * 40) || { x, y },
+        free = this.holdLife(c);
+      if (!free) return null;
       if (notify) notify({});
-      q = await this.guarded(() => this.spawnClass(c, o, a + Math.PI, side));
+      q = await this.guarded(() => this.spawnClass(c, o, a + Math.PI, side)).finally(free);
       if (left()) return null;
       if (won()) return won();
     }
     const u = q && q.members[0];
     if (!u) return null;
+    // A fresh soldier, not a hero taken over where he stands.
+    if (!c.hero) this.front?.protect(u);
     q.noAI = true;
     q.selectable = false;
     q.foe = null;
@@ -5949,7 +5990,7 @@ export class Shooter {
     const take = new Map();
     for (const q of this.crewed) {
       const v = q.members[0];
-      if (!v || v.dead || q.side < 0 || v.health < v.maxHealth * VEH.bail) continue;
+      if (!v || v.dead || v.inside || q.side < 0 || v.health < v.maxHealth * VEH.bail) continue;
       if (q.crew.in) {
         if (!take.has(q.side)) take.set(q.side, this.footless(q.side));
         if (!take.get(q.side) || !this.botCrew(q)) continue;
@@ -5980,7 +6021,7 @@ export class Shooter {
   remoteEnter(peer, v) {
     const u = this.remotes.get(peer),
       q = v && v.squad;
-    if (!u || u.dead || u.inside || !q || v.dead || !this.crewed.has(q) || q.crew.in || q.side !== u.side) return false;
+    if (!u || u.dead || u.inside || !q || v.dead || v.inside || !this.crewed.has(q) || q.crew.in || q.side !== u.side) return false;
     if (Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius > REMOTE.reach + 25) return false;
     this.board(u, q);
     q.noAI = true;
@@ -6076,7 +6117,10 @@ export class Shooter {
       was = this.castBy;
     this.castBy = by;
     try {
-      return fn(a, b, c);
+      const why = fn(a, b, c);
+      // an ability that went off ends spawn protection, as a shot does
+      if (!(typeof why === 'string' && why)) this.front?.fired(by);
+      return why;
     } finally {
       this.castBy = was;
       for (let i = n0; E && i < E.length; i++) {
@@ -6494,6 +6538,7 @@ export class Shooter {
   }
 
   recoil(from, s) {
+    if (from === this.body) this.front?.fired(from);
     if (from !== this.body || this.melee) return;
     if (s && s.w === this.nadeW) return;
     if (s && this.role === 'scout' && this.zoom) this.scopedShots.add(s);
@@ -6820,7 +6865,7 @@ export class Shooter {
     const take = this.footless(this.me);
     for (const q of this.crewed) {
       const v = q.members[0];
-      if (!v || v.dead || q.side !== this.me || (q.crew.in && !(take && this.botCrew(q))) || q === this.rideQ || v.health < v.maxHealth * VEH.bail) continue;
+      if (!v || v.dead || v.inside || q.side !== this.me || (q.crew.in && !(take && this.botCrew(q))) || q === this.rideQ || v.health < v.maxHealth * VEH.bail) continue;
       out.push({ company: q.type, unit: v.type, cost: 0, vehicle: q });
     }
     return out;
@@ -6843,12 +6888,24 @@ export class Shooter {
       this.eject(bot, q, false);
       return bot;
     }
-    const t = foot ? foot.unit : this.crewType(side);
-    if (!t || !v) return null;
+    // A conquest company's soldier spends one of its lives, like any deploy; with none to spare a crewman drives.
+    const free = foot && this.holdLife(foot),
+      t = free ? foot.unit : this.crewType(side);
+    if (!t || !v) {
+      if (free) free();
+      return null;
+    }
     const a = v.heading + Math.PI / 2,
-      o = w.nearestOpen(v.x + Math.cos(a) * (v.hitRadius + 12), v.y + Math.sin(a) * (v.hitRadius + 12)) || { x: v.x, y: v.y },
+      o = w.nearestOpen(v.x + Math.cos(a) * (v.hitRadius + 12), v.y + Math.sin(a) * (v.hitRadius + 12)) || { x: v.x, y: v.y };
+    let sq = null;
+    try {
       // Kept, like the crew in crewVehicles, so a lifted guard cannot trim him.
       sq = await this.spawnKept(t.name, o.x, o.y, v.heading, side);
+      // counted alive before the held life goes back
+      if (sq && free && foot.gid) this.claimFor(sq, foot.gid);
+    } finally {
+      if (free) free();
+    }
     return (sq && sq.members[0]) || null;
   }
 
@@ -8232,6 +8289,7 @@ export class Shooter {
     const p = this.mapPoint(e);
     if (!p) return;
     this.from = p;
+    this.fromSet = true;
     this.game.view.x = p.x;
     this.game.view.y = p.y;
     this.refreshDeploy(true);
@@ -8321,6 +8379,7 @@ export class Shooter {
         }
       }
     }
+    this.front?.drawContested(x, F, mine, t);
     if (big && this.body) {
       const b = this.body,
         px = F.X(b.x),
@@ -8411,7 +8470,10 @@ export class Shooter {
       heroOk = this.heroUnlocked();
     if (!this.pick || !cls.some(c => c.unit === this.pick.unit && c.vehicle === this.pick.vehicle)) this.pick = cls[0] || null;
     else this.pick = cls.find(c => c.unit === this.pick.unit && c.vehicle === this.pick.vehicle);
-    if (!this.from || !pts.includes(this.from)) this.from = pts[0] || null;
+    // Until the player picks one himself, the spawn point follows the front.
+    if (!this.from || !pts.includes(this.from)) this.fromSet = false;
+    // Squad spots stay the player's own pick: they skip the shuttle, so the default keeps the waves.
+    if (!this.fromSet) this.from = this.front?.choose(this.me, pts.filter(p => !p.squad), this.from) || pts[0] || null;
     const key = cls.map(c => c.unit.name + c.cost + (c.vehicle ? 'v' : '')).join() + '|' + this.pick?.unit.name + '|' + heroOk;
     if (key !== this.listKey) {
       this.listKey = key;
@@ -8521,7 +8583,9 @@ export class Shooter {
             ? 'Hold a reinforcement point to spawn'
             : this.from?.squad && !free
               ? `Spawn with squad ${this.from.n} - press Enter or Deploy`
-              : 'Press Enter or Deploy';
+              : this.from && !free && this.front?.contested(this.me, this.from)
+                ? 'Enemies near this spawn point - press Enter or Deploy'
+                : 'Press Enter or Deploy';
     this.go.disabled = !!this.heroLanding || !!pc?.aiOnly || out || locked || left > 0 || !this.pick || (!this.from && !free) || (!this.tickets && !this.pick?.hero && money < (this.pick?.cost || 0));
   }
 
@@ -8536,6 +8600,7 @@ export class Shooter {
       ride = this.rideQ,
       u = ride ? ride.members[0] : b;
     if (!u) return;
+    this.front?.drawHud(b);
     this.name.textContent = this.nameOf(u.type);
     const tip = `<b>${this.keyText('SHOOTER_CONTROLS')}</b> Show controls`;
     if (this.controlsTip.innerHTML !== tip) this.controlsTip.innerHTML = tip;
