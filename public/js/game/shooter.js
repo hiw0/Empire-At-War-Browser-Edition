@@ -383,14 +383,15 @@ const _fwd = new THREE.Vector3(),
 
 const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
 
+// A loaded battle is a Battlefront one when its save says so (it holds the mode's state), whatever the option is now.
 export const shooterWanted = setup =>
   setup.mode === 'land' &&
   !setup.net &&
   !setup.campaign?.linked &&
-  !setup.restore &&
+  (setup.restore ? !!setup.restore.battle?.shooter : true) &&
   (!setup.benchmark || new URLSearchParams(location.search).has('shooter')) &&
   !setup.spectate &&
-  (new URLSearchParams(location.search).has('shooter') || !!globalThis.shooterMode || !!setup.shooter);
+  (!!setup.restore || new URLSearchParams(location.search).has('shooter') || !!globalThis.shooterMode || !!setup.shooter);
 
 export class Shooter {
   constructor(game) {
@@ -5622,7 +5623,8 @@ export class Shooter {
   }
 
   fieldCap() {
-    const c = +globalThis.shooterCap;
+    // A loaded battle keeps the cap it was saved with, whatever the option says now.
+    const c = +(this.savedCap ?? globalThis.shooterCap);
     return this.benchN || (c >= 10 ? Math.round(c) : FIELD_CAP);
   }
 

@@ -21,6 +21,7 @@ import { ArcView } from './directview.js';
 import { ChaseView } from './chaseview.js';
 import { Shooter, shooterWanted } from './shooter.js';
 import { ShooterNet } from './shooternet.js';
+import { shooterSnapshot, restoreShooter } from './shootersave.js';
 import { TrackCam, TRACK_LOOK } from './trackcam.js';
 import { Menus } from './menus.js';
 import { loadHudAssets } from './hud.js';
@@ -1041,6 +1042,7 @@ export class LandGame {
           });
         })
       );
+    if (this.shooter && this.loadedLand && save.shooter) restoreShooter(this.shooter, save.shooter, this.savedThing(this.loadedLand), this.loadedLand.squads);
     world.onReady = (side, type) => {
       if (side !== this.me) return;
       this.say(isUpgrade(type) ? `${nameOf(type)} complete` : `${nameOf(type)} ready - call it in from Reinforcements`, 'good');
@@ -1359,7 +1361,7 @@ export class LandGame {
       ...(lost ? { scriptsLost: lost } : {}),
       name:
         name ||
-        `${db.t(this.map.textId) || this.map.planet || 'Land skirmish'} — ${Math.floor(w.time / 60)}:${String(Math.floor(w.time % 60)).padStart(2, '0')}`,
+        `${db.t(this.map.textId) || this.map.planet || 'Land skirmish'}${this.shooter ? ' (Battlefront)' : ''} — ${Math.floor(w.time / 60)}:${String(Math.floor(w.time % 60)).padStart(2, '0')}`,
       setup: {
         mode: 'land',
         preBuilt: s.preBuilt !== false,
@@ -1368,6 +1370,7 @@ export class LandGame {
         popCap: s.popCap,
         fog: s.fog,
         ...(s.spectate ? { spectate: true } : {}),
+        ...(this.shooter ? { shooter: true, overlord: !!s.overlord } : {}),
         teamFactions: s.teamFactions.slice(),
         players: s.players.map(p => ({ human: !!p.human, team: p.team, color: p.color, difficulty: p.difficulty }))
       },
@@ -1486,8 +1489,9 @@ export class LandGame {
               })
               .filter(Boolean)
           })),
+        // a Battlefront dropship still coming down is not saved: its bots respawn again, its player deploys again
         landing: w.transports
-          .filter(t => t.stage === 'land')
+          .filter(t => t.stage === 'land' && !(this.shooter && t.cargo))
           .map(t => ({
             type: t.typeName,
             side: t.side,
@@ -1503,7 +1507,8 @@ export class LandGame {
               })
             }
           : {}),
-        ...(scripts ? { scripts } : {})
+        ...(scripts ? { scripts } : {}),
+        ...(this.shooter ? { shooter: shooterSnapshot(this.shooter, this.thingRef(live)) } : {})
       },
       ...(s.campaign && this.invasionBook ? { campaign: this.landCampaign(live) } : {})
     };

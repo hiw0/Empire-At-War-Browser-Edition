@@ -558,17 +558,19 @@ const step = (secs, q) => {
   sh.crewed.delete(q);
 }
 
-// Saving: a Battlefront battle cannot be saved, by hand or in the background.
+// Saving: a single player Battlefront battle saves (tools/test-shooter-save.mjs), a multiplayer one cannot, by hand or in the background.
 {
   const plain = { setup: { mode: 'land' } };
   assert.equal(shooterNoSave(plain), '');
   assert.equal(saveable(plain), true, 'a plain land battle can be saved');
   const bf = { setup: { mode: 'land' }, shooter: {} },
-    bfNet = { setup: { mode: 'land' }, shooterNet: {} };
-  assert.match(shooterNoSave(bf), /Battlefront/, 'Save explains why a Battlefront battle cannot be saved');
-  assert(shooterNoSave(bfNet));
-  assert.equal(saveable(bf), false, 'no background save of a Battlefront battle');
-  assert.equal(saveable(bfNet), false);
+    bfNet = { setup: { mode: 'land' }, shooter: {}, shooterNet: {} },
+    bfJoining = { setup: { mode: 'land', shooterNet: { role: 'client' } }, shooter: {} };
+  assert.equal(shooterNoSave(bf), '', 'a single player Battlefront battle can be saved');
+  assert.equal(saveable(bf), true, 'and saved in the background');
+  assert.match(shooterNoSave(bfNet), /Battlefront multiplayer/, 'Save explains why a Battlefront multiplayer battle cannot be saved');
+  assert(shooterNoSave(bfJoining), 'nor one still joining');
+  assert.equal(saveable(bfNet), false, 'no background save of a Battlefront multiplayer battle');
 }
 
 console.log(
