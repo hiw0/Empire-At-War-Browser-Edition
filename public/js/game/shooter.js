@@ -817,6 +817,10 @@ export class Shooter {
       s.damage *= RAPID.damage;
       s.mult = (s.mult ?? 1) * RAPID.damage;
     }
+    // Whose shot it is, for the scoring of peers: remoteFire's own (a gunner's bolts leave the vehicle, not him),
+    // a peer's ability, or his soldier's other bolts.
+    const by = this.firing ?? (this.castBy?.remote ? this.castBy.remote.peer : u?.remote && !u.remote.car ? u.remote.peer : null);
+    if (by !== null) s.peer = by;
     if (!u || u.dead || s.w !== u.weapon || !this.antiArmor(u) || !this.aiShooter(u)) return;
     const left = Math.max(0, this.rocketsLeft(u) - 1);
     this.ammoOf.set(u, left);
@@ -4071,6 +4075,17 @@ export class Shooter {
         if (shotWas) shotWas(s);
         this.shotFired(s);
       };
+      // The hurt wrapper reads the shot being resolved, to credit whoever fired it (shotFired tags it).
+      const fly = w.flyShot;
+      if (fly)
+        w.flyShot = (s, dt) => {
+          this.shotNow = s;
+          try {
+            return fly.call(w, s, dt);
+          } finally {
+            this.shotNow = null;
+          }
+        };
       const cap = w.onCapture;
       w.onCapture = (pt, was) => {
         if (cap) cap(pt, was);
@@ -4086,12 +4101,16 @@ export class Shooter {
           if (!u.dead && from) this.react(u, from.inside && from.inside.x !== undefined && !from.gunner ? from.inside : from);
         }
         // by: who dealt it for scoring and feedback; most Force abilities pass no source, castAs knows the caster.
+        // A bolt says which peer fired it: a vehicle's bolts may be its driver's or its gunner's.
         const by = from || this.castBy,
+          S = from && this.shotNow && this.shotNow.from === from ? this.shotNow : null,
+          byPeer = S ? (S.peer ?? null) : by?.remote ? by.remote.peer : null,
+          mineBy = !!by && !(S && S.peer != null) && this.mine(by),
           hp0 = u.health,
           sh0 = u.shield || 0,
-          foe = amount > 0 && !!by && this.mine(by) && u.side >= 0 && !w.ally(u.side, this.me),
+          foe = amount > 0 && mineBy && u.side >= 0 && !w.ally(u.side, this.me),
           mineHit = foe && !u.structure,
-          peerFoe = amount > 0 && by?.remote && u.side >= 0 && !w.ally(u.side, by.side) ? by.remote.peer : null,
+          peerFoe = amount > 0 && byPeer !== null && u.side >= 0 && !w.ally(u.side, by.side) ? byPeer : null,
           peerHit = u.structure ? null : peerFoe;
         const r = hurt.call(w, u, amount, from, how, shot),
           lost = Math.max(0, hp0 + sh0 - Math.max(0, u.health) - (u.shield || 0));
@@ -4110,14 +4129,14 @@ export class Shooter {
         if (u.dead && !this.counted.has(u)) {
           this.counted.add(u);
           if (u.side >= 0 && !w.ally(u.side, this.me)) {
-            if (by && this.mine(by)) this.creditKill(u, head);
+            if (mineBy) this.creditKill(u, head);
             else if (!u.structure && (this.dealt.get(u) || 0) > 0) this.creditAssist(u, this.dealt.get(u));
           }
-          this.peerCredit(u, by, head);
+          this.peerCredit(u, by, head, byPeer);
           if (u.side >= 0) this.losses[u.side] = (this.losses[u.side] || 0) + 1;
           if (this.tickets && u.side >= 0 && u.side < this.tickets.length && !u.structure)
             this.spend(u.side, u.foot ? TICKETS.foot : TICKETS.vehicle, this.conquest?.ready ? u : null);
-          if (by && this.mine(by) && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
+          if (mineBy && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
           if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native) this.logKill(by, u);
           this.wrecked(u);
           if (u.structure && !u.squad?.craft) this.rocksDirty = true;
@@ -6040,13 +6059,14 @@ export class Shooter {
     N.credit(peer, { c: 'hit' });
   }
 
-  peerCredit(u, from, head) {
+  peerCredit(u, from, head, peer = from?.remote ? from.remote.peer : null) {
     const N = this.game.shooterNet,
       D = this.peerDealt.get(u);
     if (!N || u.side < 0) return;
-    const killer = from?.remote && !this.world.ally(u.side, from.side) ? from.remote.peer : null,
+    const killer = peer !== null && from && !this.world.ally(u.side, from.side) ? peer : null,
+      body = killer === null ? null : from.remote?.peer === killer && !from.remote.car ? from : this.remotes?.get(killer),
       full = soldier(u) ? SCORE.foot : SCORE.car;
-    if (killer !== null && from.remote.hero && !from.dead) from.health = Math.min(from.maxHealth, from.health + from.maxHealth * HERO.kill);
+    if (body && body.remote?.hero && !body.dead) body.health = Math.min(body.maxHealth, body.health + body.maxHealth * HERO.kill);
     if (killer !== null) N.credit(killer, { c: 'kill', pts: full, inf: soldier(u) ? 1 : 0, head: head && soldier(u) ? 1 : 0, car: !soldier(u) && !u.structure ? 1 : 0 });
     if (!D || u.structure) return;
     for (const [peer, dealt] of D) {
@@ -6106,7 +6126,12 @@ export class Shooter {
         }
       }
     }
-    w.fire(shooter, t, W);
+    this.firing = peer;
+    try {
+      w.fire(shooter, t, W);
+    } finally {
+      this.firing = null;
+    }
   }
 
   remoteState(peer, m) {
