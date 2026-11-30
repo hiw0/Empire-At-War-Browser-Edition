@@ -155,6 +155,7 @@ export class ShooterNet {
     else if (m.k === 'sh-deploy') this.deployFor(from, m);
     else if (m.k === 'sh-cmd') this.game.shooter?.ov?.remoteCommand(from, m.cmd);
     else if (m.k === 'sh-free') this.game.shooter?.ov?.remoteFree(from);
+    else if (m.k === 'sh-sq') this.game.shooter?.orders?.remote(from, m);
     else if (m.k === 'sh-take') {
       const sh = this.game.shooter,
         got = sh?.ov?.remoteTake(from, +m.id || 0);
@@ -426,6 +427,7 @@ export class ShooterNet {
       W.res(m.ok && unit ? { seat: String(m.seat), unit } : null);
     }
     else if (m.k === 'sh-why') this.game.shooter?.flash(String(m.t || '').slice(0, 80));
+    else if (m.k === 'sh-sq') this.game.shooter?.orders?.net(m);
   }
 
   async roster(m) {
