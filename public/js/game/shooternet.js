@@ -313,11 +313,13 @@ export class ShooterNet {
     this.snapAt = w.time + SNAP.every;
     const full = w.time >= (this.keyAt || 0),
       out = [],
-      hid = [];
+      hid = [],
+      cloaked = [];
     if (full) this.keyAt = w.time + KEY.every;
     for (const u of w.units) {
       if (u.dead || u.gone || !this.ids.has(u)) continue;
       if (u.inside || (u.holder && u.holder.visible === false && u !== this.game.shooter?.body)) hid.push(this.ids.get(u));
+      if (u.cloaked) cloaked.push(this.ids.get(u));
       const id = this.ids.get(u),
         kind = u.animKind === '~' ? '~' + (u.onceKind || '') + '|' + (u.once || '') : u.animKind || '',
         e = [id, Math.round(u.x * Q), Math.round(u.y * Q), Math.round(u.z * Q), Math.round(u.heading * 100), Math.round((u.health / (u.maxHealth || 1)) * 100)],
@@ -349,6 +351,12 @@ export class ShooterNet {
       this.hidSent = hk;
       this.hidAt = w.time + ROSTER.every;
       msg.h = hid;
+    }
+    // Who is cloaked, so a client's radar, maps and fog leave them out as the host's do.
+    const ck = cloaked.join();
+    if (ck !== this.ckSent || msg.h) {
+      this.ckSent = ck;
+      msg.ck = cloaked;
     }
     if (sh?.tickets) {
       msg.T = sh.tickets.slice();
@@ -386,6 +394,7 @@ export class ShooterNet {
         b = sh?.body,
         f = s.from,
         car = !!(f && ((sh?.rideQ && f.squad === sh.rideQ) || (sh?.gunQ && f.squad === sh.gunQ)));
+      sh?.flow.heard(s);
       if (!b || (f !== b && !car) || !this.session) return;
       const wi = s.w === f.weapon ? 0 : s.w === sh.nadeW ? -2 : f.guns ? f.guns.indexOf(s.w) + 1 : -1;
       if (wi === -1) return;
@@ -534,6 +543,10 @@ export class ShooterNet {
     }
     for (const ev of m.e || []) this.event(ev, m.t);
     if (Array.isArray(m.h)) this.hidden(m.h);
+    if (Array.isArray(m.ck)) {
+      const on = new Set(m.ck);
+      for (const [id, u] of this.byId) u.cloaked = on.has(id);
+    }
     for (const [id, r, p] of Array.isArray(m.o) ? m.o : []) {
       const T = this.track.get(id);
       if (T) T.o = [r / 100, p / 100, m.t];

@@ -438,7 +438,71 @@ assert(sh.hooked, 'the world hooks are installed');
   sh.ticketEl = null;
 }
 
+// Bug 32 and the radar's spotting rule: an enemy shows only when the side sees it or it just fired, never cloaked.
+{
+  const { SPOT } = await import('../public/js/game/shooterhud.js');
+  for (const u of world.units) u.dead = true;
+  world.units = [];
+  world.time = 100;
+  const at = unit(trooper, 0, 0),
+    buddy = unit(trooper, 1000, 0),
+    nearMe = unit(rebel, 100, 1),
+    nearBuddy = unit(rebel, 1150, 1),
+    far = unit(rebel, 600, 1),
+    cloaked = unit(rebel, 50, 1),
+    fogged = unit(rebel, 60, 1),
+    loud = unit(rebel, -700, 1),
+    byPost = unit(rebel, 5100, 1);
+  sh.body = at;
+  at.sight = buddy.sight = 150;
+  far.y = 300;
+  loud.y = 300;
+  cloaked.cloaked = true;
+  fogged.seen = false;
+  world.points = [{ x: 5000, y: 0, side: 0, taker: -1, progress: 0, reinforce: true, sight: 250 }];
+  world.onShot({ from: loud, w: { proj: loud.weapon.proj }, damage: 0, x: 0, y: 0, z: 0 });
+  const F = sh.flow;
+  assert(F.shows(at) && F.shows(buddy), 'allies always show');
+  assert(F.shows(nearMe), 'an enemy within the player’s sight shows');
+  assert(F.shows(nearBuddy), 'and one a team-mate sees');
+  assert(F.shows(byPost), 'and one next to a post the side holds');
+  assert(!F.shows(far), 'an enemy no one on the side sees does not');
+  assert(!F.shows(cloaked), 'a cloaked enemy never shows, even close by');
+  assert(!F.shows(fogged), 'one the fog hides does not');
+  assert(F.shows(loud), 'one that just fired does, wherever it is');
+  world.time += SPOT.loud + 0.01;
+  assert(!F.shows(loud), 'until a few seconds after its last shot');
+  // Sight is worked out a few times a second, not per call.
+  far.y = 0;
+  far.x = 120;
+  assert(!F.shows(far), 'within the same beat the old picture holds');
+  world.time += SPOT.every;
+  assert(F.shows(far), 'and the next beat sees it come close');
+  buddy.dead = true;
+  world.time += SPOT.every;
+  assert(!F.shows(nearBuddy), 'a dead team-mate sees nothing');
+
+  // The radar draws exactly what shows (drawRadar, with a recording canvas).
+  const dots = [];
+  const ctx = new Proxy(
+    {},
+    {
+      get: (t, k) => (k in t ? t[k] : (...a) => k === 'arc' && dots.push([t.fillStyle, a[0], a[1]])),
+      set: (t, k, v) => ((t[k] = v), true)
+    }
+  );
+  Object.assign(sh, { radar: { getContext: () => ctx }, teams: [], yaw: 0, groundImage: () => null });
+  sh.drawRadar(at);
+  const red = dots.filter(d => d[0] === '#ff5040').length;
+  assert.equal(red, 2, 'two red dots: the enemy near the player and the one that came close (' + red + ')');
+  world.onShot({ from: loud, w: { proj: loud.weapon.proj }, damage: 0, x: 0, y: 0, z: 0 });
+  dots.length = 0;
+  sh.drawRadar(at);
+  assert.equal(dots.filter(d => d[0] === '#ff5040').length, 3, 'a shot puts the shooter on the radar');
+  world.points = [];
+}
+
 console.log(
-  'PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed, ticket starts per side, drain and last stand'
+  'PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed, ticket starts per side, drain and last stand, radar spotting and cloaks'
 );
 process.exit(0);

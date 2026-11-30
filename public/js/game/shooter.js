@@ -819,6 +819,7 @@ export class Shooter {
     // leaves his vehicle still scores for them (the hurt wrapper reads shotNow).
     if (u && this.mine(u)) s.own = true;
     if (u?.remote) s.peer = u.remote.peer;
+    this.flow?.heard(s);
     // Rapid fire trades damage for rate on the gun's own bolts only, so grenades, abilities and auras are untouched.
     if (u && u.rapid && s.w === u.weapon) {
       s.damage *= RAPID.damage;
@@ -8245,6 +8246,7 @@ export class Shooter {
     for (const u of w.units) {
       if (u.dead || u.inside || u.side < 0 || u.side === w.wild) continue;
       const ally = w.ally(u.side, this.me);
+      if (!ally && !this.flow.shows(u)) continue;
       x.fillStyle = ally ? `rgba(${PAL.allyRGB},0.9)` : `rgba(${PAL.enemyRGB},0.9)`;
       const px = F.X(u.x),
         py = F.Y(u.y);
@@ -8334,7 +8336,7 @@ export class Shooter {
     const players = this.game.shooterNet?.playerUnits();
     if (players)
       for (const [u, p] of players) {
-        if (u.dead) continue;
+        if (u.dead || !this.flow.shows(u)) continue;
         const px = F.X(u.x),
           py = F.Y(u.y),
           ally = w.ally(u.side, this.me);
@@ -8565,7 +8567,7 @@ export class Shooter {
     }
     this.drawCapture(u);
     if (now >= this.radarAt) {
-      this.radarAt = now;
+      this.radarAt = now + 100;
       this.drawRadar(u);
       if (this.scoreEl.style.display === 'block') this.drawBoard();
     }
@@ -9019,8 +9021,9 @@ export class Shooter {
       const dx = u.x - at.x,
         dy = u.y - at.y;
       if (dx * dx + dy * dy > R * R) continue;
-      const [px, py] = put(u.x, u.y),
-        ally = w.ally(u.side, this.me);
+      const ally = w.ally(u.side, this.me);
+      if (!ally && !this.flow.shows(u)) continue;
+      const [px, py] = put(u.x, u.y);
       x.fillStyle = u.side === w.wild ? '#c8b070' : ally ? PAL.ally : PAL.enemy;
       const r = u.structure ? 3.5 : soldier(u) ? 1.6 : 2.6;
       if (u.structure) x.fillRect(px - r, py - r, r * 2, r * 2);
@@ -9042,7 +9045,7 @@ export class Shooter {
     const players = this.game.shooterNet?.playerUnits();
     if (players)
       for (const [u] of players) {
-        if (u.dead) continue;
+        if (u.dead || !this.flow.shows(u)) continue;
         const dx = u.x - at.x,
           dy = u.y - at.y;
         if (dx * dx + dy * dy > R * R) continue;

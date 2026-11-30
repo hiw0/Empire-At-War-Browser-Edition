@@ -1,5 +1,13 @@
 // Battlefront match flow on the HUD: the ticket bars (how far each side is from running dry, which side the held
-// posts are draining, who is down to a last stand).
+// posts are draining, who is down to a last stand), and the radar's spotting rule (only enemies the side can see, or
+// that just fired).
+export const SPOT = {
+  loud: 3, // seconds an enemy stays on the radar after firing
+  every: 0.25, // how often the side's sight is worked out again
+  sight: 150, // a unit's sight without Land_FOW_Reveal_Range
+  post: 250, // a held post's sight without one
+  vision: 1.4 // a unit sees at least this far past its weapon range, as bots do (VISION)
+};
 
 export const HUD_CSS = `
 .sh-tickets span.sh-tk { display: flex; flex-direction: column; align-items: stretch; gap: 3px; min-width: calc(120px * var(--eaw-k, 1)); }
@@ -38,6 +46,54 @@ export class MatchHud {
     this.pal = pal;
     this.key = '';
     this.stand = new Set();
+    this.loud = new WeakMap();
+    this.seen = new WeakSet();
+    this.lookAt = -Infinity;
+  }
+
+  // Every shot fired (the host's onShot, a client's replayed shots): the shooter is on the enemy radar for a while.
+  heard(s) {
+    if (s && s.from) this.loud.set(s.from, this.sh.world.time);
+  }
+
+  // Whether a unit shows on the player's radar and maps: allies always; an enemy only when the side sees it or it fired
+  // within SPOT.loud seconds, and never while cloaked.
+  shows(u) {
+    const sh = this.sh,
+      w = sh.world;
+    if (u.side < 0 || w.ally(u.side, sh.me)) return true;
+    if (u.cloaked) return false;
+    if (w.time - (this.loud.get(u) ?? -Infinity) < SPOT.loud) return true;
+    if (u.seen === false) return false;
+    if (w.time >= this.lookAt || w.time < this.lookAt - SPOT.every * 2) this.look();
+    return this.seen.has(u);
+  }
+
+  // The enemies in sight of the player's side: any living ally, or a post it holds, within its sight range.
+  look() {
+    const sh = this.sh,
+      w = sh.world,
+      eyes = [],
+      seen = (this.seen = new WeakSet());
+    this.lookAt = w.time + SPOT.every;
+    for (const u of w.units) {
+      if (u.dead || u.gone || u.inside || u.side < 0 || !w.ally(u.side, sh.me)) continue;
+      const r = Math.max((u.sight ??= u.type.num('Land_FOW_Reveal_Range', SPOT.sight)), (u.range || 0) * SPOT.vision);
+      eyes.push(u.x, u.y, r * r);
+    }
+    for (const p of w.points) {
+      if (p.side < 0 || !w.ally(p.side, sh.me)) continue;
+      const r = (p.sight ??= p.type.num('Land_FOW_Reveal_Range', SPOT.post));
+      eyes.push(p.x, p.y, r * r);
+    }
+    for (const e of w.units) {
+      if (e.dead || e.gone || e.inside || e.cloaked || e.side < 0 || w.ally(e.side, sh.me)) continue;
+      for (let i = 0; i < eyes.length; i += 3)
+        if ((e.x - eyes[i]) ** 2 + (e.y - eyes[i + 1]) ** 2 <= eyes[i + 2]) {
+          seen.add(e);
+          break;
+        }
+    }
   }
 
   // One row per ticket team: its tickets against its own start, low, being drained, or down to a last stand.
