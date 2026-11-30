@@ -10,6 +10,7 @@ import { ChaseView } from './chaseview.js';
 import { directState } from './sim.js';
 import { pressed, held, keysOf, keyName } from './keybinds.js';
 import { RESPAWN, DEATH_CAM } from './shooter.js';
+import { activeLoadScreen } from './loadscreen.js';
 import { craftChoices, pilotWanted } from './spacepilotrules.js';
 import { PilotHud } from './spacepilothud.js';
 
@@ -302,6 +303,8 @@ export class SpacePilot {
       this.hud?.flying(true);
       const lead = this.lead();
       if (lead) {
+        // a take inside the blend-out of the last flight starts from this craft's own heading and size, not the old one's
+        if (!this.cam.on) this.cam.k = 0;
         let spread = 0;
         if (e.isSquad) for (const f of e.fighters) if (!f.dead) spread = Math.max(spread, Math.hypot(f.x - lead.x, f.y - lead.y));
         this.cam.enter(lead.x, lead.y, lead.z, lead.hitRadius, lead.heading, spread * 1.6, lead.obj);
@@ -326,6 +329,8 @@ export class SpacePilot {
     this.target = null;
     this.listTimer = 0;
     this.cam.exit();
+    // a take the battle thread refused or never answered locked the pointer before the camera came on
+    if (!this.headless && document.pointerLockElement === this.dom()) document.exitPointerLock?.();
     this.hud?.flying(false);
     this.hud?.shotDown(null);
     if (this.game.ui && !this.headless) this.game.ui.following = null;
@@ -351,11 +356,20 @@ export class SpacePilot {
       this.end();
       return;
     }
-    if (this.state === 'deploy') this.deployFrame(real);
-    else if (this.state === 'taking') {
+    if (this.state === 'deploy') {
+      if (!this.waiting()) this.deployFrame(real);
+      else if (this.hud?.deployShown()) this.hud.showDeploy(false);
+    } else if (this.state === 'taking') {
       if (this.now() - this.takingSince > FEEL.takeWait) this.toDeploy();
     } else if (this.state === 'flying') this.fly(real);
     else if (this.state === 'down') this.downFrame();
+  }
+
+  // The skirmish load screen still waits for its Begin, or a cinematic (the Instant Battle fleet intro) owns the
+  // camera and Enter: the deploy screen waits for both, as the land shooter's intro does.
+  waiting() {
+    const g = this.game;
+    return !!(activeLoadScreen() || g.cine?.on || g.tacticalCinematics?.on);
   }
 
   deployFrame(real) {
@@ -560,7 +574,7 @@ export class SpacePilot {
     on('keydown', e => {
       if (!this.owns(e) || (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))) return;
       if (this.state === 'deploy') {
-        if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+        if ((e.code === 'Enter' || e.code === 'NumpadEnter') && this.hud?.deployShown()) {
           e.stopImmediatePropagation();
           e.preventDefault();
           this.deploySelected();
