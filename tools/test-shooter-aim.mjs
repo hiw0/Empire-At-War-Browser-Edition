@@ -476,7 +476,221 @@ T = sh.nadeTarget();
 assert(Math.abs(T.x - (100 + W.range * 0.3)) < 1e-6, 'an aim point in reach is thrown at exactly');
 pads(null);
 
+// ---- Review follow-ups ----
+// A melee lunge (or any shove) down an ordinary slope is movement too: the body stays on the ground.
+for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) terrain.heights[j * N + i] = Math.max(0, 200 - i * 20 * 0.4);
+place(100);
+for (let i = 0; i < 7; i++) {
+  me.x += 6.3;
+  step({});
+  assert.equal(P.h, 0, 'a lunge down a 0.4 slope stays grounded at x ' + me.x.toFixed(1));
+}
+// The ledge test does not depend on the tick: a steep hillside (2.5) stays grounded, a pad's edge falls, at 30 and
+// 144 steps a second alike.
+const airFrames = (rate, slope) => {
+  const h = 1 / rate;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) terrain.heights[j * N + i] = Math.max(0, 400 - Math.max(0, i * 20 - 100) * slope);
+  place(100);
+  let air = 0;
+  for (let t = 0; t < 2; t += h) {
+    Object.assign(P, { f: 1, run: true });
+    world.time += h;
+    sh.pilotStep(me, h);
+    if (P.h > 0) air++;
+  }
+  return air;
+};
+assert.equal(airFrames(30, 2.5), 0, 'sprinting down a 2.5 hillside at 30 Hz stays grounded');
+assert.equal(airFrames(144, 2.5), 0, 'and at 144 Hz');
+terrain.heights.fill(0);
+pads((x, y) => (x < 200 ? 24 : null));
+for (const rate of [30, 60, 144]) {
+  place(190);
+  let fellAt = 0;
+  for (let t = 0; t < 1 && !fellAt; t += 1 / rate) {
+    Object.assign(P, { f: 1, run: false });
+    world.time += 1 / rate;
+    sh.pilotStep(me, 1 / rate);
+    if (P.h > 0) fellAt = me.z;
+  }
+  assert(fellAt > 20, 'walking off the pad falls at ' + rate + ' Hz: ' + fellAt);
+}
+pads(null);
+// A body that sat in a vehicle (pilotStep skipped it) gets out still, whatever its run-up was.
+place(100);
+step({ f: 1, run: true }, 15);
+assert(P.vx > 40, 'sprinting');
+world.time += 1.5;
+me.x += 20;
+step({ f: 0, run: false });
+assert.equal(me.v, 0, 'out of the vehicle: no slide from the old sprint');
+// Back from a hitch (one long step) the run carries on.
+step({ f: 1, run: true }, 15);
+world.time += 0.2;
+sh.pilotStep(me, 0.2);
+assert(P.vx > 40, 'a long step is no seat: ' + P.vx);
+place(100);
+
+// Camera: a ridge of ground between the player and the camera stops it; looking up on flat ground (camera low
+// behind) only slides along the ground as before.
+pads((x, y) => (x > 64 && x < 72 ? 30 : null));
+sh.camK = 1;
+cam.position.set(40, 100, 12);
+A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+assert(cam.position.x >= 72, 'a ridge behind the player stops the camera in front of it: ' + cam.position.x);
+pads(null);
+sh.camK = 1;
+cam.position.set(40, 100, -6);
+A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+assert(cam.position.x === 40 && cam.position.z === 2, 'looking up: the camera is on the ground behind, not pulled in: ' + cam.position.x);
+// The shoulder lasts between battles (the Battlefront settings).
+let saved = 0;
+Object.assign(sh, { shoulder: undefined, shoulderAt: undefined, cfg: { bob: false, fov: 70 }, saveCfg: () => saved++ });
+A.swapShoulder(sh);
+assert(sh.cfg.shoulder === -1 && saved === 1, 'the swap is saved');
+sh.shoulder = undefined;
+sh.shoulderAt = undefined;
+assert.equal(A.shoulderNow(sh, 1 / 60), -1, 'and the next battle starts on it');
+sh.cfg.shoulder = 1;
+sh.shoulder = undefined;
+sh.shoulderAt = undefined;
+
+// The gun line starts where world.fire starts the bolt: the weapon's muzzle bone, which drops with a crouch.
+const muzzle = new THREE.Object3D();
+me.weapon.muzzles = [{ bone: muzzle }];
+muzzle.position.set(102, 100, 9);
+muzzle.updateMatrixWorld(true);
+let G = A.gunFrom(sh, me);
+assert(G.x === 102 && G.z === 9, 'from the muzzle bone');
+delete me.weapon.muzzles;
+G = A.gunFrom(sh, me);
+assert(G.x === me.x && G.z === me.z + me.aimZ, "else from aimZ, as world.fire's own fallback");
+
+// One frame through frameCore: the hooks pick the boom pivot, collide it, slide the shoulder and judge the gun line.
+Object.assign(sh, {
+  game: { setup: {}, over: false, view: {} },
+  keys: new Set(),
+  padMove: { f: 0, s: 0, run: false },
+  gamepad: () => {},
+  kickDebt: 0,
+  smoothZ: null,
+  bobPhase: 0,
+  ov: null,
+  camBack: 40,
+  shake: 0,
+  fovNow: 70,
+  setFov: () => {},
+  scopeEl: { style: {} },
+  pose: () => {},
+  feedGround: () => {},
+  clutterAt: Infinity,
+  drawHud: () => {},
+  drawTags: () => {},
+  fire: false,
+  gunD: null,
+  crouched: false,
+  heightOfSeat: v => 20
+});
+me.holder.visible = true;
+const view = new THREE.PerspectiveCamera(70, 1, 0.3, 5000);
+const frame = (n = 1) => {
+  for (let i = 0; i < n; i++) sh.frameCore(1 / 60, view);
+};
+me.x = 100;
+me.y = 100;
+me.z = 0;
+Object.assign(sh, { yaw: 0, pitch: 0, camK: 1 });
+frame(30);
+assert(
+  Math.abs(view.position.x - 60) < 1 && view.position.y < 100,
+  'open ground: 40 back over the right shoulder: ' + view.position.x.toFixed(1) + ', ' + view.position.y.toFixed(1)
+);
+rock(64, 72, 0, 800, 40);
+frame();
+assert(view.position.x >= 72 && view.position.x < 100, 'a rock behind: the frame camera stops in front of it: ' + view.position.x);
+clearRocks();
+A.swapShoulder(sh);
+frame(60);
+assert(view.position.y > 100, 'swapped to the left shoulder: ' + view.position.y);
+A.swapShoulder(sh);
+frame(60);
+// The blocked reticle follows the crouch through the muzzle bone: a wall 6 high (under the crouched camera), a foe
+// beyond it.
+foe.dead = false;
+foe.x = 200;
+foe.y = 100;
+rock(130, 138, 0, 800, 6);
+me.weapon.muzzles = [{ bone: muzzle }];
+muzzle.position.set(100, 100, 10);
+muzzle.updateMatrixWorld(true);
+frame();
+assert.equal(sh.aimBlock, null, 'standing, the muzzle is over the wall: clear');
+sh.crouched = true;
+muzzle.position.set(100, 100, 4);
+muzzle.updateMatrixWorld(true);
+frame();
+assert(sh.aimBlock && sh.aimBlock.x >= 128 && sh.aimBlock.x <= 138, 'crouched, the lower muzzle meets the wall: blocked');
+// The reticle dims and the blocked mark is drawn; the dodge ring shows while it cools down.
+const marks = [],
+  ctx = {
+    canvas: { width: 800, height: 600 },
+    beginPath() {},
+    arc: (x, y, r) => marks.push({ x, y, r }),
+    moveTo() {},
+    lineTo() {},
+    stroke() {}
+  };
+sh.cross = { style: {} };
+view.updateMatrixWorld(true);
+sh.dodgeAt = -99;
+A.drawFootAids(sh, ctx, view, 1, 1.4);
+assert(sh.cross.style.opacity === '0.35' && marks.length === 1, 'blocked: a dimmed reticle and one mark');
+marks.length = 0;
+sh.crouched = false;
+delete me.weapon.muzzles;
+clearRocks();
+frame();
+sh.dodgeAt = world.time - 0.5;
+A.drawFootAids(sh, ctx, view, 1, 1.4);
+assert(
+  sh.cross.style.opacity === '' && marks.length === 2 && Math.abs(marks[0].x - 400) < 1e-9,
+  'clear: full reticle; the dodge ring under it'
+);
+foe.dead = true;
+// A gun post: the boom pivots on the post (itself in the rock grid) and still stops at rock beyond it.
+const postU = unit(rebel, 100, 100, 0, { structure: true, foot: false, kind: 'STRUCTURE', hitRadius: 10 });
+rock(92, 108, 92, 108, 20);
+sh.post = postU;
+frame(30);
+const open = view.position.x;
+assert(Math.abs(open - 60) < 1, 'the post camera sits 40 back, out of its own rock: ' + open);
+rock(64, 72, 0, 800, 60);
+frame();
+assert(view.position.x >= 72 && view.position.x < 92, 'and a rock behind the post stops it: ' + view.position.x);
+clearRocks();
+sh.post = null;
+postU.dead = true;
+
+// Detonators: the host fires a client's throw from its late copy of the body, a few units further back.
+pads((x, y) => (x > cliff ? 120 : null));
+me.x = 100;
+me.z = 0;
+Object.assign(sh.aim, { x: 100 + W.range * 3, y: 100, z: 0 });
+T = sh.nadeTarget();
+for (const back of [3.5, 6.5])
+  assert(sh.lobPlan(W, Math.hypot(T.x - (me.x - back), T.y - me.y), T.z + T.aimZ - z0), 'reachable from ' + back + ' units further back');
+// And where it still cannot, the host lands it short (nadeShort) rather than dropping it.
+const spot = { x: 100 + W.range, y: 100, z: 120, aimZ: 0 };
+assert(A.nadeShort(sh, me, W, spot) && spot.x < 100 + W.range, 'an unreachable spot is pulled in: ' + spot.x);
+assert(sh.lobPlan(W, spot.x - me.x, spot.z - z0), 'to one the lob reaches');
+// A cliff face right in front: no throw at the thrower's own feet, it stays "out of reach".
+pads((x, y) => (x > 104 ? 400 : null));
+T = sh.nadeTarget();
+assert(T.x > 104, 'the aim point is kept: ' + T.x);
+assert.equal(sh.lobPlan(W, T.x - me.x, T.z - z0), null, 'so the throw fails as before');
+pads(null);
+
 console.log(
-  'PASS: shooter aim - movement ramps, ledge falls, coyote time, jump buffer, dodge cooldown, camera rock collision, shoulder swap, aim ray stops at rock, blocked reticle, assist through rock, lock-on hysteresis and grace, detonator reach'
+  'PASS: shooter aim - movement ramps, ledge falls, coyote time, jump buffer, dodge cooldown, camera rock collision, shoulder swap, aim ray stops at rock, blocked reticle, assist through rock, lock-on hysteresis and grace, detonator reach, lunge and tick-rate ledges, seat exit, ground ridge, saved shoulder, muzzle gun line, frameCore hooks, host detonator margin'
 );
 process.exit(0);

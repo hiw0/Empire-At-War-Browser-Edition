@@ -22,7 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
-import { camClear, shoulderNow, swapShoulder, rayRock, gunBlock, lockHold, nadeReach, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
+import { camClear, shoulderNow, swapShoulder, rayRock, gunFrom, gunBlock, lockHold, nadeReach, nadeShort, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -876,7 +876,7 @@ export class Shooter {
     let dx = (cy * f + sy * s) * sp * dt,
       dy = (sy * f - cy * s) * sp * dt;
     // Speed ramps up and down instead of snapping (shooteraim.js).
-    footRamp(u, P, dx, dy, dt);
+    footRamp(this, u, P, dx, dy, dt);
     dx = (P.vx || 0) * dt;
     dy = (P.vy || 0) * dt;
     if (P.dodge) {
@@ -929,7 +929,7 @@ export class Shooter {
       this.twist.raise = fp ? AIM_PITCH.raise : 0;
     }
     // Real falls off ledges, coyote time and a buffered jump (shooteraim.js).
-    u.z = footFall(this, u, P, dt, go, JUMP, GRAVITY);
+    u.z = footFall(this, u, P, dt, JUMP, GRAVITY);
     u.v = dt > 0 ? go / dt : 0;
     const wpn = u.weapon;
     let shooting = false;
@@ -943,7 +943,7 @@ export class Shooter {
       if (P.fire && P.spot && this.canFire()) {
         shooting = true;
         this.jitter(u);
-        const L = this.lockK >= 1 && this.lockT && !this.lockT.dead ? this.lockT : null;
+        const L = this.lockK >= 1 && !this.lockPaused && this.lockT && !this.lockT.dead ? this.lockT : null;
         w.burst(u, L || this.spot, wpn, dt);
       } else if (P.fire && !this.canFire()) this.denied();
     }
@@ -6111,7 +6111,8 @@ export class Shooter {
         }
       }
     }
-    w.fire(shooter, t, W);
+    // A detonator at the edge of the client's reach can be past this late copy's: land it short, as the client's did.
+    if (w.fire(shooter, t, W) === false && nade && t === R.spot && nadeShort(this, shooter, W, t)) w.fire(shooter, t, W);
   }
 
   remoteState(peer, m) {
@@ -7670,7 +7671,7 @@ export class Shooter {
         tall = !seat.structure && !seat.flies && !this.post && top > seat.hitRadius * RIDE_CAM.tall,
         big = seat.structure ? seat.hitRadius * 1.6 : seat.hitRadius * 4.5,
         back = Math.max(this.post ? 40 : 60, big, tall ? top * RIDE_CAM.back : 0) * (this.zoom ? 0.6 : 1) * (1 + pk * 1.8),
-        side = tall ? top * RIDE_CAM.side : 0,
+        side = tall ? top * RIDE_CAM.side * shoulderNow(this, real) : 0,
         pz = (tall ? seat.z + top * RIDE_CAM.lift : seat.z + Math.max(seat.aimZ || 0, seat.hitRadius * 0.8) + back * 0.12) + back * ARTY_CAM.lift * AB.raise;
       cam.position.set(seat.x - d.x * back + sy * side, seat.y - d.y * back - cy * side, pz - d.z * back);
       boom = _boom.set(seat.x, seat.y, pz);
@@ -7746,8 +7747,10 @@ export class Shooter {
     this.lockOn(real, d);
     if (overWant) this.aimHit = null;
     else this.aimRay(cam.position, d);
-    if (!seat && !this.melee && !overWant) gunBlock(this, b.x, b.y, b.z + this.heightOf(b) * MUZZLE, this.aimHit);
-    else this.aimBlock = null;
+    if (!seat && !this.melee && !overWant) {
+      const G = gunFrom(this, b);
+      gunBlock(this, G.x, G.y, G.z, this.aimHit);
+    } else this.aimBlock = null;
     P.spot = this.aim;
     P.fire = !seat && this.fire;
     if (ride && ride.direct) {

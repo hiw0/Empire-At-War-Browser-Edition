@@ -14,19 +14,23 @@ export const CAM = {
   step: 2, // units between rock samples along the camera boom
   pad: 3, // kept between the camera and the rock it stopped at
   out: 3, // per second: how fast the boom grows back once clear
-  shoulder: 10 // per second: how fast the camera slides to the other shoulder
+  shoulder: 10, // per second: how fast the camera slides to the other shoulder
+  floor: 2 // the camera is kept this far over the ground (as frameCore clamps it)
 };
 // A cut nearer than beyond to the aim point is the aim point's own surface (aiming at the cover) and not a block.
 export const AIM_BLOCK = { beyond: 8, ground: 8 };
 // The current lock holds while inside keep x the lock cone and through grace seconds with no line of sight.
 export const LOCK_HOLD = { keep: 1.8, grace: 0.3 };
-// accel, decel and air are in body speeds per second. A grounded body falls once the ground drops more than
-// step + slope x the distance walked this step (a ledge and not a slope) unless further than maxDrop (a teleport).
-// A body moved further than warp since its last step (a respawn or a seat or a shuttle) starts afresh.
-export const MOVE = { accel: 12, decel: 16, air: 3, step: 2, slope: 1.2, maxDrop: 400, warp: 30, coyote: 0.12, buffer: 0.15 };
-// A detonator spot must be reachable from slack units lower too: a client's throw is fired again on the host from
-// its slightly late copy of the body.
-export const NADE = { slack: 3 };
+// accel, decel and air are in body speeds per second. A grounded body falls once the ground drops more than slope
+// per unit it moved since its last step, plus eps (a ledge, a pad's edge; the steepest walkable ground is 1), unless
+// further than maxDrop (a teleport): judged per unit moved, so the same hill plays the same at any tick rate. A body
+// moved further than warp since its last step, or not stepped for gap seconds (a respawn, a seat, a shuttle), starts
+// afresh.
+export const MOVE = { accel: 12, decel: 16, air: 3, slope: 3, eps: 0.25, maxDrop: 400, warp: 30, gap: 0.1, coyote: 0.12, buffer: 0.15 };
+// A detonator spot must be reachable from slack units lower and back units further too: a client's throw is fired
+// again on the host from its late copy of the body (REMOTE.delay plus the network behind). A throw is never shortened
+// to under min (that would land at the thrower's feet): it stays "out of reach" instead.
+export const NADE = { slack: 3, back: 8, min: 15 };
 const PIP = { below: 30, r: 6, ready: 0.35 };
 
 const _n = new THREE.Vector3();
@@ -34,19 +38,24 @@ const _n = new THREE.Vector3();
 // Pulls the camera (already at its wanted spot) in along its boom from the pivot (px, py, pz, inside the player) to
 // just short of the first rock or building, and eases it back out once clear. A pivot that starts inside rock (a gun
 // post is itself rasterised into the grid) only counts rock after the boom has left it.
+// A ridge of ground between the pivot and the camera stops it too; the boom is judged towards where the ground clamp
+// puts the camera, so a camera low behind the player (looking up) only slides along the ground as before.
 export function camClear(sh, cam, px, py, pz, real) {
   const c = cam.position,
+    T = sh.world.terrain,
+    R = sh.rocks,
     dx = c.x - px,
     dy = c.y - py,
-    dz = c.z - pz,
-    L = Math.hypot(dx, dy, dz);
+    dz = Math.max(c.z, heightAt(T, c.x, c.y) + CAM.floor) - pz,
+    L = Math.hypot(dx, dy, dz),
+    hit = (x, y, z) => (R && sh.solidAt(x, y, z)) || z < heightAt(T, x, y) - 0.5;
   let k = 1;
-  if (sh.rocks && L > 1) {
+  if (L > 1) {
     const n = Math.ceil(L / CAM.step);
-    let free = !sh.solidAt(px, py, pz);
+    let free = !hit(px, py, pz);
     for (let i = 1; i <= n; i++) {
       const f = i / n;
-      if (!sh.solidAt(px + dx * f, py + dy * f, pz + dz * f)) free = true;
+      if (!hit(px + dx * f, py + dy * f, pz + dz * f)) free = true;
       else if (free) {
         k = Math.max(0, (i - 1) / n - CAM.pad / L);
         break;
@@ -60,16 +69,31 @@ export function camClear(sh, cam, px, py, pz, real) {
   return sh.camK;
 }
 
-// Which shoulder the third-person camera sits over: 1 right, -1 left, sliding between them.
+// Which shoulder the third-person camera sits over: 1 right, -1 left, sliding between them. The choice is kept in the
+// Battlefront settings, so it lasts between battles.
 export function shoulderNow(sh, real) {
-  const want = sh.shoulder || 1,
+  const want = (sh.shoulder ||= sh.cfg?.shoulder === -1 ? -1 : 1),
     was = sh.shoulderAt ?? want;
   sh.shoulderAt = was + (want - was) * Math.min(1, real * CAM.shoulder);
   return sh.shoulderAt;
 }
 
 export function swapShoulder(sh) {
-  sh.shoulder = -(sh.shoulder || 1);
+  sh.shoulder = -(sh.shoulder || (sh.cfg?.shoulder === -1 ? -1 : 1));
+  if (sh.cfg) {
+    sh.cfg.shoulder = sh.shoulder;
+    sh.saveCfg?.();
+  }
+}
+
+const _g = new THREE.Vector3();
+// Where world.fire starts this body's next shot: its weapon's next muzzle bone (which drops with a crouch), else aimZ
+// over its feet, so the blocked reticle judges the line the bolt really takes.
+export function gunFrom(sh, b) {
+  const W = b.weapon,
+    Ms = W && W.muzzles,
+    M = Ms && Ms.length ? (W.fixed >= 0 ? Ms[W.fixed] || null : Ms[((W.turn ?? -1) + 1) % Ms.length]) : null;
+  return M ? sh.world.boneAt(b, M.bone, _g) : _g.set(b.x, b.y, b.z + (b.aimZ || 0));
 }
 
 // Where the aim ray (from the camera at o along d) first meets rock before best, or -1. Rock on the camera's side of
@@ -149,14 +173,15 @@ export function lockHold(sh, b, best, cur, keep) {
 
 // How far along (ux, uy) towards an aim point d away a detonator thrown by b lands: the aim point itself when in
 // reach, else the farthest spot the lob still reaches (uphill shortens it), found the way artyTarget searches, so a
-// throw lands short instead of failing. It is judged as world.fire judges it: from b.z + aimZ (no muzzle bone).
+// throw lands short instead of failing. It is judged as world.fire judges it: from b.z + aimZ (no muzzle bone), with
+// the host's margins (NADE). When not even min is reachable (a cliff face) the aim point is kept and the throw fails.
 export function nadeReach(sh, b, W, ux, uy, d) {
   const T = sh.world.terrain,
     z0 = b.z + (b.aimZ || 0) - NADE.slack,
-    ok = D => !!sh.lobPlan(W, D, heightAt(T, b.x + ux * D, b.y + uy * D) - z0);
+    ok = D => !!sh.lobPlan(W, D + NADE.back, heightAt(T, b.x + ux * D, b.y + uy * D) - z0);
   const D = Math.min(d, W.range);
-  if (ok(D)) return D;
-  let a0 = 0,
+  if (ok(D) || D <= NADE.min || !ok(NADE.min)) return D;
+  let a0 = NADE.min,
     a1 = D;
   for (let i = 0; i < 14; i++) {
     const m = (a0 + a1) / 2;
@@ -166,12 +191,28 @@ export function nadeReach(sh, b, W, ux, uy, d) {
   return a0;
 }
 
+// The host's fallback for a client's detonator its late copy of the thrower cannot reach: the spot t (not a unit) is
+// pulled in to what this copy reaches, as the client's own throw was. False when even that is out of reach.
+export function nadeShort(sh, b, W, t) {
+  const dx = t.x - b.x,
+    dy = t.y - b.y,
+    d = Math.hypot(dx, dy);
+  if (!(d > 1)) return false;
+  const k = nadeReach(sh, b, W, dx / d, dy / d, d) / d;
+  if (!(k < 1)) return false;
+  t.x = b.x + dx * k;
+  t.y = b.y + dy * k;
+  t.z = heightAt(sh.world.terrain, t.x, t.y);
+  return true;
+}
+
 // On foot the velocity (P.vx, P.vy) eases towards what the keys ask this step (dx, dy) instead of jumping to it:
 // quick to speed up, quicker to stop, slow to turn in the air so a jump carries its run-up. A body moved from where
-// its last step left it (respawn, a seat, a shuttle) starts still and on the ground.
-export function footRamp(u, P, dx, dy, dt) {
+// its last step left it (respawn, a shuttle), or not stepped for a while (it sat in a vehicle or a gun post, which
+// pilotStep skips), starts still and on the ground.
+export function footRamp(sh, u, P, dx, dy, dt) {
   const A = P.at;
-  if (!A || A.u !== u || Math.hypot(u.x - A.x, u.y - A.y) > MOVE.warp) {
+  if (!A || A.u !== u || Math.hypot(u.x - A.x, u.y - A.y) > MOVE.warp || sh.world.time - A.t > dt + MOVE.gap) {
     P.vx = P.vy = P.h = P.vz = 0;
     P.warped = true;
   }
@@ -193,12 +234,15 @@ export function footRamp(u, P, dx, dy, dt) {
   }
 }
 
-// The body's height after this step (go is how far it walked): grounded it follows the ground down slopes, but where
-// the ground drops away (a ledge, a pad's edge) it falls; jump presses are kept for the buffer time and still jump
-// within the coyote time of walking off an edge. P.h stays the height above the ground (0 on it).
-export function footFall(sh, u, P, dt, go, jump, gravity) {
+// The body's height after this step: grounded it follows the ground down slopes, but where the ground drops away (a
+// ledge, a pad's edge) it falls; jump presses are kept for the buffer time and still jump within the coyote time of
+// walking off an edge. P.h stays the height above the ground (0 on it). The ground's drop is judged against how far
+// the body moved since its last step, whatever moved it (a walk, a dodge, a melee lunge, a shove).
+export function footFall(sh, u, P, dt, jump, gravity) {
   const now = sh.world.time,
-    g = heightAt(sh.world.terrain, u.x, u.y);
+    g = heightAt(sh.world.terrain, u.x, u.y),
+    A = (P.at ||= { u: null, x: 0, y: 0, t: -Infinity }),
+    moved = A.u === u ? Math.hypot(u.x - A.x, u.y - A.y) : 0;
   if (P.jump) P.jumpAt = now;
   P.jump = false;
   let z = P.warped || !Number.isFinite(u.z) ? g : u.z,
@@ -206,7 +250,7 @@ export function footFall(sh, u, P, dt, go, jump, gravity) {
   P.warped = false;
   if (!air) {
     const drop = z - g;
-    if (drop > MOVE.step + go * MOVE.slope && drop < MOVE.maxDrop) {
+    if (drop > MOVE.eps + moved * MOVE.slope && drop < MOVE.maxDrop) {
       air = true;
       P.vz = Math.min(P.vz || 0, 0);
     } else {
@@ -230,10 +274,10 @@ export function footFall(sh, u, P, dt, go, jump, gravity) {
     }
   }
   P.h = Math.max(0, z - g);
-  const A = (P.at ||= { u: null, x: 0, y: 0 });
   A.u = u;
   A.x = u.x;
   A.y = u.y;
+  A.t = now;
   return z;
 }
 
