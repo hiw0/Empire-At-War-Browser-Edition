@@ -812,6 +812,10 @@ export class Shooter {
 
   shotFired(s) {
     const u = s.from;
+    // Whose shot it is is settled now: a grenade or rocket still in the air when the player dies, respawns or a peer
+    // leaves his vehicle still scores for them (the hurt wrapper reads shotNow).
+    if (u && this.mine(u)) s.own = true;
+    if (u?.remote) s.peer = u.remote.peer;
     // Rapid fire trades damage for rate on the gun's own bolts only, so grenades, abilities and auras are untouched.
     if (u && u.rapid && s.w === u.weapon) {
       s.damage *= RAPID.damage;
@@ -4076,6 +4080,16 @@ export class Shooter {
         if (cap) cap(pt, was);
         this.captured(pt, was);
       };
+      const ends = w.shotEnds;
+      w.shotEnds = (s, hit) => {
+        const was = this.shotNow;
+        this.shotNow = s;
+        try {
+          return ends.call(w, s, hit);
+        } finally {
+          this.shotNow = was;
+        }
+      };
       const hurt = w.hurt;
       w.hurt = (u, amount, from, how, shot) => {
         // hitScale flags the unit a head hit is about to land on; only this one call may use it.
@@ -4086,12 +4100,16 @@ export class Shooter {
           if (!u.dead && from) this.react(u, from.inside && from.inside.x !== undefined && !from.gunner ? from.inside : from);
         }
         // by: who dealt it for scoring and feedback; most Force abilities pass no source, castAs knows the caster.
+        // A shot landing now was tagged with its owner when fired (shotFired).
         const by = from || this.castBy,
+          S = this.shotNow && this.shotNow.from === from ? this.shotNow : null,
+          own = !!by && (this.mine(by) || !!S?.own),
+          peer = by?.remote ? by.remote.peer : S?.peer ?? null,
           hp0 = u.health,
           sh0 = u.shield || 0,
-          foe = amount > 0 && !!by && this.mine(by) && u.side >= 0 && !w.ally(u.side, this.me),
+          foe = amount > 0 && own && u.side >= 0 && !w.ally(u.side, this.me),
           mineHit = foe && !u.structure,
-          peerFoe = amount > 0 && by?.remote && u.side >= 0 && !w.ally(u.side, by.side) ? by.remote.peer : null,
+          peerFoe = amount > 0 && peer !== null && u.side >= 0 && !w.ally(u.side, by.side) ? peer : null,
           peerHit = u.structure ? null : peerFoe;
         const r = hurt.call(w, u, amount, from, how, shot),
           lost = Math.max(0, hp0 + sh0 - Math.max(0, u.health) - (u.shield || 0));
@@ -4110,15 +4128,15 @@ export class Shooter {
         if (u.dead && !this.counted.has(u)) {
           this.counted.add(u);
           if (u.side >= 0 && !w.ally(u.side, this.me)) {
-            if (by && this.mine(by)) this.creditKill(u, head);
+            if (own) this.creditKill(u, head);
             else if (!u.structure && (this.dealt.get(u) || 0) > 0) this.creditAssist(u, this.dealt.get(u));
           }
-          this.peerCredit(u, by, head);
+          this.peerCredit(u, by, head, peer);
           if (u.side >= 0) this.losses[u.side] = (this.losses[u.side] || 0) + 1;
           if (this.tickets && u.side >= 0 && u.side < this.tickets.length && !u.structure)
             this.spend(u.side, u.foot ? TICKETS.foot : TICKETS.vehicle, this.conquest?.ready ? u : null);
-          if (by && this.mine(by) && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
-          if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native) this.logKill(by, u);
+          if (own && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
+          if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native) this.logKill(by, u, own);
           this.wrecked(u);
           if (u.structure && !u.squad?.craft) this.rocksDirty = true;
         }
@@ -5522,27 +5540,27 @@ export class Shooter {
     return n;
   }
 
-  record(u) {
-    const key = u === this.body || (this.rideQ && u.squad === this.rideQ) ? 'me' : u;
+  record(u, me = u === this.body || (this.rideQ && u.squad === this.rideQ)) {
+    const key = me ? 'me' : u;
     let r = this.ledger.get(key);
     if (!r) this.ledger.set(key, (r = { name: key === 'me' ? 'You' : this.nameFor(u), side: u.side, kills: 0, vkills: 0, caps: 0, me: key === 'me' }));
     return r;
   }
 
-  logKill(killer, victim) {
+  logKill(killer, victim, own = !!killer && this.mine(killer)) {
     const w = this.world,
       b = this.body,
-      mine = killer && this.mine(killer),
+      mine = own,
       me = victim === b;
     if (killer && killer.side >= 0 && killer.x !== undefined) {
-      const r = this.record(killer);
+      const r = this.record(killer, mine || undefined);
       if (soldier(victim)) r.kills++;
       else r.vkills++;
     }
     const at = b || this.fellAt;
     if (!mine && !me && at && Math.hypot(victim.x - at.x, victim.y - at.y) > MARKERS.feedNear) return;
     this.feed.push({
-      a: killer && killer.x !== undefined ? this.nameFor(killer) : '',
+      a: mine ? 'You' : killer && killer.x !== undefined ? this.nameFor(killer) : '',
       as: killer ? killer.side : -1,
       v: me ? 'You' : this.nameFor(victim),
       vs: victim.side,
@@ -6040,13 +6058,13 @@ export class Shooter {
     N.credit(peer, { c: 'hit' });
   }
 
-  peerCredit(u, from, head) {
+  peerCredit(u, from, head, peer = from?.remote ? from.remote.peer : null) {
     const N = this.game.shooterNet,
       D = this.peerDealt.get(u);
     if (!N || u.side < 0) return;
-    const killer = from?.remote && !this.world.ally(u.side, from.side) ? from.remote.peer : null,
+    const killer = peer !== null && from && !this.world.ally(u.side, from.side) ? peer : null,
       full = soldier(u) ? SCORE.foot : SCORE.car;
-    if (killer !== null && from.remote.hero && !from.dead) from.health = Math.min(from.maxHealth, from.health + from.maxHealth * HERO.kill);
+    if (killer !== null && from.remote?.hero && !from.dead) from.health = Math.min(from.maxHealth, from.health + from.maxHealth * HERO.kill);
     if (killer !== null) N.credit(killer, { c: 'kill', pts: full, inf: soldier(u) ? 1 : 0, head: head && soldier(u) ? 1 : 0, car: !soldier(u) && !u.structure ? 1 : 0 });
     if (!D || u.structure) return;
     for (const [peer, dealt] of D) {
