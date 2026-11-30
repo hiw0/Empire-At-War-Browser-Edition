@@ -24,6 +24,7 @@ import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
 import { SpawnFront } from './spawnfront.js';
 import { MatchHud, HUD_CSS } from './shooterhud.js';
+import { camClear, shoulderNow, swapShoulder, rayRock, gunFrom, gunBlock, lockHold, nadeReach, nadeShort, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -365,6 +366,7 @@ const _fwd = new THREE.Vector3(),
   _sv = new THREE.Vector3(),
   _lk = new THREE.Vector3(),
   _v = new THREE.Vector3(),
+  _boom = new THREE.Vector3(),
   _box = new THREE.Box3(),
   _q = new THREE.Quaternion(),
   _q2 = new THREE.Quaternion(),
@@ -891,6 +893,10 @@ export class Shooter {
       need = (u.need & ~3) | 1;
     let dx = (cy * f + sy * s) * sp * dt,
       dy = (sy * f - cy * s) * sp * dt;
+    // Speed ramps up and down instead of snapping (shooteraim.js).
+    footRamp(this, u, P, dx, dy, dt);
+    dx = (P.vx || 0) * dt;
+    dy = (P.vy || 0) * dt;
     if (P.dodge) {
       P.dodge = false;
       if (w.time >= this.dodgeAt + DODGE.cool && P.h <= 0) {
@@ -906,6 +912,10 @@ export class Shooter {
       const v = u.speed * DODGE.speed * dt;
       dx = P.dash.x * v;
       dy = P.dash.y * v;
+      if (dt > 0) {
+        P.vx = dx / dt;
+        P.vy = dy / dt;
+      }
       if ((P.dash.t -= dt) <= 0) P.dash = null;
     }
     let go = 0;
@@ -913,7 +923,9 @@ export class Shooter {
       const x0 = u.x,
         y0 = u.y;
       if (this.walkable(u.x + dx, u.y, need)) u.x += dx;
+      else P.vx = 0;
       if (this.walkable(u.x, u.y + dy, need)) u.y += dy;
+      else P.vy = 0;
       go = Math.hypot(u.x - x0, u.y - y0);
     }
     {
@@ -934,17 +946,8 @@ export class Shooter {
       this.twist.pitch = tw ? Math.max(AIM_PITCH.min, Math.min(AIM_PITCH.max, this.pitch)) : 0;
       this.twist.raise = fp ? AIM_PITCH.raise : 0;
     }
-    if (P.jump && P.h <= 0) P.vz = JUMP;
-    P.jump = false;
-    if (P.h > 0 || P.vz > 0) {
-      P.vz -= GRAVITY * dt;
-      P.h = Math.max(0, P.h + P.vz * dt);
-      if (P.h <= 0) {
-        this.dip = Math.max(this.dip, Math.min(this.eye * 0.3, -P.vz * 0.03));
-        P.vz = 0;
-      }
-    }
-    u.z = heightAt(w.terrain, u.x, u.y) + P.h;
+    // Real falls off ledges, coyote time and a buffered jump (shooteraim.js).
+    u.z = footFall(this, u, P, dt, JUMP, GRAVITY);
     u.v = dt > 0 ? go / dt : 0;
     const wpn = u.weapon;
     let shooting = false;
@@ -958,7 +961,7 @@ export class Shooter {
       if (P.fire && P.spot && this.canFire()) {
         shooting = true;
         this.jitter(u);
-        const L = this.lockK >= 1 && this.lockT && !this.lockT.dead ? this.lockT : null;
+        const L = this.lockK >= 1 && !this.lockPaused && this.lockT && !this.lockT.dead ? this.lockT : null;
         w.burst(u, L || this.spot, wpn, dt);
       } else if (P.fire && !this.canFire()) this.denied();
     }
@@ -3179,6 +3182,7 @@ export class Shooter {
         else this.third = !this.third;
       }
       if (down(5)) this.P.dodge = true;
+      if (down(11)) swapShoulder(this);
       if (down(4)) this.nadeHeld = true;
       if (up(4) && this.nadeHeld) {
         this.nadeHeld = false;
@@ -3213,7 +3217,7 @@ export class Shooter {
         dz = e.z + (e.aimZ || 6) - E.z,
         l = Math.hypot(dx, dy, dz);
       if (l < 1) continue;
-      if (Math.acos(Math.max(-1, Math.min(1, (dx * cy * cp + dy * sy * cp + dz * sp) / l))) < PAD.cone) return true;
+      if (Math.acos(Math.max(-1, Math.min(1, (dx * cy * cp + dy * sy * cp + dz * sp) / l))) < PAD.cone && this.sees(b, e)) return true;
     }
     return false;
   }
@@ -3253,6 +3257,7 @@ export class Shooter {
       ['Enter or leave', K('SHOOTER_ENTER'), 'X'],
       ['Abilities', `${K('SHOOTER_ABILITY_1')} ${K('SHOOTER_ABILITY_2')} ${K('SHOOTER_ABILITY_3')}`, 'D-pad'],
       ['View, map, scores', `${K('DIRECT_VIEW')}, ${K('SHOOTER_MAP')}, ${K('SHOOTER_SCORES')}`, 'Y, D-pad down, View'],
+      ['Swap shoulder', K('SHOOTER_SHOULDER'), 'R3'],
       ['Settings', K('SHOOTER_SETTINGS'), 'Menu'],
       ['Show controls', K('SHOOTER_CONTROLS'), '-'],
       ...(this.ov?.on ? [['Tactical view', `${K('SHOOTER_OVERLORD')}, scroll out`, '-']] : [])
@@ -6229,7 +6234,8 @@ export class Shooter {
     }
     this.firing = peer;
     try {
-      w.fire(shooter, t, W);
+      // A detonator at the edge of the client's reach can be past this late copy's: land it short, as the client's did.
+      if (w.fire(shooter, t, W) === false && nade && t === R.spot && nadeShort(this, shooter, W, t)) w.fire(shooter, t, W);
     } finally {
       this.firing = null;
     }
@@ -7229,7 +7235,8 @@ export class Shooter {
       dy = Math.sin(this.yaw);
       d = 1;
     }
-    const k = Math.min(d, W.range) / d;
+    // As far as the lob reaches, uphill included, so a throw never fails "out of reach".
+    const k = nadeReach(this, b, W, dx / d, dy / d, d) / d;
     T.x = b.x + dx * k;
     T.y = b.y + dy * k;
     T.z = heightAt(this.world.terrain, T.x, T.y);
@@ -7264,9 +7271,11 @@ export class Shooter {
     }
     const w = this.world,
       E = this.eyeAt,
-      R = (b.range || 300) * LOCK.reach;
+      R = (b.range || 300) * LOCK.reach,
+      cur = this.lockT && !this.lockT.dead ? this.lockT : null;
     let best = null,
-      ba = LOCK.cone;
+      ba = LOCK.cone,
+      keep = false;
     for (const e of w.units) {
       if (e.dead || e.inside || e.structure || e.foot || (e.kind !== 'VEHICLE' && e.kind !== 'AIR') || e.side < 0 || !w.enemy(b, e)) continue;
       const dx = e.x - E.x,
@@ -7275,17 +7284,19 @@ export class Shooter {
         l = Math.hypot(dx, dy, dz);
       if (l > R || l < 1) continue;
       const a = Math.acos(Math.max(-1, Math.min(1, (dx * d.x + dy * d.y + dz * d.z) / l)));
+      if (e === cur && a < LOCK.cone * LOCK_HOLD.keep) keep = true;
       if (a < ba) {
         ba = a;
         best = e;
       }
     }
-    if (best && !this.sees(b, best)) best = null;
+    // Hysteresis and a short grace behind cover (shooteraim.js).
+    best = lockHold(this, b, best, cur, keep);
     if (best !== this.lockT) {
       if (best && this.lockK < 1) this.sfx('empty');
       this.lockT = best;
       this.lockK = 0;
-    } else if (best) {
+    } else if (best && !this.lockPaused) {
       const was = this.lockK;
       this.lockK = Math.min(1, this.lockK + real / LOCK.time);
       if (was < 1 && this.lockK >= 1) this.sfx('lock');
@@ -7296,6 +7307,7 @@ export class Shooter {
     const b = this.body,
       w = this.world;
     if (!b || this.state !== 'alive') return;
+    drawFootAids(this, x, cam, dpr, DODGE.cool);
     if (this.nadeHeld && this.role === 'trooper' && this.nadeW && this.nades > 0 && !this.seatOf())
       this.lobArc(x, cam, dpr, b.x, b.y, b.z + (b.aimZ || 0), this.nadeTarget(), this.nadeW, this.nadeW.blastR, 'rgba(255,215,106,0.9)', 'rgba(255,90,60,0.9)', GRENADE.arc);
     const ar = this.rideQ && this.seatOf() && !this.netClient ? this.artyOf(this.rideQ) : null;
@@ -7552,6 +7564,7 @@ export class Shooter {
         if (this.seatOf() && !this.post) this.cockpit = !this.cockpit;
         else this.third = !this.third;
       }
+      if (pressed(e, 'SHOOTER_SHOULDER')) swapShoulder(this);
       if (pressed(e, 'SHOOTER_SCORES')) this.scoreEl.style.display = 'block';
       if (pressed(e, 'SHOOTER_CONTROLS')) this.toggleControls();
       for (let n = 1; n <= 3; n++) if (pressed(e, 'SHOOTER_ABILITY_' + n) || (!rl && pressed(e, 'ABILITY_' + n))) this.ability(n - 1);
@@ -7654,6 +7667,12 @@ export class Shooter {
       }
       prev = t;
     }
+    // Rock and buildings stop the aim too, so nothing behind cover is aimed at (abilities, assist, tags).
+    const rk = rayRock(this, o, d, best, hit, this.seatOf() || skip);
+    if (rk >= 0) {
+      best = rk;
+      hit = null;
+    }
     const s = this.aim;
     s.x = o.x + d.x * best;
     s.y = o.y + d.y * best;
@@ -7753,7 +7772,7 @@ export class Shooter {
         A.boost = held(k, 'SHOOTER_SPRINT') && f > 0;
         if (P.dodge && !A.barrel) A.barrel = { t: 0, dir: s < 0 ? -1 : 1 };
       }
-      P.dodge = false;
+      P.dodge = P.jump = false;
     } else this.footInput(f, s, held(k, 'SHOOTER_SPRINT') || M.run);
     const cy = Math.cos(this.yaw),
       sy = Math.sin(this.yaw),
@@ -7802,15 +7821,18 @@ export class Shooter {
       d.set(cy * c, sy * c, Math.sin(p));
     }
     const inner = !artyOn && !!seat && !this.post && this.cockpit && pk < 0.02;
+    // The third-person views' boom pivot, for the camera's rock collision below.
+    let boom = null;
     if (inner) cam.position.copy(this.seatView(seat, d, real));
     else if (seat) {
       const top = this.heightOfSeat(seat),
         tall = !seat.structure && !seat.flies && !this.post && top > seat.hitRadius * RIDE_CAM.tall,
         big = seat.structure ? seat.hitRadius * 1.6 : seat.hitRadius * 4.5,
         back = Math.max(this.post ? 40 : 60, big, tall ? top * RIDE_CAM.back : 0) * (this.zoom ? 0.6 : 1) * (1 + pk * 1.8),
-        side = tall ? top * RIDE_CAM.side : 0,
+        side = tall ? top * RIDE_CAM.side * shoulderNow(this, real) : 0,
         pz = (tall ? seat.z + top * RIDE_CAM.lift : seat.z + Math.max(seat.aimZ || 0, seat.hitRadius * 0.8) + back * 0.12) + back * ARTY_CAM.lift * AB.raise;
       cam.position.set(seat.x - d.x * back + sy * side, seat.y - d.y * back - cy * side, pz - d.z * back);
+      boom = _boom.set(seat.x, seat.y, pz);
     } else if (fp && this.big) {
       const G = this.big,
         want = bz + G.top * RIDE_CAM.eye + 1.5,
@@ -7833,15 +7855,20 @@ export class Shooter {
     } else if (this.big) {
       const G = this.big,
         back = Math.max(this.camBack, G.top * RIDE_CAM.back) * (this.zoom ? 0.6 : 1) * (1 + pk * 2.6),
-        side = G.top * RIDE_CAM.side,
+        side = G.top * RIDE_CAM.side * shoulderNow(this, real),
         pz = bz + G.top * RIDE_CAM.lift + pk * back * 0.5;
       cam.position.set(b.x - d.x * back + sy * side, b.y - d.y * back - cy * side, pz - d.z * back);
+      boom = _boom.set(b.x, b.y, pz);
     } else {
       const back = this.camBack * (this.melee ? MELEE.cam : this.zoom ? 0.55 : 1) * (1 + pk * 2.6),
-        side = this.eye * 0.35,
+        side = this.eye * 0.35 * shoulderNow(this, real),
         pz = bz + this.eye * (P.crouch ? 0.75 : 1.05) + bobZ * 0.5 + pk * this.camBack * 1.2;
       cam.position.set(b.x - d.x * back + sy * side, b.y - d.y * back - cy * side, pz - d.z * back);
+      boom = _boom.set(b.x, b.y, pz);
     }
+    // Rock and buildings stop the third-person camera, not only the ground (the tactical view's pull-out is left be).
+    if (boom && pk < 0.02) camClear(this, cam, boom.x, boom.y, boom.z, real);
+    else this.camK = 1;
     if (artyV && AB.over > 0.001) {
       const V = this.artyPose(artyV, real),
         e = AB.over * AB.over * (3 - 2 * AB.over);
@@ -7878,6 +7905,10 @@ export class Shooter {
     this.lockOn(real, d);
     if (overWant) this.aimHit = null;
     else this.aimRay(cam.position, d);
+    if (!seat && !this.melee && !overWant) {
+      const G = gunFrom(this, b);
+      gunBlock(this, G.x, G.y, G.z, this.aimHit);
+    } else this.aimBlock = null;
     P.spot = this.aim;
     P.fire = !seat && this.fire;
     if (ride && ride.direct) {
