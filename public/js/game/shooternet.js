@@ -187,6 +187,22 @@ export class ShooterNet {
     if (this.peers.has(peer)) this.session.send(peer, { k: 'sh-cr', ...m });
   }
 
+  // Host: what hurt a peer's soldier or ride since the last snapshot. hostStep sends it ahead of the events,
+  // so his client knows who shot him by the time his death arrives.
+  hurtPeer(peer, from, lost) {
+    if (!this.peers.has(peer) || !(lost > 0)) return;
+    const P = (this.pain ||= new Map());
+    let e = P.get(peer);
+    if (!e) P.set(peer, (e = { l: 0, a: [] }));
+    e.l += lost;
+    if (!from || from.x === undefined || !from.type) return;
+    const id = this.idOf(from),
+      i = e.a.indexOf(id);
+    if (i >= 0) e.a.splice(i, 1);
+    e.a.push(id);
+    if (e.a.length > 4) e.a.shift();
+  }
+
   release(peer) {
     const sh = this.game.shooter,
       u = sh?.remotes.get(peer);
@@ -344,6 +360,10 @@ export class ShooterNet {
     const ev = this.events.splice(0),
       msg = { k: 'sh-s', t: w.time, u: out, p: this.pointsRec(), ...(ori.length ? { o: ori } : {}) },
       hk = hid.join();
+    if (this.pain?.size) {
+      for (const [p, e] of this.pain) if (this.peers.has(p)) this.session.send(p, { k: 'sh-hu', l: Math.round(e.l * 1000) / 1000, a: e.a });
+      this.pain.clear();
+    }
     if (ev.length) for (const p of this.peers) this.session.send(p, { k: 'sh-e', t: w.time, e: ev });
     if (hk !== this.hidSent || w.time >= (this.hidAt || 0)) {
       this.hidSent = hk;
@@ -411,6 +431,7 @@ export class ShooterNet {
       this.wantYou.id = +m.id || 0;
     }
     else if (m.k === 'sh-cr') this.game.shooter?.netCredit(m);
+    else if (m.k === 'sh-hu') this.hurtNote(m);
     else if (m.k === 'sh-rp') this.game.shooter?.waves?.netPos(m);
     else if (m.k === 'sh-q' && this.wantYou && this.wantYou.r === m.r) {
       const sh = this.game.shooter;
@@ -428,6 +449,19 @@ export class ShooterNet {
       W.res(m.ok && unit ? { seat: String(m.seat), unit } : null);
     }
     else if (m.k === 'sh-why') this.game.shooter?.flash(String(m.t || '').slice(0, 80));
+  }
+
+  // Client: the host's word that our soldier or ride was hurt, for the pain vignette, the arcs pointing at
+  // who did it, and his name when we die.
+  hurtNote(m) {
+    const sh = this.game.shooter,
+      b = sh?.body;
+    if (!b || b.dead || !Array.isArray(m.a)) return;
+    for (const id of m.a) {
+      const f = this.byId.get(+id);
+      if (f && !f.gone) sh.hurtSeen(b, f);
+    }
+    sh.hurtMe(Math.max(0, Math.min(1, +m.l || 0)));
   }
 
   async roster(m) {

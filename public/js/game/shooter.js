@@ -4117,6 +4117,8 @@ export class Shooter {
           lost = Math.max(0, hp0 + sh0 - Math.max(0, u.health) - (u.shield || 0));
         // Pain and markers follow what the hit really took (after armour, FOOT_TAKEN and shields), so a rejected hit shows nothing.
         if (lost > 0 && (u === this.body || (this.rideQ && u.squad === this.rideQ))) this.hurtMe(lost / Math.max(1, u.maxHealth));
+        // A peer's world does no damage: the host tells him what hurt his soldier or ride.
+        else if (lost > 0 && u.remote) this.game.shooterNet?.hurtPeer(u.remote.peer, by, lost / Math.max(1, u.maxHealth));
         if (foe && lost > 0 && !u.dead) this.hitFeel('hit');
         if (peerFoe !== null && lost > 0 && !u.dead) this.peerHitFeel(peerFoe);
         if (mineHit) this.dealt.set(u, (this.dealt.get(u) || 0) + Math.max(0, hp0 - Math.max(0, u.health)));
