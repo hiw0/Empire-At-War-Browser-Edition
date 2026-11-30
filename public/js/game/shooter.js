@@ -5849,8 +5849,17 @@ export class Shooter {
   async remoteDeploy(peer, name, x, y, vid = 0, notify = null) {
     const w = this.world,
       side = this.peerSide(peer),
-      had = this.remotes.get(peer);
-    if (had && !had.dead) return null;
+      had = this.remotes.get(peer),
+      N = this.game.shooterNet,
+      // He may leave while his body is on its way: then it stays with the AI, not bound to nobody.
+      left = () => !!N && !N.peers.has(peer);
+    // A body still bound to him means his client stopped waiting for it, as a deploy comes only from the dead:
+    // a plain deploy gets him that one back, a ride or a hero hands it to the AI first.
+    if (had && !had.dead) {
+      const c0 = vid ? null : this.classes(side).find(k => k.company.name === name && !k.vehicle);
+      if (!vid && !c0?.hero && !c0?.heroSpawn) return had;
+      N?.release(peer);
+    }
     if (vid) {
       const v = this.game.shooterNet?.byId.get(vid),
         q = v && v.squad,
@@ -5858,8 +5867,10 @@ export class Shooter {
       if (!v || v.dead || !q || !this.crewed.has(q) || q.side !== side || (q.crew.in && (foot || !this.botCrew(q)))) return null;
       if (!foot && !this.footless(side)) return null;
       if (this.tickets && this.tickets[side] <= 0) return null;
+      // The spawn may take a while: his client keeps waiting instead of giving up after a few seconds.
+      if (notify) notify({});
       const u = await this.guarded(() => this.rideBody(q, side, foot));
-      if (!u) return null;
+      if (!u || left()) return null;
       const sq = u.squad;
       sq.noAI = true;
       sq.selectable = false;
@@ -5886,10 +5897,17 @@ export class Shooter {
       if (notify) notify({ in: this.waves.launchIn(side) });
       const got = await new Promise(res => this.waves.add({ side, who: peer, cls: c, unit: c.unit, company: c.company, point: { x, y }, resolve: res, notify }));
       q = got && !got.dead ? got.squad : null;
+      if (q && left()) {
+        q.noAI = false;
+        q.selectable = undefined;
+        return null;
+      }
     } else {
       const a = simRandom() * Math.PI * 2,
         o = w.nearestOpen(x + Math.cos(a) * 40, y + Math.sin(a) * 40) || { x, y };
+      if (notify) notify({});
       q = await this.guarded(() => this.spawnClass(c, o, a + Math.PI, side));
+      if (left()) return null;
     }
     const u = q && q.members[0];
     if (!u) return null;

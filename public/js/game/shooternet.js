@@ -207,6 +207,8 @@ export class ShooterNet {
   release(peer) {
     const sh = this.game.shooter,
       u = sh?.remotes.get(peer);
+    // Seats he still waits for in a dropship are given up, so no soldier lands bound to him.
+    sh?.waves?.drop?.(peer);
     if (!u) return;
     sh.remoteExit(peer);
     sh.remotes.delete(peer);
