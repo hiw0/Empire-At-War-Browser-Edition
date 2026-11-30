@@ -351,7 +351,132 @@ assert(Math.abs(A.shoulderNow(sh, 1 / 60) + 1) < 1e-6, 'to the left shoulder');
 A.swapShoulder(sh);
 assert.equal(sh.shoulder, 1, 'and back');
 
+// ---- Improvement 8: the aim ray stops at rock; the blocked reticle ----
+const foe = unit(rebel, 200, 100, 1);
+me.x = 100;
+me.y = 100;
+me.z = 0;
+const o = new THREE.Vector3(70, 100, 9),
+  fwd = new THREE.Vector3(1, 0, 0);
+assert.equal(sh.aimRay(o, fwd), foe, 'open ground: the ray finds the foe');
+rock(160, 168, 0, 800, 30);
+assert.equal(sh.aimRay(o, fwd), null, 'a rock in front of the foe hides him');
+assert(sh.aim.x >= 160 && sh.aim.x <= 168, 'and the aim point is on the rock: ' + sh.aim.x);
+clearRocks();
+rock(80, 88, 0, 800, 30);
+assert.equal(sh.aimRay(o, fwd), foe, 'rock between the camera and the player is behind the gun');
+clearRocks();
+const bunker = unit(rebel, 260, 100, 1, { structure: true, foot: false, kind: 'STRUCTURE', hitRadius: 12 });
+foe.dead = true;
+rock(248, 272, 88, 112, 30);
+assert.equal(sh.aimRay(o, fwd), bunker, 'a building is still aimed at through its own rock');
+clearRocks();
+bunker.dead = true;
+foe.dead = false;
+// Gun line: a wall at chest height the camera looks over still stops the shot.
+rock(130, 138, 0, 800, 8);
+sh.aimRay(o, fwd);
+assert.equal(sh.aimHit, foe, 'the camera, higher up, sees the foe over the low wall');
+const gz = me.z + 10 * 0.55;
+assert(A.gunBlock(sh, me.x, me.y, gz, sh.aimHit), 'but the gun line meets the wall: blocked');
+assert(sh.aimBlock.x >= 128 && sh.aimBlock.x <= 138, 'at the wall: ' + sh.aimBlock.x);
+Object.assign(sh.aim, { x: 131, y: 100, z: 5 });
+assert.equal(A.gunBlock(sh, me.x, me.y, gz, null), null, 'aiming at the wall itself is not blocked');
+clearRocks();
+sh.aimRay(o, fwd);
+assert.equal(A.gunBlock(sh, me.x, me.y, gz, sh.aimHit), null, 'open line: not blocked');
+pads((x, y) => (x > 140 && x < 150 ? 12 : null));
+Object.assign(sh.aim, { x: 200, y: 100, z: 5 });
+assert(A.gunBlock(sh, me.x, me.y, gz, foe), 'a ridge of ground in the way blocks too');
+pads(null);
+// Aim assist does not lock through rock.
+sh.eyeAt.set(70, 100, 9);
+sh.yaw = 0;
+sh.pitch = 0;
+sh.aimHit = null;
+assert.equal(sh.assistTarget(), true, 'assist slows on a foe in the open');
+rock(160, 168, 0, 800, 30);
+sh.los = new Map();
+assert.equal(sh.assistTarget(), false, 'but not on one behind rock');
+clearRocks();
+sh.los = new Map();
+foe.dead = true;
+
+// ---- Improvement 6: rocket lock hysteresis and occlusion grace; detonators never fail "out of reach" ----
+const car = (x, y) => unit(tank, x, y, 1, { foot: false, kind: 'VEHICLE', hitRadius: 8, aimZ: 0 });
+const v1 = car(400, 100 + 300 * Math.tan(0.06)),
+  v2 = car(400, 100 + 300 * Math.tan(0.08));
+Object.assign(sh, { role: 'rocket', zoom: true, lockT: null, lockK: 0 });
+me.range = 300;
+sh.eyeAt.set(100, 100, 0);
+const look = a => new THREE.Vector3(Math.cos(a), Math.sin(a), 0);
+sh.lockOn(dt, look(0));
+assert.equal(sh.lockT, v1, 'locks the target nearest the centre');
+sh.lockOn(0.3, look(0));
+const k0 = sh.lockK;
+assert(k0 > 0 && k0 < 1, 'building the lock: ' + k0);
+// Turn so v1 is just outside the lock cone and v2 near the centre: the half-built lock stays on v1.
+sh.lockOn(dt, look(0.16));
+assert.equal(sh.lockT, v1, 'another target crossing nearer the centre does not steal the lock');
+assert(sh.lockK > k0, 'and the lock keeps building');
+sh.lockOn(dt, look(0.06 + 0.2));
+assert.notEqual(sh.lockT, v1, 'well outside the hold cone it lets go');
+sh.lockT = null;
+sh.lockK = 0;
+sh.lockOn(dt, look(0.06));
+sh.lockOn(0.5, look(0.06));
+assert.equal(sh.lockT, v1);
+const k1 = sh.lockK;
+v2.dead = true;
+// v1 slips behind a rock.
+rock(300, 308, 100 + 200 * Math.tan(0.06) - 3, 100 + 200 * Math.tan(0.06) + 4, 30);
+assert.equal(sh.lineClear(me, v1), false, 'the rock hides v1');
+world.time += 0.1;
+sh.lockOn(dt, look(0.06));
+assert.equal(sh.lockT, v1, 'a moment behind cover keeps the lock');
+assert.equal(sh.lockK, k1, 'paused, not building');
+world.time += 0.15;
+sh.lockOn(dt, look(0.06));
+assert.equal(sh.lockT, v1, 'still within the grace');
+world.time += 0.2;
+sh.lockOn(dt, look(0.06));
+assert.notEqual(sh.lockT, v1, 'after the grace it is lost');
+clearRocks();
+world.time += 1;
+sh.lockOn(dt, look(0.06));
+sh.lockOn(dt, look(0.06));
+assert.equal(sh.lockT, v1, 'back in the open it locks again');
+assert(sh.lockK < k1, 'from the start');
+Object.assign(sh, { role: 'trooper', zoom: false, lockT: null, lockK: 0 });
+v1.dead = v2.dead = true;
+
+const W = sh.nadeWeapon();
+assert(W && W.range > 40, 'the detonator weapon is found: range ' + W?.range);
+sh.nadeW = W;
+me.x = 100;
+me.y = 100;
+me.z = 0;
+Object.assign(sh.aim, { x: 100 + W.range * 3, y: 100, z: 0 });
+let T = sh.nadeTarget();
+assert(Math.abs(T.x - (100 + W.range)) < 1e-6, 'far on flat ground: thrown to the full range');
+// A cliff 120 high starts half way: the full range uphill is out of the lob's reach.
+const cliff = 100 + W.range * 0.5;
+pads((x, y) => (x > cliff ? 120 : null));
+const z0 = me.z + me.aimZ;
+assert.equal(sh.lobPlan(W, W.range, 120 - z0), null, 'the old aim point up the cliff could not be reached');
+T = sh.nadeTarget();
+assert(T.x > 100 && T.x < 100 + W.range, 'the throw lands short instead: ' + T.x);
+assert(sh.lobPlan(W, Math.hypot(T.x - me.x, T.y - me.y), T.z + T.aimZ - z0), 'and the lob reaches it, as world.fire will judge');
+assert(
+  sh.lobPlan(W, Math.hypot(T.x - me.x, T.y - me.y), T.z + T.aimZ - (z0 - A.NADE.slack)),
+  "even from the host's slightly late copy of the body"
+);
+Object.assign(sh.aim, { x: 100 + W.range * 0.3, y: 100, z: 0 });
+T = sh.nadeTarget();
+assert(Math.abs(T.x - (100 + W.range * 0.3)) < 1e-6, 'an aim point in reach is thrown at exactly');
+pads(null);
+
 console.log(
-  'PASS: shooter aim - movement ramps, ledge falls, coyote time, jump buffer, dodge cooldown, camera rock collision, shoulder swap'
+  'PASS: shooter aim - movement ramps, ledge falls, coyote time, jump buffer, dodge cooldown, camera rock collision, shoulder swap, aim ray stops at rock, blocked reticle, assist through rock, lock-on hysteresis and grace, detonator reach'
 );
 process.exit(0);

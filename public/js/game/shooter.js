@@ -22,7 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
-import { camClear, shoulderNow, swapShoulder, footRamp, footFall, drawFootAids } from './shooteraim.js';
+import { camClear, shoulderNow, swapShoulder, rayRock, gunBlock, lockHold, nadeReach, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -3177,7 +3177,7 @@ export class Shooter {
         dz = e.z + (e.aimZ || 6) - E.z,
         l = Math.hypot(dx, dy, dz);
       if (l < 1) continue;
-      if (Math.acos(Math.max(-1, Math.min(1, (dx * cy * cp + dy * sy * cp + dz * sp) / l))) < PAD.cone) return true;
+      if (Math.acos(Math.max(-1, Math.min(1, (dx * cy * cp + dy * sy * cp + dz * sp) / l))) < PAD.cone && this.sees(b, e)) return true;
     }
     return false;
   }
@@ -7081,7 +7081,8 @@ export class Shooter {
       dy = Math.sin(this.yaw);
       d = 1;
     }
-    const k = Math.min(d, W.range) / d;
+    // As far as the lob reaches, uphill included, so a throw never fails "out of reach".
+    const k = nadeReach(this, b, W, dx / d, dy / d, d) / d;
     T.x = b.x + dx * k;
     T.y = b.y + dy * k;
     T.z = heightAt(this.world.terrain, T.x, T.y);
@@ -7116,9 +7117,11 @@ export class Shooter {
     }
     const w = this.world,
       E = this.eyeAt,
-      R = (b.range || 300) * LOCK.reach;
+      R = (b.range || 300) * LOCK.reach,
+      cur = this.lockT && !this.lockT.dead ? this.lockT : null;
     let best = null,
-      ba = LOCK.cone;
+      ba = LOCK.cone,
+      keep = false;
     for (const e of w.units) {
       if (e.dead || e.inside || e.structure || e.foot || (e.kind !== 'VEHICLE' && e.kind !== 'AIR') || e.side < 0 || !w.enemy(b, e)) continue;
       const dx = e.x - E.x,
@@ -7127,17 +7130,19 @@ export class Shooter {
         l = Math.hypot(dx, dy, dz);
       if (l > R || l < 1) continue;
       const a = Math.acos(Math.max(-1, Math.min(1, (dx * d.x + dy * d.y + dz * d.z) / l)));
+      if (e === cur && a < LOCK.cone * LOCK_HOLD.keep) keep = true;
       if (a < ba) {
         ba = a;
         best = e;
       }
     }
-    if (best && !this.sees(b, best)) best = null;
+    // Hysteresis and a short grace behind cover (shooteraim.js).
+    best = lockHold(this, b, best, cur, keep);
     if (best !== this.lockT) {
       if (best && this.lockK < 1) this.sfx('empty');
       this.lockT = best;
       this.lockK = 0;
-    } else if (best) {
+    } else if (best && !this.lockPaused) {
       const was = this.lockK;
       this.lockK = Math.min(1, this.lockK + real / LOCK.time);
       if (was < 1 && this.lockK >= 1) this.sfx('lock');
@@ -7503,6 +7508,12 @@ export class Shooter {
       }
       prev = t;
     }
+    // Rock and buildings stop the aim too, so nothing behind cover is aimed at (abilities, assist, tags).
+    const rk = rayRock(this, o, d, best, hit, this.seatOf() || skip);
+    if (rk >= 0) {
+      best = rk;
+      hit = null;
+    }
     const s = this.aim;
     s.x = o.x + d.x * best;
     s.y = o.y + d.y * best;
@@ -7735,6 +7746,8 @@ export class Shooter {
     this.lockOn(real, d);
     if (overWant) this.aimHit = null;
     else this.aimRay(cam.position, d);
+    if (!seat && !this.melee && !overWant) gunBlock(this, b.x, b.y, b.z + this.heightOf(b) * MUZZLE, this.aimHit);
+    else this.aimBlock = null;
     P.spot = this.aim;
     P.fire = !seat && this.fire;
     if (ride && ride.direct) {
