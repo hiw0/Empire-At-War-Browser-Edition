@@ -293,6 +293,23 @@ const step = () => {
   assert.equal(P.remote.gun, T.squad);
   step();
   assert.equal(CN.crewRows()[0].gunner, true, 'the gunner shows up in the crews the client gets');
+  // A vehicle still in its shuttle bay is no seat: the host leaves it out, and a client's hidden copy is none either.
+  T2.inside = { x: T2.x, y: T2.y };
+  step();
+  assert(!CN.crewRows().some(r => r.v === T2c), 'a vehicle in a shuttle bay is not offered to clients');
+  T2.inside = undefined;
+  step();
+  const px = Pc.x,
+    py = Pc.y;
+  Pc.x = 150;
+  Pc.y = 0;
+  assert.equal(csh.pickSeat(Pc, 0)?.v, T2c, 'beside the empty tank the client is offered it');
+  T2c.netHidden = true;
+  const Ph = csh.pickSeat(Pc, 0);
+  assert(!Ph || Ph.v !== T2c, 'nor is a vehicle the host hides');
+  T2c.netHidden = false;
+  Pc.x = px;
+  Pc.y = py;
 }
 
 // Bug 24: kills by a remote gunner are his, whoever drives.

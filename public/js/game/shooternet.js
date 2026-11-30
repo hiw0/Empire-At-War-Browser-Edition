@@ -327,7 +327,8 @@ export class ShooterNet {
     const out = [];
     for (const q of this.game.shooter?.crewed || []) {
       const v = q.members[0];
-      if (!v || v.dead || !this.ids.has(v)) continue;
+      // a vehicle still in its shuttle bay is no seat yet; the client only knows it is hidden
+      if (!v || v.dead || v.inside || !this.ids.has(v)) continue;
       out.push([this.ids.get(v), (q.crew.in ? 1 : 0) | (q.crew.gunner ? 2 : 0)]);
     }
     return out;

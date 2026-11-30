@@ -317,6 +317,16 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   assert.equal(sh.front.contested(0, hot), true, 'a foe beside a post contests it');
   assert.equal(sh.front.contested(0, mid), false);
   assert.equal(sh.front.contested(0, home), false);
+  // The maps only ring a post for foes the player may know about; the bots' choice still weighs every foe.
+  assert.equal(
+    sh.front.contested(0, hot, () => false),
+    false,
+    'a foe the radar keeps dark lights no ring'
+  );
+  assert.equal(
+    sh.front.contested(0, hot, e => !e.cloaked),
+    true
+  );
   assert.equal(sh.front.choose(0, spots), mid, 'the default is the nearest post to the fight that is not under the enemy');
   const rnd = Math.random;
   const seen = new Set();
@@ -528,6 +538,19 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   d.inside = undefined;
   world.hurt(d, 40, null);
   assert.equal(d.health, 60, 'so the hit that kills the crew of a wrecked light vehicle lands');
+  // The player manning a gun seat himself (takeGun, not seat) gives it up too.
+  const me = trooper(0, 0),
+    v2 = unit(tankT, 0, 0, 0, { kind: 'VEHICLE', hitRadius: 10 });
+  v2.squad.crew = { in: null, claim: null, gunner: null, gunClaim: null, guns: true };
+  const keep = { body: sh.body, gunQ: sh.gunQ, note: sh.note };
+  sh.body = me;
+  sh.note = () => {};
+  sh.front.protect(me);
+  sh.takeGun(v2.squad);
+  assert(!sh.front.safe(me), "the player's own gun seat ends it");
+  sh.body = keep.body;
+  sh.gunQ = keep.gunQ;
+  sh.note = keep.note;
 }
 
 // A conquest life is held for a deploy from the deploy screen of a peer, and spent by a ride's soldier.
@@ -601,6 +624,6 @@ const tick = () => new Promise(r => setTimeout(r, 0));
 }
 
 console.log(
-  'PASS: shooter spawn - conquest life held by a shuttle deploy, a peer deploy and a ride, squad spawn beside the leader, riders lost with a downed shuttle (in the bay or still being made), no boarding a vehicle in the bay (host or peer), front-aware spawn points for soldiers and vehicles, contested posts (turrets too), spawn protection ending on a shot, an ability or boarding'
+  'PASS: shooter spawn - conquest life held by a shuttle deploy, a peer deploy and a ride, squad spawn beside the leader, riders lost with a downed shuttle (in the bay or still being made), no boarding a vehicle in the bay (host or peer), front-aware spawn points for soldiers and vehicles, contested posts (turrets too), spawn protection ending on a shot, an ability, boarding or a gun seat, contested rings only for foes the player may know about'
 );
 process.exit(0);

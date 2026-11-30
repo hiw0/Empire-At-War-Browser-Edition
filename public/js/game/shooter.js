@@ -4575,7 +4575,7 @@ export class Shooter {
       rows = this.netClient ? this.game.shooterNet?.crewRows() || [] : [...this.crewed].map(q => ({ q, v: q.members[0], in: !!q.crew.in, gunner: !!q.crew.gunner })),
       gap = v => Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius,
       // a reinforcement vehicle still inside its shuttle is hidden in the bay, not yet a ride
-      car = (seat, r, more) => !!r.v && !r.v.dead && !r.v.inside && r.q.side === side && gap(r.v) < SEAT.reach + more && (seat === 'drive' ? !r.in : seat === 'gun' && r.in && !r.gunner && !!r.v.guns?.length),
+      car = (seat, r, more) => !!r.v && !r.v.dead && !r.v.inside && !r.v.netHidden && r.q.side === side && gap(r.v) < SEAT.reach + more && (seat === 'drive' ? !r.in : seat === 'gun' && r.in && !r.gunner && !!r.v.guns?.length),
       post = (h, more) => !h.dead && !!h.slots && h.side === side && gap(h) < SEAT.post + more && canGarrison(w, u.squad, h);
     if (want && want.v) {
       const r = want.seat === 'post' ? null : rows.find(r => r.v === want.v);
@@ -4604,6 +4604,7 @@ export class Shooter {
     if (P.seat === 'gun') return this.takeGun(P.q);
     const h = P.v;
     if (!putInside(w, b.squad, h)) return;
+    this.front?.fired(b);
     b.gunner = false;
     this.post = h;
     this.yaw = h.heading || this.yaw;
@@ -4650,6 +4651,8 @@ export class Shooter {
   takeGun(q) {
     const b = this.body,
       v = q.members[0];
+    // spawn protection stays outside: the gunner of a light vehicle dies with it
+    this.front?.fired(b);
     b.inside = v;
     b.gunner = false;
     b.path.length = 0;
@@ -6061,6 +6064,7 @@ export class Shooter {
       return { seat: 'gun', id: P.v };
     }
     if (!putInside(w, u.squad, P.v)) return null;
+    this.front?.fired(u);
     u.gunner = false;
     u.remote.post = P.v;
     return { seat: 'post', id: P.v };
@@ -8677,7 +8681,7 @@ export class Shooter {
             ? 'Hold a reinforcement point to spawn'
             : this.from?.squad && !free
               ? `Spawn with squad ${this.from.n} - press Enter or Deploy`
-              : this.from && !free && this.front?.contested(this.me, this.from)
+              : this.from && !free && this.front?.contested(this.me, this.from, e => (this.flow ? this.flow.shows(e) : !e.cloaked))
                 ? 'Enemies near this spawn point - press Enter or Deploy'
                 : 'Press Enter or Deploy';
     this.go.disabled = !!this.heroLanding || !!pc?.aiOnly || out || locked || left > 0 || !this.pick || (!this.from && !free) || (!this.tickets && !this.pick?.hero && money < (this.pick?.cost || 0));

@@ -93,6 +93,21 @@ export class SquadOrders {
     this.own.set(key, T);
   }
 
+  // After a load: the squad the player led, found by its lead soldier once organize() has made the teams again, with
+  // the order he gave it. A lead who no longer leads a team (it fell apart) drops the order.
+  reclaim() {
+    const R = this.restored;
+    if (!R) return;
+    this.restored = null;
+    const T = this.sh.teams.find(T => T.mates.includes(R.lead));
+    if (!this.live(T) || T.side !== this.sh.me) return;
+    this.take('me', T);
+    if (!R.pin) return;
+    T.pin = { kind: R.pin.kind, p: R.pin.p, spot: R.pin.spot, fails: 0 };
+    this.apply(T);
+    this.sync();
+  }
+
   // the team goes back to its side's director, which gives it a task on its next round
   free(T) {
     if (this.own.get(T.cmd) === T) this.own.delete(T.cmd);
@@ -217,6 +232,7 @@ export class SquadOrders {
     const sh = this.sh,
       w = sh.world,
       net = sh.game.shooterNet;
+    this.reclaim();
     for (const [key, T] of [...this.own]) {
       if (key !== 'me' && !net?.peers?.has(key)) {
         this.free(T);

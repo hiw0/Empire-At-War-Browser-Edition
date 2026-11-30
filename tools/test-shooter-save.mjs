@@ -34,6 +34,7 @@ const { shooterSnapshot, restoreShooter } = await import('../public/js/game/shoo
 const { shooterNoSave } = await import('../public/js/game/savegame.js');
 const { saveable } = await import('../public/js/game/resume.js');
 const { LandGame } = await import('../public/js/game/landgame.js');
+const { SquadOrders } = await import('../public/js/game/squadorders.js');
 const { hostOf, putInside } = await import('../public/js/game/landbase.js');
 
 const T = name => {
@@ -360,6 +361,30 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
   assert.equal(wB.units.length, w.units.length + 1, 'the saved units and the landed squad, nothing more');
 }
 
+// Conquest: a crewed vehicle lost before the save still counts in each side's starting tickets after the load, so
+// the ticket bars and the low-ticket warning measure against the battle's real start.
+{
+  const campaign = {
+    attacker: { side: 0, units: [{ gid: 11, type: 'Imperial_Stormtrooper_Squad' }] },
+    defender: { side: 1, units: [{ gid: 22, type: 'Rebel_Infantry_Squad' }] }
+  };
+  const w = makeWorld(),
+    sh = makeShooter(w, { campaign });
+  w.time = 60;
+  spawn(w, 'Squad_Stormtrooper', 0, 100, 100);
+  spawn(w, 'Rebel_Trooper', 1, 800, 800);
+  const tank = spawn(w, 'T2B_Tank', 1, 900, 800, 'Rebel_Light_Tank_Brigade');
+  for (const q of w.squads) sh.made(q);
+  sh.conquestSetup();
+  const starts = sh.ticketStarts.slice();
+  tank.dead = true;
+  w.units = w.units.filter(u => u !== tank);
+  w.squads = w.squads.filter(q => q !== tank.squad);
+  sh.crewed.delete(tank.squad);
+  const { shB } = await roundTrip(sh, w, { campaign });
+  assert.deepEqual(shB.ticketStarts, starts, "each side's ticket bar measures against the battle's real start");
+}
+
 // Conquest: the player drives a walker; the companies keep the lives they had, and the tickets are their sum.
 {
   const campaign = {
@@ -535,6 +560,46 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
   assert(src.indexOf('world.onReady =') > hook);
 }
 
+// The squad the player leads and his order to it, and spawn protection still running, come back after a load.
+{
+  const w = makeWorld(),
+    sh = makeShooter(w);
+  w.time = 40;
+  w.points = [{ x: 900, y: 900, side: -1, taker: -1, progress: 0 }];
+  const lead = spawn(w, 'Squad_Stormtrooper', 0, 200, 200),
+    mate = spawn(w, 'Squad_Stormtrooper', 0, 210, 200),
+    fresh = spawn(w, 'Squad_Stormtrooper', 0, 50, 50);
+  for (const q of w.squads) sh.made(q);
+  sh.orders = new SquadOrders(sh);
+  const TA = { side: 0, lead, mates: [lead, mate], n: 3, cmd: 'me', pin: { kind: 'hold', p: null, spot: { x: 250.04, y: 260 }, fails: 0 } };
+  sh.teams = [TA];
+  sh.orders.own.set('me', TA);
+  fresh.spawnSafe = { until: w.time + 2, was: 0 };
+  fresh.invulnUntil = w.time + 2;
+  const { shB, wB, saved } = await roundTrip(sh, w, {}, wB => (wB.points = [{ x: 900, y: 900, side: -1, taker: -1, progress: 0 }]));
+  assert.deepEqual(saved.squad.pin, { kind: 'hold', p: -1, spot: [250, 260] }, 'the order is saved');
+  assert.equal(saved.safe.length, 1, 'one soldier still protected');
+  const leadB = wB.units.find(u => u.x === 200 && u.y === 200),
+    mateB = wB.units.find(u => u.x === 210),
+    freshB = wB.units.find(u => u.x === 50);
+  assert(freshB.spawnSafe && Math.abs(freshB.spawnSafe.until - wB.time - 2) < 0.05, 'spawn protection comes back as spawn protection');
+  shB.orders = new SquadOrders(shB);
+  // the load's own restore ran before orders existed in this harness: run it again now that they do
+  restoreShooter(shB, saved, r => (wB.units.find(u => u === leadB) && r === saved.squad.lead ? leadB : null), []);
+  assert(shB.orders.restored && shB.orders.restored.lead === leadB, 'the led squad waits for organize() to make the teams');
+  const TB = { side: 0, lead: leadB, mates: [leadB, mateB], n: 7, cmd: null, pin: null };
+  shB.teams = [TB];
+  const applied = [];
+  shB.orders.apply = T => applied.push(T);
+  shB.orders.sync = () => {};
+  shB.orders.reclaim();
+  assert.equal(shB.orders.own.get('me'), TB, 'he leads the same soldiers again');
+  assert.equal(TB.cmd, 'me');
+  assert.deepEqual([TB.pin.kind, TB.pin.spot], ['hold', { x: 250, y: 260 }], 'with the same order');
+  assert.deepEqual(applied, [TB], 'the order is given again');
+  assert.equal(shB.orders.restored, null, 'once');
+}
+
 // Which battles load as Battlefront ones, and which can be saved.
 {
   const save = shooter => ({ mode: 'land', battle: { kind: 'land', ...(shooter ? { shooter: {} } : {}) } });
@@ -554,6 +619,6 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
 }
 
 console.log(
-  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, sky fleet, field cap, dropships in the air, load and save gating'
+  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, the led squad and its order, spawn protection, sky fleet, field cap, dropships in the air, load and save gating'
 );
 process.exit(0);

@@ -19,6 +19,20 @@ function playerUnit(sh) {
   return null;
 }
 
+// The fireteam the player leads and his order to it: intent the director cannot work out again. Named by its lead
+// soldier, since the teams themselves are made again by organize() after a load.
+function squadSnapshot(sh, ref) {
+  const T = sh.orders?.own.get('me'),
+    L = T && T.lead && !T.lead.dead ? ref(T.lead) : null;
+  if (!L) return null;
+  const P = T.pin,
+    pts = sh.world.points || [];
+  return {
+    lead: L,
+    pin: P ? { kind: P.kind, p: P.p ? pts.indexOf(P.p) : -1, spot: P.spot ? [r1(P.spot.x), r1(P.spot.y)] : null } : null
+  };
+}
+
 export function shooterSnapshot(sh, ref) {
   const w = sh.world,
     C = sh.conquest,
@@ -121,6 +135,10 @@ export function shooterSnapshot(sh, ref) {
     },
     crews,
     conquest,
+    squad: squadSnapshot(sh, ref),
+    safe: w.units
+      .filter(u => !u.dead && u.spawnSafe && u.spawnSafe.until > w.time && ref(u))
+      .map(u => [ref(u), r1(u.spawnSafe.until - w.time), u.spawnSafe.was > w.time ? r1(u.spawnSafe.was - w.time) : 0]),
     sky: sh.sky?.planned ? sh.sky.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null
   };
 }
@@ -260,11 +278,35 @@ export function restoreShooter(sh, s, thing, squads) {
       }
       if (Array.isArray(K.start) && K.start.length) C.start = new Map(K.start);
       if (s.start > 0) sh.ticketStart = s.start;
+      // conquestSetup counted the starts from the lives left now; the bars measure against the battle's real ones
+      sh.ticketStarts = sh.tickets.map((_, i) => C.start.get(i) || sh.ticketStart);
       sh.conquestTally();
     }
   }
 
   // The ships stay where they were, rather than be placed again from homes that may have changed hands.
+  // spawn protection still running: firing must still end it (the land save keeps only the invulnerability)
+  for (const [r, left, was] of Array.isArray(s.safe) ? s.safe : []) {
+    const u = unit(r);
+    if (!u || !(+left > 0)) continue;
+    u.spawnSafe = { until: w.time + +left, was: +was > 0 ? w.time + +was : 0 };
+    if (!(u.invulnUntil > u.spawnSafe.until)) u.invulnUntil = u.spawnSafe.until;
+  }
+  // the player's squad is taken again once organize() has made the teams (SquadOrders.step)
+  const Q = s.squad,
+    lead = Q && unit(Q.lead);
+  if (lead && sh.orders) {
+    const pin = Q.pin && typeof Q.pin.kind === 'string' ? Q.pin : null,
+      p = pin && pin.p >= 0 ? (w.points || [])[pin.p] || null : null;
+    sh.orders.restored = {
+      lead,
+      pin:
+        pin && (p || pin.kind === 'follow' || (pin.kind === 'hold' && Array.isArray(pin.spot)))
+          ? { kind: pin.kind, p, spot: pin.spot ? { x: +pin.spot[0] || 0, y: +pin.spot[1] || 0 } : null }
+          : null
+    };
+  }
+
   const F = sh.sky;
   if (F && Array.isArray(s.sky) && !F.planned && F.on()) {
     F.prepare();

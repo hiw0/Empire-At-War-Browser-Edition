@@ -52,17 +52,18 @@ export class SpawnFront {
   }
 
   // Foes close to a spawn point, a vehicle or a gun emplacement counting as three; above zero the point is contested.
-  threat(side, p) {
+  // `shown` limits it to foes the player may know about (the maps), where bots weigh every foe.
+  threat(side, p, shown = null) {
     let n = 0;
     if (!p) return n;
     const P = this.picture(side);
-    for (const e of P.foes) if (dist(e, p) < FRONT.hot) n += e.foot ? 1 : 3;
+    for (const e of P.foes) if (dist(e, p) < FRONT.hot && (!shown || shown(e))) n += e.foot ? 1 : 3;
     for (const g of P.guns) if (dist(g, p) < FRONT.hot) n += 3;
     return n;
   }
 
-  contested(side, p) {
-    return this.threat(side, p) > 0;
+  contested(side, p, shown = null) {
+    return this.threat(side, p, shown) > 0;
   }
 
   // Lower is better: the way to the nearest fight, and the foes waiting there.
@@ -130,10 +131,13 @@ export class SpawnFront {
 
   // Deploy map: a pulsing red ring round every spawn point with foes close to it.
   drawContested(x, F, spots, t) {
-    const side = this.sh.me;
+    const side = this.sh.me,
+      flow = this.sh.flow,
+      // a cloaked or unseen foe must not light a ring the radar keeps dark
+      shown = e => (flow ? flow.shows(e) : !e.cloaked);
     x.lineWidth = 2;
     for (const p of spots) {
-      if (!this.contested(side, p)) continue;
+      if (!this.contested(side, p, shown)) continue;
       x.strokeStyle = `rgba(255,74,50,${0.55 + 0.35 * Math.sin(t * 6)})`;
       x.setLineDash([4, 3]);
       x.beginPath();
