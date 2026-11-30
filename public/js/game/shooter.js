@@ -22,7 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
-import { footRamp, footFall, drawFootAids } from './shooteraim.js';
+import { camClear, shoulderNow, swapShoulder, footRamp, footFall, drawFootAids } from './shooteraim.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -361,6 +361,7 @@ const _fwd = new THREE.Vector3(),
   _sv = new THREE.Vector3(),
   _lk = new THREE.Vector3(),
   _v = new THREE.Vector3(),
+  _boom = new THREE.Vector3(),
   _box = new THREE.Box3(),
   _q = new THREE.Quaternion(),
   _q2 = new THREE.Quaternion(),
@@ -3141,6 +3142,7 @@ export class Shooter {
         else this.third = !this.third;
       }
       if (down(5)) this.P.dodge = true;
+      if (down(11)) swapShoulder(this);
       if (down(4)) this.nadeHeld = true;
       if (up(4) && this.nadeHeld) {
         this.nadeHeld = false;
@@ -3215,6 +3217,7 @@ export class Shooter {
       ['Enter or leave', K('SHOOTER_ENTER'), 'X'],
       ['Abilities', `${K('SHOOTER_ABILITY_1')} ${K('SHOOTER_ABILITY_2')} ${K('SHOOTER_ABILITY_3')}`, 'D-pad'],
       ['View, map, scores', `${K('DIRECT_VIEW')}, ${K('SHOOTER_MAP')}, ${K('SHOOTER_SCORES')}`, 'Y, D-pad down, View'],
+      ['Swap shoulder', K('SHOOTER_SHOULDER'), 'R3'],
       ['Settings', K('SHOOTER_SETTINGS'), 'Menu'],
       ['Show controls', K('SHOOTER_CONTROLS'), '-'],
       ...(this.ov?.on ? [['Tactical view', `${K('SHOOTER_OVERLORD')}, scroll out`, '-']] : [])
@@ -7397,6 +7400,7 @@ export class Shooter {
         if (this.seatOf() && !this.post) this.cockpit = !this.cockpit;
         else this.third = !this.third;
       }
+      if (pressed(e, 'SHOOTER_SHOULDER')) swapShoulder(this);
       if (pressed(e, 'SHOOTER_SCORES')) this.scoreEl.style.display = 'block';
       if (pressed(e, 'SHOOTER_CONTROLS')) this.toggleControls();
       for (let n = 1; n <= 3; n++) if (pressed(e, 'SHOOTER_ABILITY_' + n) || (!rl && pressed(e, 'ABILITY_' + n))) this.ability(n - 1);
@@ -7647,6 +7651,8 @@ export class Shooter {
       d.set(cy * c, sy * c, Math.sin(p));
     }
     const inner = !artyOn && !!seat && !this.post && this.cockpit && pk < 0.02;
+    // The third-person views' boom pivot, for the camera's rock collision below.
+    let boom = null;
     if (inner) cam.position.copy(this.seatView(seat, d, real));
     else if (seat) {
       const top = this.heightOfSeat(seat),
@@ -7656,6 +7662,7 @@ export class Shooter {
         side = tall ? top * RIDE_CAM.side : 0,
         pz = (tall ? seat.z + top * RIDE_CAM.lift : seat.z + Math.max(seat.aimZ || 0, seat.hitRadius * 0.8) + back * 0.12) + back * ARTY_CAM.lift * AB.raise;
       cam.position.set(seat.x - d.x * back + sy * side, seat.y - d.y * back - cy * side, pz - d.z * back);
+      boom = _boom.set(seat.x, seat.y, pz);
     } else if (fp && this.big) {
       const G = this.big,
         want = bz + G.top * RIDE_CAM.eye + 1.5,
@@ -7678,15 +7685,20 @@ export class Shooter {
     } else if (this.big) {
       const G = this.big,
         back = Math.max(this.camBack, G.top * RIDE_CAM.back) * (this.zoom ? 0.6 : 1) * (1 + pk * 2.6),
-        side = G.top * RIDE_CAM.side,
+        side = G.top * RIDE_CAM.side * shoulderNow(this, real),
         pz = bz + G.top * RIDE_CAM.lift + pk * back * 0.5;
       cam.position.set(b.x - d.x * back + sy * side, b.y - d.y * back - cy * side, pz - d.z * back);
+      boom = _boom.set(b.x, b.y, pz);
     } else {
       const back = this.camBack * (this.melee ? MELEE.cam : this.zoom ? 0.55 : 1) * (1 + pk * 2.6),
-        side = this.eye * 0.35,
+        side = this.eye * 0.35 * shoulderNow(this, real),
         pz = bz + this.eye * (P.crouch ? 0.75 : 1.05) + bobZ * 0.5 + pk * this.camBack * 1.2;
       cam.position.set(b.x - d.x * back + sy * side, b.y - d.y * back - cy * side, pz - d.z * back);
+      boom = _boom.set(b.x, b.y, pz);
     }
+    // Rock and buildings stop the third-person camera, not only the ground (the tactical view's pull-out is left be).
+    if (boom && pk < 0.02) camClear(this, cam, boom.x, boom.y, boom.z, real);
+    else this.camK = 1;
     if (artyV && AB.over > 0.001) {
       const V = this.artyPose(artyV, real),
         e = AB.over * AB.over * (3 - 2 * AB.over);

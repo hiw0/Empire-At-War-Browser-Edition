@@ -1,12 +1,62 @@
 import { heightAt } from './terrain.js';
 
-// Battlefront footwork, called from small hooks in shooter.js: on foot the player speeds up and slows down over a
-// moment, falls off ledges, and gets coyote time and a buffered jump.
+// Battlefront camera and footwork, called from small hooks in shooter.js:
+// - the third-person camera stops short of rock and buildings (the shooter's rock grid), not only the ground, and
+//   sits over either shoulder;
+// - on foot the player speeds up and slows down over a moment, falls off ledges, and gets coyote time and a buffered
+//   jump.
+export const CAM = {
+  step: 2, // units between rock samples along the camera boom
+  pad: 3, // kept between the camera and the rock it stopped at
+  out: 3, // per second: how fast the boom grows back once clear
+  shoulder: 10 // per second: how fast the camera slides to the other shoulder
+};
 // accel, decel and air are in body speeds per second. A grounded body falls once the ground drops more than
 // step + slope x the distance walked this step (a ledge and not a slope) unless further than maxDrop (a teleport).
 // A body moved further than warp since its last step (a respawn or a seat or a shuttle) starts afresh.
 export const MOVE = { accel: 12, decel: 16, air: 3, step: 2, slope: 1.2, maxDrop: 400, warp: 30, coyote: 0.12, buffer: 0.15 };
 const PIP = { below: 30, r: 6, ready: 0.35 };
+
+// Pulls the camera (already at its wanted spot) in along its boom from the pivot (px, py, pz, inside the player) to
+// just short of the first rock or building, and eases it back out once clear. A pivot that starts inside rock (a gun
+// post is itself rasterised into the grid) only counts rock after the boom has left it.
+export function camClear(sh, cam, px, py, pz, real) {
+  const c = cam.position,
+    dx = c.x - px,
+    dy = c.y - py,
+    dz = c.z - pz,
+    L = Math.hypot(dx, dy, dz);
+  let k = 1;
+  if (sh.rocks && L > 1) {
+    const n = Math.ceil(L / CAM.step);
+    let free = !sh.solidAt(px, py, pz);
+    for (let i = 1; i <= n; i++) {
+      const f = i / n;
+      if (!sh.solidAt(px + dx * f, py + dy * f, pz + dz * f)) free = true;
+      else if (free) {
+        k = Math.max(0, (i - 1) / n - CAM.pad / L);
+        break;
+      }
+    }
+  }
+  // In at once, so rock never fills the view; out gently, so a pillar sliding past does not pump the camera.
+  const was = sh.camK ?? 1;
+  sh.camK = k <= was ? k : was + (k - was) * Math.min(1, real * CAM.out);
+  c.set(px + dx * sh.camK, py + dy * sh.camK, pz + dz * sh.camK);
+  return sh.camK;
+}
+
+// Which shoulder the third-person camera sits over: 1 right, -1 left, sliding between them.
+export function shoulderNow(sh, real) {
+  const want = sh.shoulder || 1,
+    was = sh.shoulderAt ?? want;
+  sh.shoulderAt = was + (want - was) * Math.min(1, real * CAM.shoulder);
+  return sh.shoulderAt;
+}
+
+export function swapShoulder(sh) {
+  sh.shoulder = -(sh.shoulder || 1);
+}
 
 // On foot the velocity (P.vx, P.vy) eases towards what the keys ask this step (dx, dy) instead of jumping to it:
 // quick to speed up, quicker to stop, slow to turn in the air so a jump carries its run-up. A body moved from where

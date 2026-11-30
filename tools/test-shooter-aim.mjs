@@ -304,5 +304,54 @@ assert(Math.abs(A.dodgeLeft(sh, 1.4) - 0.5) < 1e-9, 'half way');
 world.time += 1;
 assert.equal(A.dodgeLeft(sh, 1.4), 0, 'ready');
 
-console.log('PASS: shooter aim - movement ramps, ledge falls, coyote time, jump buffer, dodge cooldown');
+// ---- Improvement 7: camera collision and shoulder swap ----
+const cam = { position: new THREE.Vector3() };
+clearRocks();
+cam.position.set(40, 100, 10);
+sh.camK = 1;
+A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+assert.equal(cam.position.x, 40, 'nothing in the way: the camera stays at its spot');
+rock(64, 72, 0, 800, 40);
+cam.position.set(40, 100, 10);
+A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+assert(cam.position.x >= 72 && cam.position.x < 100, 'a rock behind the player stops the camera in front of it: ' + cam.position.x);
+const pulled = sh.camK;
+clearRocks();
+cam.position.set(40, 100, 10);
+A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+assert(sh.camK > pulled && sh.camK < 1, 'once clear it eases back out: ' + sh.camK);
+for (let i = 0; i < 400; i++) {
+  cam.position.set(40, 100, 10);
+  A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+}
+assert(Math.abs(cam.position.x - 40) < 1e-3, 'all the way');
+// A gun post is itself in the rock grid: the boom only counts rock once it has left it.
+rock(88, 112, 88, 112, 30);
+cam.position.set(40, 100, 10);
+A.camClear(sh, cam, 100, 100, 10, 1 / 60);
+assert(Math.abs(cam.position.x - 40) < 1e-3, 'the pivot inside its own post does not pull the camera in: ' + cam.position.x);
+clearRocks();
+// Shoulder swap, bound under the Battlefront controls.
+const act = ACTIONS.find(a => a.id === 'SHOOTER_SHOULDER');
+assert(act && act.page === 5 && /^Battlefront: /.test(act.label) && act.keys.length, 'the shoulder swap is a Battlefront key bind');
+const taken = new Set(ACTIONS.filter(a => a.id.startsWith('SHOOTER_') && a !== act).flatMap(a => a.keys));
+assert(!act.keys.some(k => taken.has(k)), 'on a key no other Battlefront action uses');
+assert(
+  !ACTIONS.some(a => a !== act && a.page === 5 && a.extra && a.extra.col === act.extra.col && a.extra.row === act.extra.row),
+  'in its own slot of the controls page'
+);
+sh.shoulder = undefined;
+sh.shoulderAt = undefined;
+assert.equal(A.shoulderNow(sh, 1 / 60), 1, 'over the right shoulder by default');
+A.swapShoulder(sh);
+const mid = A.shoulderNow(sh, 1 / 60);
+assert(mid < 1 && mid > -1, 'swapping slides across: ' + mid);
+for (let i = 0; i < 120; i++) A.shoulderNow(sh, 1 / 60);
+assert(Math.abs(A.shoulderNow(sh, 1 / 60) + 1) < 1e-6, 'to the left shoulder');
+A.swapShoulder(sh);
+assert.equal(sh.shoulder, 1, 'and back');
+
+console.log(
+  'PASS: shooter aim - movement ramps, ledge falls, coyote time, jump buffer, dodge cooldown, camera rock collision, shoulder swap'
+);
 process.exit(0);
