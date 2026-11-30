@@ -5698,7 +5698,9 @@ export class Shooter {
     if (this.tickets && this.tickets[this.me] <= 0) return;
     if (!p || w.credits[this.me] < cost) return;
     if (this.netClient) return this.netDeploy(c, p);
-    const wave = this.waves.on() && !heroic;
+    // A squad spot is the squad leader where he stands, not a landing zone: a shuttle would set
+    // the player down at the post nearest to him instead.
+    const wave = this.waves.on() && !heroic && !p.squad;
     if (wave && this.waves.waiting(this.me, 'me')) return;
     const free = this.holdLife(c);
     if (!free) return this.flash('No reinforcements left in that company');
