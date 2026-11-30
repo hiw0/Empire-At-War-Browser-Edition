@@ -81,6 +81,7 @@ import { categoryOf, CAT } from './projflight.js';
 import { placeLandInvasion, invasionWinner, landInvasionResult, invasionStructureDeath, restoreSheltered } from './campaignland.js';
 import { campaignSetup } from './savegame.js';
 import { trySaveBattleScripts, restoreBattleScripts, scriptFlags, applyScriptFlags } from './tacticalsave.js';
+import { plainGlobalValues } from './globalvalues.js';
 
 async function landCamera() {
   const own = {
@@ -4564,6 +4565,7 @@ export class LandGame {
           won ? this.me : this.players.findIndex(p => p.team !== this.myTeam)
         );
       if (this.campaignOutcome && this.world.tacticalSessions) this.campaignOutcome.credits = this.tacticalCredits();
+      if (this.campaignOutcome) this.campaignOutcome.globalValues = plainGlobalValues(this.scripts?.host?.values);
       if (this.campaignOutcome && this.world.builtUpgrades?.length) this.campaignOutcome.upgradesBuilt = this.world.builtUpgrades.slice();
       if (this.campaignOutcome && this.shooter) this.shooter.conquestOutcome(this.campaignOutcome);
       if (ownEnd) {
@@ -5088,8 +5090,9 @@ export class LandGame {
       }
       return wd;
     };
-    // The soldier under the mouse shows his own bar while his squad is not selected; a selected squad shows the
-    // squad's bar, as in the original game.
+    // Bars show only over what is selected and over the unit under the mouse, damaged or not: the soldier under the
+    // mouse shows his own bar while his squad is not selected, and a selected squad shows the squad's bar, as in the
+    // original game.
     const hovered = this.ui.hoverMember && !this.ui.hoverMember.squad.selected ? this.ui.hoverMember : null;
     const teamBars = new Set();
     for (const u of w.units) {
@@ -5104,7 +5107,7 @@ export class LandGame {
         if (teamBars.has(u.squad)) continue;
         teamBars.add(u.squad);
         const f = u.squad.healthFrac;
-        if (!u.squad.selected && f >= 1) continue;
+        if (!u.squad.selected) continue;
         const barZ = tm.z + tm.top * 2.2 + 8,
           s = at(tm.x, tm.y, barZ);
         if (!s) continue;
@@ -5116,7 +5119,7 @@ export class LandGame {
         continue;
       }
       const pips = u.slots > 0 && (u.squad.selected || this.ui.hover === u.squad),
-        shown = u.squad.selected || u === hovered || u.health < u.maxHealth || u.shield < u.maxShield;
+        shown = u.squad.selected || u === hovered;
       if (!pips && !shown) continue;
       const barZ = u.z + u.aimZ * 2.2 + 4,
         s = at(u.x, u.y, barZ);
