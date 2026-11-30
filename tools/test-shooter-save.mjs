@@ -30,6 +30,8 @@ await loadGameData();
 const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter, shooterWanted } = await import('../public/js/game/shooter.js');
 const { shooterSnapshot, restoreShooter } = await import('../public/js/game/shootersave.js');
+const { shooterNoSave } = await import('../public/js/game/savegame.js');
+const { saveable } = await import('../public/js/game/resume.js');
 
 const T = name => {
   const t = db.type(name);
@@ -404,7 +406,7 @@ const roundTrip = (shA, wA, setup = {}) => {
   assert.equal(back.shB.gun.heat, 0, 'and a cold gun');
 }
 
-// Which battles load as Battlefront ones.
+// Which battles load as Battlefront ones, and which can be saved.
 {
   const save = shooter => ({ mode: 'land', battle: { kind: 'land', ...(shooter ? { shooter: {} } : {}) } });
   globalThis.shooterMode = false;
@@ -416,9 +418,13 @@ const roundTrip = (shA, wA, setup = {}) => {
   assert.equal(shooterWanted({ mode: 'land' }), true);
   globalThis.shooterMode = false;
   assert.equal(shooterWanted({ mode: 'land' }), false, 'a new battle follows the option as before');
+  const bf = { setup: { mode: 'land' }, shooter: {} };
+  assert.equal(shooterNoSave(bf), '');
+  assert.equal(saveable(bf), true, 'a single player Battlefront battle saves, by hand and in the background');
+  assert(shooterNoSave({ setup: { mode: 'land' }, shooter: {}, shooterNet: {} }), 'a multiplayer one does not');
 }
 
 console.log(
-  'PASS: shooter save - tickets, history, scores, the played soldier on foot / driving / dead / in a dropship bay, crews, conquest lives, sky fleet, field cap, load gating'
+  'PASS: shooter save - tickets, history, scores, the played soldier on foot / driving / dead / in a dropship bay, crews, conquest lives, sky fleet, field cap, load and save gating'
 );
 process.exit(0);
