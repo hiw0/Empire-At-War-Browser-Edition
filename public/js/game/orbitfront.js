@@ -12,11 +12,23 @@ export class OrbitFront {
     this.net = false;
   }
 
+  // Host: the record as clients get it (sh-all and the sky event), with the host's word on its waves: whether it has
+  // shuttles on at all, and which sides have already sent a wave (raiders walk in after their first). A client that
+  // joins late was shown none of the dropships that tell it so.
+  netOut() {
+    const W = this.sh.waves;
+    return this.rec ? { ...this.rec, wv: { on: !!W?.on(), sent: (W?.sent || []).map(n => (n > 0 ? 1 : 0)) } } : null;
+  }
+
   // Client: the host's record (null when its "Orbit rules" are off or the battle has none). The host decides, as for
   // the shuttle and the sky, so a client's HUD always matches the hulls the host put in its sky.
   netRec(rec) {
     this.rec = rec && typeof rec === 'object' && Array.isArray(rec.teams) ? rec : null;
     this.net = true;
+    const wv = this.rec?.wv,
+      W = this.sh.waves;
+    this.hostOn = wv?.on !== false;
+    if (W && Array.isArray(wv?.sent)) wv.sent.forEach((n, s) => n > 0 && (W.sent[s] ||= 1));
   }
 
   team(s) {
@@ -76,17 +88,19 @@ export class OrbitFront {
     return O.drops || (!!O.firstDrop && !sent);
   }
 
-  // Whether a side's reinforcements walk in now. The host counts its waves; a client counts the dropships it was shown.
+  // Whether a side's reinforcements walk in now. The host counts its waves; a client counts the dropships it was shown,
+  // on top of the host's word when it joined. With the host's shuttles off nobody walks to a wave: deploys are immediate.
   onFoot(s) {
+    if (this.sh.netClient && this.hostOn === false) return false;
     return this.drops(s, this.sh.waves?.sent?.[s] || 0) === false;
   }
 
   // The pace half of the deploy line, e.g. "drops every 12 s". Nothing while the host has shuttles off: then every
-  // deploy is immediate (a client cannot tell, and goes by the record).
+  // deploy is immediate (a client has the host's word on it with the record).
   pace(s) {
     const role = this.role(s),
       sh = this.sh;
-    if (!role || (!sh.netClient && !sh.waves?.on())) return '';
+    if (!role || !(sh.netClient ? this.hostOn !== false : sh.waves?.on())) return '';
     const O = ORBIT[role];
     return O.drops
       ? `drops every ${O.every} s`

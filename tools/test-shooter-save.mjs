@@ -194,7 +194,7 @@ const makeShooter = (w, setup = {}) => {
     introAt: 0,
     introUntil: 0,
     conquest: setup.campaign ? { ready: false, pools: new Map(), byUnit: new WeakMap(), crewed: new WeakSet() } : null,
-    waves: { room: null, inRoom: () => false, endRoom: () => {}, on: () => false },
+    waves: { room: null, inRoom: () => false, endRoom: () => {}, on: () => false, sent: [] },
     sky: {
       planned: false,
       ships: [],
@@ -284,6 +284,8 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
     { stage: 'land', typeName: 'Rebel_Trooper', side: 1, x: 800, y: 800, cargo: async () => [] },
     { stage: 'land', typeName: 'Squad_Stormtrooper', side: 0, x: 200, y: 220 }
   );
+  // the rebels have sent a wave already: under an enemy orbit raiders drop only their first (orbit rules)
+  sh.waves.sent[1] = 3;
   sh.sky.planned = true;
   sh.sky.ships.push(
     { side: 0, type: T('Star_Destroyer'), list: [], x: -1600, y: 400, z: 2600, heading: 1.57 },
@@ -314,6 +316,7 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
     'and their history, for the end of battle graph'
   );
   assert.equal(shB.bleedAt, 314.5, 'the next bleed is not brought forward');
+  assert.deepEqual([!!shB.waves.sent[0], !!shB.waves.sent[1]], [false, true], 'a side that sent a wave has sent it after a load too');
   assert.equal(shB.lowWarned.t1, true, 'a low tickets warning is not given twice');
   assert.equal(shB.state, 'alive', 'the player is playing on');
   const meB = squads[1].members[0];
@@ -554,6 +557,6 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
 }
 
 console.log(
-  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, sky fleet, field cap, dropships in the air, load and save gating'
+  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, sky fleet, waves sent (orbit rules), field cap, dropships in the air, load and save gating'
 );
 process.exit(0);

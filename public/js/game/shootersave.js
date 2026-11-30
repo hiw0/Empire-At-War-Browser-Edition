@@ -121,7 +121,9 @@ export function shooterSnapshot(sh, ref) {
     },
     crews,
     conquest,
-    sky: sh.sky?.planned ? sh.sky.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null
+    sky: sh.sky?.planned ? sh.sky.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null,
+    // which sides have sent a wave already: raiders under an enemy orbit drop only their first (orbitfront.js)
+    sent: (sh.waves?.sent || []).map(n => (n > 0 ? 1 : 0))
   };
 }
 
@@ -179,6 +181,7 @@ export function restoreShooter(sh, s, thing, squads) {
     if (u) sh.names.set(u, n);
   }
   if (Array.isArray(s.nameCount)) sh.nameCount = s.nameCount.slice();
+  if (Array.isArray(s.sent) && sh.waves?.sent) s.sent.forEach((n, i) => n > 0 && (sh.waves.sent[i] = 1));
 
   // The conquest record: which company each soldier belongs to, and which vehicles already had a crewman sent.
   if (C && K) {

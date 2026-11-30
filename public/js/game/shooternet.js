@@ -171,7 +171,7 @@ export class ShooterNet {
         const r = this.squadRec(q, q.type?.name, seen);
         if (r) roster.push(r);
       }
-      this.session.send(from, { k: 'sh-all', t: this.world.time, r: roster, p: this.pointsRec(), sky: this.game.shooter?.sky?.rec() || null, orb: this.game.shooter?.orbit?.rec ?? null });
+      this.session.send(from, { k: 'sh-all', t: this.world.time, r: roster, p: this.pointsRec(), sky: this.game.shooter?.sky?.rec() || null, orb: this.game.shooter?.orbit?.netOut() ?? null });
       this.peers.add(from);
       for (const id of this.byId.keys()) this.sent.delete(id);
     }

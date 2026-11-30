@@ -292,7 +292,7 @@ export class SkyFleet {
     for (const r of recs) this.add(r);
     const N = sh.game.shooterNet;
     // the host's orbit record goes with it, so a client's orbit line matches this sky
-    if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec(), sh.orbit?.rec ?? null]);
+    if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec(), sh.orbit?.netOut() ?? null]);
   }
 
   // What a client needs to show the host's ships: side, type, spot and heading of each. The type is the one being
