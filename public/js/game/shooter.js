@@ -22,6 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
+import { OrbitFront } from './orbitfront.js';
 import { SpawnFront } from './spawnfront.js';
 import { MatchHud, HUD_CSS } from './shooterhud.js';
 import { camClear, shoulderNow, swapShoulder, rayRock, gunFrom, gunBlock, lockHold, nadeReach, nadeShort, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
@@ -189,7 +190,7 @@ function usePalette(safe) {
   r.setProperty('--sh-enemy-soft', PAL.enemySoft);
 }
 const CFG_KEY = 'swr-shooter-settings',
-  CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true, sky: true };
+  CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true, sky: true, orbit: true };
 function loadCfg() {
   let got = {};
   try {
@@ -605,6 +606,7 @@ export class Shooter {
     this.input();
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
+    this.orbit = new OrbitFront(this);
     this.sky = new SkyFleet(this);
     this.front = new SpawnFront(this);
     this.flow = new MatchHud(this, PAL);
@@ -3096,6 +3098,7 @@ export class Shooter {
     check('Head bob', () => C.bob, v => this.setCfg('bob', v));
     check('Shuttle deploys', () => C.shuttle !== false, v => this.setCfg('shuttle', v));
     check('Capital ships in the sky', () => C.sky !== false, v => this.setCfg('sky', v));
+    check('Orbit rules', () => C.orbit !== false, v => this.setCfg('orbit', v));
     const level = (label, name, key, id) => {
       const wrapEl = document.createElement('div'),
         i = document.createElement('input'),
@@ -8623,6 +8626,7 @@ export class Shooter {
       money = Math.floor(w.credits[this.me]);
     const out = this.tickets && this.tickets[this.me] <= 0;
     this.sub.textContent = `${g.factions[this.me]}${this.tickets ? `  -  ${this.tickets[this.me]} tickets` : `  -  ${money} credits`}`;
+    this.orbit?.paint(this.sub, this.me);
     const pc = this.pick,
       locked = !!pc && (pc.hero || pc.heroSpawn) && !heroOk,
       free = !!pc && (pc.hero || pc.vehicle);
