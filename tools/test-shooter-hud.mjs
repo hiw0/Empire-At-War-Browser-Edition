@@ -502,7 +502,85 @@ assert(sh.hooked, 'the world hooks are installed');
   world.points = [];
 }
 
+// Improvement 13: command post markers pinned to the screen edge, with distance and an under-attack state.
+{
+  const THREE = await import('three');
+  const { pinToEdge, POSTS } = await import('../public/js/game/shooterhud.js');
+  // Edge pinning: along the direction from the centre, on the rectangle inset by the pad.
+  let e = pinToEdge(1, 0, 1000, 600, 40);
+  assert.deepEqual([e.x, e.y, e.a + 0], [960, 300, 0], 'straight right sits on the right edge');
+  e = pinToEdge(0, -5, 1000, 600, 40);
+  assert(e.x === 500 && e.y === 560 && Math.abs(e.a - Math.PI / 2) < 1e-9, 'straight down sits on the bottom edge, pointing down');
+  e = pinToEdge(-3, 3, 1000, 600, 40);
+  assert(Math.abs(e.y - 40) < 1e-9 && Math.abs(e.x - 240) < 1e-9, 'up-left meets the top edge first: ' + e.x + ',' + e.y);
+  e = pinToEdge(0, 0, 1000, 600, 40);
+  assert(e.y === 560, 'no direction at all (straight behind) goes to the bottom');
+
+  // The markers themselves, drawn by a real camera at the origin looking along +x.
+  const cam = new THREE.PerspectiveCamera(70, 1000 / 600, 1, 20000);
+  cam.up.set(0, 0, 1);
+  cam.position.set(0, 0, 70);
+  cam.lookAt(1000, 0, 70);
+  cam.updateMatrixWorld();
+  world.terrain = { size: 2, heights: new Float32Array(4), padTop: null };
+  world.points = [
+    { x: 800, y: 0, z: 0, side: 0, taker: -1, progress: 0, reinforce: true },
+    { x: -800, y: 0, z: 0, side: 0, taker: 1, progress: 0.4, reinforce: true },
+    { x: 0, y: 800, z: 0, side: 1, taker: -1, progress: 0, reinforce: true },
+    { x: 60, y: 0, z: 0, side: 0, taker: -1, progress: 0, reinforce: true }
+  ];
+  sh.letters = new Map();
+  const texts = [];
+  const ctx = new Proxy(
+    {},
+    {
+      get: (t, k) => (k in t ? t[k] : (...a) => k === 'fillText' && texts.push({ s: a[0], x: a[1], y: a[2], col: t.fillStyle })),
+      set: (t, k, v) => ((t[k] = v), true)
+    }
+  );
+  said.length = 0;
+  sh.flow.posts(ctx, cam, 1000, 600, 1);
+  const at = L => texts.find(t => t.s === L);
+  const A = at('A'),
+    B = at('B'),
+    C = at('C');
+  assert(A && Math.abs(A.x - 500) < 1 && Math.abs(A.y - 300) < 2, 'a post ahead is drawn where it is, at eye height: ' + JSON.stringify(A));
+  assert(B && Math.abs(B.y - (600 - POSTS.edge)) < 2, 'a post behind is pinned to the bottom edge: ' + JSON.stringify(B));
+  assert(
+    C && Math.abs(C.x - POSTS.edge) < 2 && Math.abs(C.y - 300) < 30,
+    'a post to the left is pinned to the left edge: ' + JSON.stringify(C)
+  );
+  assert(!at('D'), 'the post the player stands on is left to the capture panel');
+  assert(
+    texts.some(t => t.s === '100 m') && texts.some(t => t.s === '100 m' && Math.abs(t.x - B.x) < 1),
+    'distances are shown, pinned ones too'
+  );
+  const warn = texts.filter(t => t.s === 'UNDER ATTACK');
+  assert(warn.length === 1 && Math.abs(warn[0].x - B.x) < 1, 'our post being taken reads UNDER ATTACK');
+  assert.deepEqual(said, [['Command post B is under attack', 'bad']], 'and is called out');
+  sh.flow.posts(ctx, cam, 1000, 600, 1);
+  assert.equal(said.length, 1, 'once, not every frame');
+  world.points[1].taker = -1;
+  sh.flow.posts(ctx, cam, 1000, 600, 1);
+  world.points[1].taker = -2;
+  sh.flow.posts(ctx, cam, 1000, 600, 1);
+  assert.equal(said.length, 1, 'a fight for the same post moments later is not called again');
+  world.points[2].taker = 0;
+  texts.length = 0;
+  sh.flow.posts(ctx, cam, 1000, 600, 1);
+  assert.equal(texts.filter(t => t.s === 'UNDER ATTACK').length, 1, 'taking an enemy post is no alarm');
+
+  // Bug 33: flash tips move under the capture panel while it shows.
+  sh.tip = { style: { top: '86px' } };
+  sh.cap = { offsetTop: 92, offsetHeight: 40 };
+  sh.flow.tipBelow(true);
+  assert.equal(sh.tip.style.top, '138px', 'the tip sits under the capture panel');
+  sh.flow.tipBelow(false);
+  assert.equal(sh.tip.style.top, '86px', 'and goes back when it hides');
+  world.points = [];
+}
+
 console.log(
-  'PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed, ticket starts per side, drain and last stand, radar spotting and cloaks'
+  'PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed, ticket starts per side, drain and last stand, radar spotting and cloaks, edge-pinned posts under attack, tips under the capture panel'
 );
 process.exit(0);

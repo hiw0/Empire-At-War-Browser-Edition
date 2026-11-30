@@ -8615,43 +8615,7 @@ export class Shooter {
       R = ALLY_TAGS.range;
     cam.updateMatrixWorld();
     this.drawAimAids(x, cam, dpr);
-    for (const p of w.points) {
-      if (!p.reinforce) continue;
-      const d = Math.hypot(p.x - at.x, p.y - at.y),
-        fade = Math.min(1, Math.max(0, (d - MARKERS.fade * 0.5) / MARKERS.fade));
-      if (fade <= 0.02) continue;
-      _ndc.set(p.x, p.y, (p.z || heightAt(w.terrain, p.x, p.y)) + 70).project(cam);
-      if (_ndc.z > 1 || _ndc.z < -1 || Math.abs(_ndc.x) > 1 || Math.abs(_ndc.y) > 1) continue;
-      const px = (_ndc.x * 0.5 + 0.5) * W,
-        py = (-_ndc.y * 0.5 + 0.5) * H,
-        r = 12 * dpr,
-        own = p.side >= 0 && w.ally(p.side, this.me),
-        col = p.side < 0 ? '190,190,190' : own ? PAL.allyRGB : PAL.enemyRGB,
-        busy = p.taker !== -1,
-        pulse = busy ? 0.55 + 0.45 * Math.sin(performance.now() / 160) : 1;
-      x.globalAlpha = fade * 0.95;
-      x.fillStyle = `rgba(8,10,14,0.75)`;
-      x.beginPath();
-      x.arc(px, py, r, 0, Math.PI * 2);
-      x.fill();
-      x.lineWidth = 2.5 * dpr;
-      x.strokeStyle = `rgba(${col},${pulse})`;
-      x.stroke();
-      if (busy) {
-        x.strokeStyle = p.taker >= 0 && w.ally(p.taker, this.me) ? `rgba(${PAL.allyRGB},1)` : `rgba(${PAL.enemyRGB},1)`;
-        x.beginPath();
-        x.arc(px, py, r + 3 * dpr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, p.progress));
-        x.stroke();
-      }
-      x.fillStyle = `rgb(${col})`;
-      x.font = `bold ${13 * dpr}px Arial,sans-serif`;
-      x.textAlign = 'center';
-      x.textBaseline = 'middle';
-      x.fillText(this.letterOf(p), px, py + dpr);
-      x.font = `${10 * dpr}px Arial,sans-serif`;
-      x.fillStyle = 'rgba(232,220,184,0.85)';
-      x.fillText(`${Math.round(d / 8)} m`, px, py + r + 9 * dpr);
-    }
+    this.flow.posts(x, cam, W, H, dpr);
     x.globalAlpha = 1;
     for (const T of this.teams) {
       const L = T.lead;
@@ -8923,9 +8887,11 @@ export class Shooter {
     }
     if (!pt) {
       if (this.cap.style.display !== 'none') this.cap.style.display = 'none';
+      this.flow.tipBelow(false);
       return;
     }
     this.cap.style.display = 'block';
+    this.flow.tipBelow(true);
     const name = s => (s >= 0 ? String(g.factions[s] || 'Side ' + s) : 'Neutral'),
       kind = pt.reinforce ? 'Reinforcement point' : 'Capture point',
       mine = pt.side >= 0 && w.ally(pt.side, this.me);
