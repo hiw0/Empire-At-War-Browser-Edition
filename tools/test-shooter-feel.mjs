@@ -441,6 +441,8 @@ const step = (o, n = 1) => {
   return P.sprinting;
 };
 assert.equal(step({ run: true, f: 1, s: 0, zoom: false, fire: false }), true, 'sprint held running forward sprints');
+// Speed ramps up over a few steps (improvement 14), then holds at sprint speed.
+step({}, 10);
 assert(Math.abs(me.v - 30 * 1.7) < 1e-6, 'at sprint speed: ' + me.v);
 assert.equal(step({ run: true, f: -1, s: 0 }), false, 'backpedalling with sprint held is no sprint');
 assert.equal(step({ run: true, f: 0, s: 1 }), false, 'strafing with sprint held is no sprint');
@@ -455,7 +457,8 @@ sh.crouched = true;
 step({ run: true, f: -1, s: 0, crouch: true });
 sh.footInput(-1, 0, true);
 assert(sh.crouched && P.crouch, 'backpedalling with sprint held stays crouched');
-step({ run: true, f: 1, s: 0, crouch: true });
+// (a few steps: turning round from the backpedal passes through standing still)
+step({ run: true, f: 1, s: 0, crouch: true }, 3);
 sh.footInput(1, 0, true);
 assert(!sh.crouched && !P.crouch, 'a real sprint stands up');
 step({ crouch: false });

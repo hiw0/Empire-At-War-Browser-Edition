@@ -22,6 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
+import { footRamp, footFall, drawFootAids } from './shooteraim.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -873,6 +874,10 @@ export class Shooter {
       need = (u.need & ~3) | 1;
     let dx = (cy * f + sy * s) * sp * dt,
       dy = (sy * f - cy * s) * sp * dt;
+    // Speed ramps up and down instead of snapping (shooteraim.js).
+    footRamp(u, P, dx, dy, dt);
+    dx = (P.vx || 0) * dt;
+    dy = (P.vy || 0) * dt;
     if (P.dodge) {
       P.dodge = false;
       if (w.time >= this.dodgeAt + DODGE.cool && P.h <= 0) {
@@ -888,6 +893,10 @@ export class Shooter {
       const v = u.speed * DODGE.speed * dt;
       dx = P.dash.x * v;
       dy = P.dash.y * v;
+      if (dt > 0) {
+        P.vx = dx / dt;
+        P.vy = dy / dt;
+      }
       if ((P.dash.t -= dt) <= 0) P.dash = null;
     }
     let go = 0;
@@ -895,7 +904,9 @@ export class Shooter {
       const x0 = u.x,
         y0 = u.y;
       if (this.walkable(u.x + dx, u.y, need)) u.x += dx;
+      else P.vx = 0;
       if (this.walkable(u.x, u.y + dy, need)) u.y += dy;
+      else P.vy = 0;
       go = Math.hypot(u.x - x0, u.y - y0);
     }
     {
@@ -916,17 +927,8 @@ export class Shooter {
       this.twist.pitch = tw ? Math.max(AIM_PITCH.min, Math.min(AIM_PITCH.max, this.pitch)) : 0;
       this.twist.raise = fp ? AIM_PITCH.raise : 0;
     }
-    if (P.jump && P.h <= 0) P.vz = JUMP;
-    P.jump = false;
-    if (P.h > 0 || P.vz > 0) {
-      P.vz -= GRAVITY * dt;
-      P.h = Math.max(0, P.h + P.vz * dt);
-      if (P.h <= 0) {
-        this.dip = Math.max(this.dip, Math.min(this.eye * 0.3, -P.vz * 0.03));
-        P.vz = 0;
-      }
-    }
-    u.z = heightAt(w.terrain, u.x, u.y) + P.h;
+    // Real falls off ledges, coyote time and a buffered jump (shooteraim.js).
+    u.z = footFall(this, u, P, dt, go, JUMP, GRAVITY);
     u.v = dt > 0 ? go / dt : 0;
     const wpn = u.weapon;
     let shooting = false;
@@ -7143,6 +7145,7 @@ export class Shooter {
     const b = this.body,
       w = this.world;
     if (!b || this.state !== 'alive') return;
+    drawFootAids(this, x, cam, dpr, DODGE.cool);
     if (this.nadeHeld && this.role === 'trooper' && this.nadeW && this.nades > 0 && !this.seatOf())
       this.lobArc(x, cam, dpr, b.x, b.y, b.z + (b.aimZ || 0), this.nadeTarget(), this.nadeW, this.nadeW.blastR, 'rgba(255,215,106,0.9)', 'rgba(255,90,60,0.9)', GRENADE.arc);
     const ar = this.rideQ && this.seatOf() && !this.netClient ? this.artyOf(this.rideQ) : null;
@@ -7595,7 +7598,7 @@ export class Shooter {
         A.boost = held(k, 'SHOOTER_SPRINT') && f > 0;
         if (P.dodge && !A.barrel) A.barrel = { t: 0, dir: s < 0 ? -1 : 1 };
       }
-      P.dodge = false;
+      P.dodge = P.jump = false;
     } else this.footInput(f, s, held(k, 'SHOOTER_SPRINT') || M.run);
     const cy = Math.cos(this.yaw),
       sy = Math.sin(this.yaw),
