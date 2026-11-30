@@ -1,0 +1,389 @@
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
+import { openGame } from './megfs.mjs';
+let gameDir = fileURLToPath(new URL('../../Star Wars Empire at War', import.meta.url));
+for (let up = new URL('../../../', import.meta.url); !existsSync(gameDir) && up.pathname.split('/').length > 3; up = new URL('../', up))
+  gameDir = fileURLToPath(new URL('Star Wars Empire at War', up));
+const archive = openGame(gameDir);
+globalThis.fetch = async input => {
+  const path = String(input);
+  if (path.startsWith('api/find?q=')) {
+    const re = new RegExp(decodeURIComponent(path.slice(11)), 'i');
+    return new Response(JSON.stringify([...archive.index.keys()].filter(n => re.test(n))));
+  }
+  const key = archive.resolve(decodeURIComponent(path.replace(/^asset\//, '').split('?')[0])),
+    bytes = key && archive.read(key);
+  return new Response(bytes ? new Uint8Array(bytes) : null, { status: bytes ? 200 : 404 });
+};
+globalThis.window ??= globalThis;
+globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const THREE = await import('three');
+const { db, loadGameData } = await import('../public/js/gamedata.js');
+await loadGameData();
+const { gfx } = await import('../public/js/gfx.js');
+const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip } = await import('../public/js/game/orbitstate.js');
+const { OrbitFront } = await import('../public/js/game/orbitfront.js');
+const { SkyFleet } = await import('../public/js/game/skyfleet.js');
+
+// A galactic land battle's campaign block, the way landBattleSetup builds it: snapshot fleet tuples
+// [type, carries, marker, flags], the battle's planet, sides [attacker, defender].
+const tuple = (type, carries = null) => [type, carries, -1, {}];
+const campaign = ({ fleets, planet = {}, time = 1000, raid = false, bombingRun = null }) => ({
+  planet: 3,
+  sides: ['Empire', 'Rebel'],
+  bombingRun,
+  attacker: { side: 0, raid, units: [] },
+  defender: { side: 1, units: [] },
+  galaxy: {
+    time,
+    planets: Object.assign([], { 3: { owner: 'Rebel', station: null, stationOwner: null, ...planet } }),
+    fleets
+  }
+});
+
+// Fixtures: only fleets resting above the battle's planet count; transports and squadrons are not warships.
+{
+  const cb = campaign({
+    fleets: [
+      {
+        owner: 'Empire',
+        planet: 3,
+        leg: null,
+        units: [
+          tuple('Victory_Destroyer'),
+          tuple('Star_Destroyer'),
+          tuple('Victory_Destroyer'),
+          tuple('TIE_Bomber_Squadron'),
+          tuple('Imperial_Landing_Craft', 'Imperial_Stormtrooper_Company')
+        ]
+      },
+      { owner: 'Empire', planet: 3, leg: { a: 3, b: 4 }, units: [tuple('Executor_Super_Star_Destroyer')] },
+      { owner: 'Empire', planet: 4, leg: null, units: [tuple('Admonitor_Star_Destroyer')] },
+      { owner: 'Rebel', planet: 5, leg: null, units: [tuple('Calamari_Cruiser')] }
+    ],
+    bombingRun: { owner: 'Empire', type: 'TIE_Bomber_Bombing_Run', count: 1 }
+  });
+  const R = orbitFromCampaign(cb);
+  assert.equal(R.src, 'galactic');
+  assert.deepEqual(
+    R.teams[0].ships,
+    ['Star_Destroyer', 'Victory_Destroyer', 'Victory_Destroyer'],
+    'the warships above the planet, one per hull, capital ships first: not the one on a leg nor the one at another planet'
+  );
+  assert.deepEqual(R.teams[1].ships, [], 'the defender lost its fleet in orbit');
+  assert.equal(R.teams[0].bombard, 'Victory_Destroyer', 'the first hull the faction data lists for bombardment');
+  assert.deepEqual(R.teams[0].bombers, { type: 'TIE_Bomber_Bombing_Run', count: 1 }, 'the attacker keeps its bombing run');
+  assert.equal(R.teams[1].bombers, null, 'the defender has none');
+  assert.equal(roleOf(R, 0, false), 'hold', 'the invader holds orbit');
+  assert.equal(roleOf(R, 1, true), 'home', 'the defender fights under an enemy orbit at home');
+  assert.equal(roleOf(R, 1, false), 'lost', 'which for an invader would be a lost orbit');
+  assert.equal(roleOf(R, 5, false), null, 'a team the record does not know has no role');
+  assert.equal(R.fresh, false, 'no space battle there yet');
+  assert.deepEqual(JSON.parse(JSON.stringify(R)), R, 'the record survives a JSON round trip (save, network)');
+  assert(!bigShip(db.type('Imperial_Landing_Craft')) && !bigShip(db.type('TIE_Bomber_Squadron')), 'no transport or squadron is a warship');
+}
+
+// A fleet of transports only: nobody has warships, the orbit is open.
+{
+  const R = orbitFromCampaign(
+    campaign({
+      fleets: [{ owner: 'Empire', planet: 3, leg: null, units: [tuple('Imperial_Landing_Craft', 'Imperial_Stormtrooper_Company')] }]
+    })
+  );
+  assert.deepEqual(R.teams[0].ships, []);
+  assert.equal(roleOf(R, 0, false), 'open', 'transports alone do not hold orbit');
+  assert.equal(roleOf(R, 1, true), 'open');
+  assert.equal(R.teams[0].bombard, null, 'and give no bombardment');
+}
+
+// A raid under an enemy station: the raiders slipped through with transports, the defender holds orbit.
+let raidRec;
+{
+  const cb = campaign({
+    raid: true,
+    planet: { owner: 'Empire', station: 'Empire_Star_Base_3', stationOwner: 'Empire', lastSpaceConflict: 990 },
+    fleets: [{ owner: 'Rebel', planet: 3, leg: null, units: [tuple('Gallofree_Transport', 'Rebel_Infantry_Squad')] }]
+  });
+  cb.sides = ['Rebel', 'Empire'];
+  raidRec = orbitFromCampaign(cb);
+  assert.equal(raidRec.raid, true);
+  assert.equal(raidRec.teams[1].station, 'Empire_Star_Base_3', "the defender's station");
+  assert.equal(raidRec.teams[0].station, null, 'not the raider');
+  assert.equal(roleOf(raidRec, 0, false), 'lost', 'the raider lands under a lost orbit');
+  assert.equal(roleOf(raidRec, 1, true), 'hold', 'the defender holds it');
+  assert.equal(raidRec.fresh, true, 'a space conflict 10 galactic seconds ago is fresh');
+}
+
+// Freshness from the planet's last space conflict and the galaxy time, both already in the snapshot.
+{
+  const at = last => orbitFromCampaign(campaign({ fleets: [], time: 1000, planet: { lastSpaceConflict: last } })).fresh;
+  assert.equal(at(1000 - ORBIT.freshWindow + 1), true, 'inside the window');
+  assert.equal(at(1000 - ORBIT.freshWindow - 1), false, 'past it');
+  assert.equal(at(undefined), false, 'never fought there');
+}
+
+// Contested: both sides with warships in orbit.
+{
+  const R = orbitFromCampaign(
+    campaign({
+      fleets: [
+        { owner: 'Empire', planet: 3, leg: null, units: [tuple('Tartan_Patrol_Cruiser')] },
+        { owner: 'Rebel', planet: 3, leg: null, units: [tuple('Nebulon_B_Frigate')] }
+      ]
+    })
+  );
+  assert.equal(roleOf(R, 0, false), 'contest');
+  assert.equal(roleOf(R, 1, true), 'contest');
+  assert.equal(R.teams[0].bombard, null, 'a corvette cannot bombard');
+  assert.equal(R.teams[1].bombard, 'Nebulon_B_Frigate', 'a Nebulon-B can');
+}
+
+// Where a record comes from.
+assert.equal(orbitOf({ mode: 'land' }), null, 'a plain skirmish has no record');
+assert.equal(orbitOf(null), null);
+assert.equal(orbitOf({ mode: 'land', campaign: { ...campaign({ fleets: [] }), linked: true } }), null, 'a linked campaign battle has none');
+assert.equal(orbitOf({ mode: 'land', orbit: raidRec }), raidRec, 'a record given with the setup wins');
+assert.equal(orbitOf({ mode: 'land', campaign: campaign({ fleets: [] }) }).src, 'galactic', 'a galactic battle reads its galaxy');
+assert.equal(orbitOf({ mode: 'land', campaign: { planet: 3 } }), null, 'no galaxy snapshot, no record');
+
+// The tuning: open and contest keep the shuttle's wave timing.
+{
+  // shuttle.js WAVE: every 15 s, the first wave at 3 s
+  for (const r of ['open', 'contest']) assert(ORBIT[r].every === 15 && ORBIT[r].first === 3, r + ' keeps the wave timing');
+  assert(ORBIT.hold.sky === 3 && ORBIT.lost.sky === 0 && ORBIT.home.sky === 0);
+}
+
+// The sky over a galactic battle: a stub world as in test-shooter-skyfleet.mjs, the shooter's orbit front on it.
+const winCb = campaign({
+  fleets: [
+    {
+      owner: 'Empire',
+      planet: 3,
+      leg: null,
+      units: [
+        tuple('Victory_Destroyer'),
+        tuple('Star_Destroyer'),
+        tuple('Victory_Destroyer'),
+        tuple('Tartan_Patrol_Cruiser'),
+        tuple('Acclamator_Assault_Ship'),
+        tuple('Imperial_Landing_Craft', 'Imperial_Stormtrooper_Company')
+      ]
+    }
+  ]
+});
+const stub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], cfg = {}, client = false }) => {
+  const scene = new THREE.Scene();
+  const sh = {
+    world: {
+      time: 1,
+      n: 150,
+      points: [],
+      terrain: null,
+      scene,
+      ally: (a, b) => a === b || teams[a] === teams[b],
+      teamColorFor: () => null
+    },
+    cfg,
+    benchN: 0,
+    netClient: client,
+    game: { factions, teams, setup, map: { playMin: [0, 0], playMax: [3000, 3000] }, paused: false, speed: 1 },
+    waves: { on: () => true, zones: () => [], flights: new Map(), visuals: new Map(), room: null },
+    home: s => ({ x: teams[s] ? 2700 : 300, y: 1500 }),
+    hq: () => null
+  };
+  sh.orbit = new OrbitFront(sh);
+  sh.sky = new SkyFleet(sh);
+  return sh;
+};
+const plainRecs = (() => {
+  const sh = stub({ setup: { mode: 'land' } });
+  delete sh.orbit;
+  sh.sky.plan();
+  const r = sh.sky.rec();
+  sh.sky.dispose();
+  return r;
+})();
+{
+  // no record: exactly today's sky
+  const sh = stub({ setup: { mode: 'land' } });
+  assert.equal(sh.orbit.rec, null);
+  assert.equal(sh.orbit.ships(0), undefined);
+  assert.equal(sh.orbit.skyCount(0), undefined);
+  assert.equal(sh.orbit.line(0), '');
+  sh.sky.plan();
+  assert.deepEqual(sh.sky.rec(), plainRecs, 'a plain Battlefront skirmish shows the same sky as before');
+  assert.deepEqual(
+    plainRecs.map(r => r[1]),
+    ['Star_Destroyer', 'Calamari_Cruiser'],
+    'one ship a side, named'
+  );
+  sh.sky.dispose();
+}
+{
+  // the setting off: no record either
+  const sh = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { orbit: false } });
+  assert.equal(sh.orbit.rec, null, "'Orbit rules' off");
+  sh.sky.plan();
+  assert.deepEqual(
+    sh.sky.rec().map(r => [r[0], r[1]]),
+    [
+      [0, 'Star_Destroyer'],
+      [1, 'Calamari_Cruiser']
+    ],
+    'the old sky: one ship a side'
+  );
+  sh.sky.dispose();
+}
+let hostRec;
+{
+  // invading after winning orbit: up to three of the real hull types, the defender's sky empty
+  const sh = stub({ setup: { mode: 'land', campaign: winCb } });
+  assert.equal(sh.orbit.role(0), 'hold');
+  assert.equal(sh.orbit.role(1), 'home');
+  assert.deepEqual(
+    sh.orbit.ships(0).map(t => t.name),
+    ['Star_Destroyer', 'Victory_Destroyer', 'Acclamator_Assault_Ship', 'Tartan_Patrol_Cruiser'],
+    'the survivor types, best first: capital ships, then the more numerous frigate'
+  );
+  assert.deepEqual(sh.orbit.ships(1), [], 'the defender has no hull overhead');
+  assert.equal(sh.orbit.skyCount(0), 3);
+  sh.sky.plan();
+  hostRec = sh.sky.rec();
+  assert(
+    hostRec.every(r => r[0] === 0),
+    'the denied side has no ship in the sky'
+  );
+  assert.deepEqual(
+    hostRec.map(r => r[1]),
+    ['Star_Destroyer', 'Victory_Destroyer', 'Acclamator_Assault_Ship'],
+    'the holder shows three distinct, named hulls'
+  );
+  const spots = hostRec.map(r => `${r[2]},${r[3]}`);
+  assert.equal(new Set(spots).size, 3, 'each at its own spot along the edge');
+  assert(
+    hostRec.every(r => r[2] < 300 - 1000),
+    'all past the holder home'
+  );
+  assert.equal(
+    sh.orbit.line(0),
+    'ORBIT HELD: Imperial Star Destroyer, 2x Victory Cruiser, Acclamator-class Cruiser, ' +
+      db.t(db.type('Tartan_Patrol_Cruiser').str('Text_ID')) +
+      ' overhead',
+    'the deploy line names the fleet overhead'
+  );
+  assert(
+    sh.orbit.line(1).startsWith('ENEMY IN ORBIT: Imperial Star Destroyer'),
+    'the defender sees whose fleet looms: ' + sh.orbit.line(1)
+  );
+  // low detail: one hull
+  const was = gfx.level;
+  gfx.level = 0;
+  assert.equal(sh.orbit.skyCount(0), 1, 'one hull on the lowest detail level');
+  gfx.level = was;
+  sh.sky.dispose();
+
+  // the human defends (teams follow the players, not the side index)
+  const d = stub({ setup: { mode: 'land', campaign: winCb }, teams: [1, 0], factions: ['REBEL', 'EMPIRE'] });
+  assert.equal(d.orbit.role(0), 'home');
+  assert.equal(d.orbit.role(1), 'hold');
+  d.sky.plan();
+  assert(d.sky.rec().length === 3 && d.sky.rec().every(r => r[0] === 1), "the attacker's hulls, over its own edge");
+  d.sky.dispose();
+
+  // allies on the holding team: the first side shows the hulls, the other uses them
+  const a = stub({ setup: { mode: 'land', campaign: winCb }, teams: [0, 1, 0], factions: ['EMPIRE', 'REBEL', 'EMPIRE'] });
+  a.sky.plan();
+  assert.deepEqual(
+    a.sky.ships.map(S => S.side),
+    [0, 0, 0],
+    'no second fleet for the ally'
+  );
+  assert.equal(a.sky.shipOf(2)?.side, 0, "the ally's dropships leave the first side's ship");
+  a.sky.dispose();
+}
+{
+  // only a frigate survived: a frigate it is, not the faction's usual capital ship
+  const sh = stub({
+    setup: {
+      mode: 'land',
+      campaign: campaign({ fleets: [{ owner: 'Empire', planet: 3, leg: null, units: [tuple('Victory_Destroyer')] }] })
+    }
+  });
+  sh.sky.plan();
+  assert.deepEqual(
+    sh.sky.rec().map(r => [r[0], r[1]]),
+    [[0, 'Victory_Destroyer']],
+    'one frigate over the holder, nothing over the defender'
+  );
+  sh.sky.dispose();
+}
+{
+  // a raid: the defender's station hangs over its edge, the raiders have none
+  const sh = stub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'] });
+  sh.sky.plan();
+  assert.deepEqual(
+    sh.sky.rec().map(r => [r[0], r[1]]),
+    [[1, 'Empire_Star_Base_3']],
+    "the raid shows the defender's station"
+  );
+  assert.equal(sh.orbit.line(0), 'ORBIT LOST: enemy Space Station Level 3 overhead');
+  sh.sky.dispose();
+}
+{
+  // an open orbit keeps today's sky
+  const sh = stub({
+    setup: {
+      mode: 'land',
+      campaign: campaign({ fleets: [{ owner: 'Empire', planet: 3, leg: null, units: [tuple('Imperial_Landing_Craft', 'x')] }] })
+    }
+  });
+  assert.equal(sh.orbit.role(0), 'open');
+  sh.sky.plan();
+  assert.deepEqual(sh.sky.rec(), plainRecs, 'nobody has warships: the old sky');
+  assert.equal(sh.orbit.line(0), 'ORBIT CLEAR: no warships overhead');
+  sh.sky.dispose();
+}
+{
+  // a client: the host's 'sky' event gives it the same hulls at the same spots
+  const csh = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { shuttle: false }, client: true });
+  csh.sky.netFleet(hostRec);
+  assert.deepEqual(
+    csh.sky.ships.map(S => [S.side, S.list[0].name, S.x, S.y, S.z, S.heading]),
+    hostRec,
+    "the client shows the host's hulls"
+  );
+  assert.deepEqual(csh.sky.rec(), hostRec, 'and would hand the same layout on');
+  csh.sky.dispose();
+}
+
+// The deploy panel line: painted under the faction line, in the holder's colour, only when there is a record.
+{
+  const made = [];
+  globalThis.document ??= {
+    createElement: tag => {
+      const el = { tag, className: '', textContent: '', style: {} };
+      made.push(el);
+      return el;
+    }
+  };
+  const after = [],
+    sub = { after: el => after.push(el) };
+  const sh = stub({ setup: { mode: 'land', campaign: winCb } });
+  sh.orbit.paint(sub, 0);
+  assert.equal(after.length, 1);
+  assert(after[0].textContent.startsWith('ORBIT HELD'), after[0].textContent);
+  assert.equal(after[0].style.color, 'var(--sh-ally-soft)');
+  sh.orbit.paint(sub, 0);
+  assert.equal(after.length, 1, 'made once');
+  const plain = stub({ setup: { mode: 'land' } });
+  plain.orbit.paint(sub, 0);
+  assert.equal(after.length, 1, 'no record, no line');
+  sh.sky.dispose();
+  plain.sky.dispose();
+}
+
+console.log(
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail), unchanged sky without a record, client net path, deploy line'
+);
+process.exit(0);

@@ -1,0 +1,106 @@
+import { db } from '../gamedata.js';
+
+// Battlefront: who holds the orbit above a ground battle, read once from the battle's setup. A plain record (JSON safe,
+// the same on every peer) indexed by land TEAM in teamFactions order, so a mirror match still tells its sides apart:
+//   { v, src, raid, fresh, defender, teams: [{ faction, ships, bombard, bombers, station }] }
+// ships are the warships in orbit, one name per hull, best first; bombard the first hull the faction's data lets call
+// down a bombardment; bombers the attacker's bombing run (as the original gives it); station the team's space station.
+// No record (null) is a plain skirmish: every hook keeps its old behaviour.
+
+// Our own tuning, not the original's. Seconds; sky is how many hulls a side shows at most.
+// open and contest keep the shuttle's own wave timing (shuttle.js WAVE).
+export const ORBIT = {
+  hold: { every: 12, first: 3, drops: true, sky: 3 },
+  contest: { every: 15, first: 3, drops: true, sky: 1 },
+  lost: { every: 22, first: 3, drops: false, firstDrop: true, aa: 0.25, sky: 0 },
+  home: { every: 15, first: 3, drops: false, sky: 0 },
+  open: { every: 15, first: 3, drops: true, sky: 1 },
+  barrage: 45,
+  // galactic seconds since the planet's last space battle for the landing to count as straight after it: a galactic week
+  freshWindow: 45,
+  reserve: 30
+};
+
+const TIERS = ['CAPITAL', 'FRIGATE', 'CORVETTE'];
+export const tierOf = t => {
+  const c = t.categories();
+  return TIERS.findIndex(k => c.has(k));
+};
+// a warship that can hang in the sky: a space model, not a squadron, a capital ship, frigate or corvette (transports,
+// fighters and bombers are not)
+export const bigShip = t => !!t && !!t.str('Space_Model_Name') && !t.has('Squadron_Units') && tierOf(t) >= 0;
+
+const key = s => String(s || '').toUpperCase();
+// a fleet unit: a snapshot tuple [type, carries, marker, flags], a live record { type }, or a bare name
+const unitName = u => String((Array.isArray(u) ? u[0] : u && typeof u === 'object' ? (u.type?.name ?? u.type) : u) || '');
+const bombardShips = F =>
+  F
+    ? F.list('Bombardment_Required_Orbital_Ships')
+        .flatMap(x => x.split(/[\s,]+/))
+        .filter(Boolean)
+        .map(key)
+    : [];
+
+// The record from a Battlefront battle's setup: a Combined battle brings its own, a galactic battle reads its galaxy
+// snapshot, anything else (a skirmish, a linked campaign, no setup) has none.
+export function orbitOf(setup) {
+  if (!setup) return null;
+  if (setup.orbit) return setup.orbit;
+  const cb = setup.campaign;
+  return cb && !cb.linked ? orbitFromCampaign(cb) : null;
+}
+
+// A galactic land battle: the fleets resting above the planet in the snapshot, after the space battle's dead were
+// taken out. Holding orbit means warships or a station: orbitOwners also counts transports, which would let a raider
+// "hold" the orbit it slipped through.
+export function orbitFromCampaign(cb) {
+  const G = cb?.galaxy,
+    p = cb?.planet,
+    sides = cb?.sides;
+  if (!G || p === undefined || p === null || !Array.isArray(sides) || !sides.length) return null;
+  const pl = G.planets?.[p] || {},
+    here = (G.fleets || []).filter(f => f && f.planet === p && !f.leg);
+  const teams = sides.map((faction, t) => {
+    const F = key(faction),
+      names = here.filter(f => key(f.owner) === F).flatMap(f => (f.units || []).map(unitName)),
+      count = new Map();
+    for (const n of names) {
+      const T = db.type(n);
+      if (bigShip(T)) count.set(T, (count.get(T) || 0) + 1);
+    }
+    // best first: capital ships, frigates, corvettes; the most numerous type first within a class
+    const types = [...count].sort((a, b) => tierOf(a[0]) - tierOf(b[0]) || b[1] - a[1]),
+      listed = bombardShips(db.faction(faction)),
+      bombard = names.find(n => listed.includes(key(n))),
+      station = pl.station && db.type(pl.station) && key(pl.stationOwner || pl.owner) === F ? pl.station : null,
+      run = t === 0 && cb.bombingRun && key(cb.bombingRun.owner) === F ? cb.bombingRun : null;
+    return {
+      faction: F,
+      ships: types.flatMap(([T, n]) => Array(n).fill(T.name)),
+      bombard: (bombard && db.type(bombard)?.name) || null,
+      bombers: run ? { type: run.type, count: run.count } : null,
+      station
+    };
+  });
+  const last = pl.lastSpaceConflict;
+  return {
+    v: 1,
+    src: 'galactic',
+    raid: !!cb.attacker?.raid,
+    fresh: typeof last === 'number' && (G.time || 0) - last < ORBIT.freshWindow,
+    defender: 1,
+    teams
+  };
+}
+
+const armed = T => !!T && (T.ships?.length > 0 || !!T.station);
+
+// What the orbit is to one team: hold (ours alone), contest (both), lost (theirs alone; home when we defend our own
+// planet), open (nobody's). null when the record does not know the team.
+export function roleOf(rec, team, isDefender = false) {
+  const me = rec?.teams?.[team];
+  if (!me) return null;
+  const mine = armed(me),
+    theirs = rec.teams.some((T, i) => i !== team && armed(T));
+  return mine ? (theirs ? 'contest' : 'hold') : theirs ? (isDefender ? 'home' : 'lost') : 'open';
+}

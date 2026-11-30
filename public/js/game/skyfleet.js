@@ -5,6 +5,7 @@ import { AnimState } from '../ala.js';
 import { heightAt, CELL } from './terrain.js';
 import { buildsFor } from './land.js';
 import { basisOf } from '../particlesim.js';
+import { tierOf, bigShip } from './orbitstate.js';
 
 // Battlefront: each side's capital ship hangs in the sky past its own map edge, and its reinforcement dropships leave
 // it, fly down to where their LAND animation starts, and fly back up into it after TAKEOFF.
@@ -26,8 +27,7 @@ export const SKY = {
   hazeAt: [2500, 9000],
   guess: { back: 900, up: 1600 } // where a LAND animation starts, before the craft is loaded
 };
-const TIERS = ['CAPITAL', 'FRIGATE', 'CORVETTE'],
-  DOWN = new THREE.Vector3(0, 0, -1),
+const DOWN = new THREE.Vector3(0, 0, -1),
   UP = new THREE.Vector3(0, 0, 1),
   _a = new THREE.Vector3(),
   _b = new THREE.Vector3(),
@@ -35,12 +35,7 @@ const TIERS = ['CAPITAL', 'FRIGATE', 'CORVETTE'],
   _d = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()],
   _m = new THREE.Matrix4();
 
-const tierOf = t => {
-  const c = t.categories();
-  return TIERS.findIndex(k => c.has(k));
-};
 const heroShip = t => [...t.categories()].some(c => c.includes('HERO')) || t.bool('Is_Named_Hero') || t.bool('Is_Generic_Hero');
-const bigShip = t => !!t && !!t.str('Space_Model_Name') && !t.has('Squadron_Units') && tierOf(t) >= 0;
 const owns = (t, F) => t.list('Affiliation').some(a => a.toUpperCase() === F);
 const smooth = s => s * s * (3 - 2 * s);
 const lerpAngle = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
@@ -224,7 +219,8 @@ export class SkyFleet {
     const g = this.sh.game;
     (g.factions || []).forEach((f, s) => {
       if (!f || db.faction(f)?.bool('Is_Neutral')) return;
-      this.types[s] = shipChoices(f, orbitShips(g.setup, f));
+      // orbit rules: the real survivors in orbit, or none for a side without warships there
+      this.types[s] = this.sh.orbit?.ships(s) ?? shipChoices(f, orbitShips(g.setup, f));
     });
   }
 
@@ -252,7 +248,8 @@ export class SkyFleet {
       for (let i = 0; i <= 12; i++)
         for (let j = 0; j <= 12; j++)
           top = Math.max(top, heightAt(w.terrain, lo[0] + ((hi[0] - lo[0]) * i) / 12, lo[1] + ((hi[1] - lo[1]) * j) / 12));
-    const recs = [];
+    const recs = [],
+      bases = [];
     this.types.forEach((list, s) => {
       if (!list?.length) return;
       const zones = sh.waves.zones(s),
@@ -266,17 +263,21 @@ export class SkyFleet {
       else [ux, uy] = [ux / d, uy / d];
       const x = at.x + ux * SKY.out,
         y = at.y + uy * SKY.out;
-      // allies share a home: the second ship moves along the edge, clear of the first
-      const near = recs.filter(r => Math.hypot(r[2] - x, r[3] - y) < SKY.len[0] * 0.8).length,
-        k = near ? (near % 2 ? 1 : -1) * Math.ceil(near / 2) * SKY.len[0] * 0.9 : 0;
-      recs.push([
-        s,
-        '',
-        Math.round(x - uy * k),
-        Math.round(y + ux * k),
-        Math.round(top + SKY.alt),
-        Math.round((Math.atan2(uy, ux) + Math.PI / 2) * 100) / 100
-      ]);
+      // orbit rules may show up to three hulls of different types (one without them)
+      for (const t of list.slice(0, this.sh.orbit?.skyCount(s) ?? 1)) {
+        // allies share a home, a side may show several hulls: each next one moves along the edge, clear of the first
+        const near = bases.filter(b => Math.hypot(b.x - x, b.y - y) < SKY.len[0] * 0.8).length,
+          k = near ? (near % 2 ? 1 : -1) * Math.ceil(near / 2) * SKY.len[0] * 0.9 : 0;
+        bases.push({ x, y });
+        recs.push([
+          s,
+          t.name,
+          Math.round(x - uy * k),
+          Math.round(y + ux * k),
+          Math.round(top + SKY.alt),
+          Math.round((Math.atan2(uy, ux) + Math.PI / 2) * 100) / 100
+        ]);
+      }
     });
     for (const r of recs) this.add(r);
     const N = sh.game.shooterNet;
