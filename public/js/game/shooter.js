@@ -5779,6 +5779,8 @@ export class Shooter {
     if (!N || this.deployBusy()) return;
     const u = await this.deployWait(() => N.requestDeploy(c.company.name, p.x, p.y));
     if (!u || u.dead || this.state === 'alive') {
+      // A shuttle shot down with the player aboard answers no body: out of its bay, back to the deploy screen.
+      if (!u) this.waves?.endRoom();
       if (!u) this.flash('Could not deploy');
       return;
     }
