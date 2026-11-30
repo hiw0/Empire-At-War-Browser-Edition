@@ -55,6 +55,58 @@ export class OrbitFront {
     return gfx.level === 0;
   }
 
+  // Wave pace (shuttle.js clock and step): seconds between a side's reinforcement waves, and to its first one.
+  waveEvery(s) {
+    const role = this.role(s);
+    return role ? ORBIT[role].every : undefined;
+  }
+
+  waveFirst(s) {
+    const role = this.role(s);
+    return role ? ORBIT[role].first : undefined;
+  }
+
+  // Whether a side's next wave comes down by dropship (undefined without a record: it does). Under an enemy orbit a
+  // side walks in from its base and posts instead; raiders still drop their first wave (sent: the waves the side has
+  // already sent with anyone in them).
+  drops(s, sent = 0) {
+    const role = this.role(s);
+    if (!role) return undefined;
+    const O = ORBIT[role];
+    return O.drops || (!!O.firstDrop && !sent);
+  }
+
+  // Whether a side's reinforcements walk in now. The host counts its waves; a client counts the dropships it was shown.
+  onFoot(s) {
+    return this.drops(s, this.sh.waves?.sent?.[s] || 0) === false;
+  }
+
+  // The pace half of the deploy line, e.g. "drops every 12 s". Nothing while the host has shuttles off: then every
+  // deploy is immediate (a client cannot tell, and goes by the record).
+  pace(s) {
+    const role = this.role(s),
+      sh = this.sh;
+    if (!role || (!sh.netClient && !sh.waves?.on())) return '';
+    const O = ORBIT[role];
+    return O.drops
+      ? `drops every ${O.every} s`
+      : O.firstDrop && this.drops(s, sh.waves?.sent?.[s] || 0)
+        ? `first wave drops, then on foot every ${O.every} s`
+        : `reinforcements on foot every ${O.every} s`;
+  }
+
+  // The deploy panel's wait line while the player's reinforcement walks in instead of boarding a dropship; '' leaves
+  // the boarding text. The host knows the player is queued to walk; a client goes by its side's orbit.
+  waitText(s, left) {
+    const W = this.sh.waves,
+      mine = e => e.side === s && e.who === 'me',
+      // on the host: out of the queue, the soldier is being made now, whatever the clock says of the next wave
+      now = !this.sh.netClient && [...(W?.walking || [])].some(mine),
+      foot = now || (this.sh.netClient ? this.onFoot(s) : !!W?.queues?.[s]?.some(mine));
+    if (!foot) return '';
+    return left > 0 && !now ? `Reinforcements arrive on foot in ${left} s` : 'Reinforcements arriving on foot';
+  }
+
   // The deploy panel's orbit line, e.g. "ORBIT HELD: Star Destroyer, 2x Victory Destroyer overhead".
   line(s) {
     const role = this.role(s);
@@ -86,10 +138,10 @@ export class OrbitFront {
     return [...count].map(([n, k]) => (k > 1 ? `${k}x ` : '') + name(n)).join(', ') || 'no warships';
   }
 
-  // Deploy panel: the orbit line on its own row under the header (the header is a flex row: inside it the line would
-  // squeeze in beside the title), right-aligned under the faction and tickets text, in the colour of whose orbit it is.
+  // Deploy panel: the orbit line and its wave pace on its own row under the header (the header is a flex row: inside
+  // it the line would squeeze in beside the title), right-aligned under the faction and tickets text, in the colour of whose orbit it is.
   paint(sub, s) {
-    const text = this.line(s),
+    const text = [this.line(s), this.pace(s)].filter(Boolean).join(' · '),
       head = sub?.closest?.('.sh-head') || sub;
     if (!this.el && text && head?.after) {
       this.el = document.createElement('div');

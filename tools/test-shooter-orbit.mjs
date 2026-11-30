@@ -25,6 +25,7 @@ const { gfx } = await import('../public/js/gfx.js');
 const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip, tierOf } = await import('../public/js/game/orbitstate.js');
 const { OrbitFront } = await import('../public/js/game/orbitfront.js');
 const { SkyFleet, SKY } = await import('../public/js/game/skyfleet.js');
+const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
 
 // A galactic land battle's campaign block, the way landBattleSetup builds it: snapshot fleet tuples
 // [type, carries, marker, flags], the battle's planet, sides [attacker, defender].
@@ -419,6 +420,215 @@ let hostRec;
   on.sky.dispose();
 }
 
+// Air superiority: wave pace by orbit role, drops or on foot. A stub shooter as in test-shooter-shuttle.mjs, with the
+// orbit front on it; every shuttle launch is a world.reinforce call, every soldier walking in a spawn at a spawn point.
+const waveStub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], client = false }) => {
+  const calls = [],
+    made = [],
+    T = name => ({ name, str: k => (k === 'Company_Transport_Unit' ? 'Craft' : ''), num: (_, d) => d });
+  const world = {
+    time: 0,
+    n: 100,
+    points: [],
+    transports: [],
+    ally: (a, b) => a === b || teams[a] === teams[b],
+    nearestOpen: (x, y) => ({ x, y }),
+    reinforce: (side, name, x, y, face, landed, opts) => {
+      calls.push({ side, name, x, y, at: world.time + opts.hold });
+      return Promise.resolve(null);
+    },
+    landingCraft: async () => null
+  };
+  const pads = [
+    [{ x: 100, y: 100, reinforce: true, side: 0 }],
+    [{ x: 900, y: 900, reinforce: true, side: 1 }]
+  ];
+  const sh = {
+    world,
+    cfg: {},
+    benchN: 0,
+    netClient: client,
+    state: 'dead',
+    game: { shooterNet: null, factions, teams, setup },
+    points: s => pads[s] || [],
+    home: () => null,
+    hq: () => null,
+    panel: { style: {} },
+    lock: () => {},
+    classes: () => [],
+    isDummy: () => false,
+    realTypes: () => null,
+    single: q => q,
+    // a soldier made at o, the way direct() asks for one
+    spawnKept: async (name, x, y, h, side) => {
+      const q = { members: [{ x, y, side, name }] };
+      made.push({ side, name, x, y, at: world.time });
+      return q;
+    },
+    spawnClass: async (c, o, h, side) => {
+      made.push({ side, name: 'player', x: o.x, y: o.y, at: world.time });
+      return { members: [{ x: o.x, y: o.y, side }] };
+    },
+    boarded: (e, u) => (sh.body = u),
+    boardFailed: () => assert.fail('nobody fails to deploy here'),
+    flash: () => {}
+  };
+  sh.orbit = new OrbitFront(sh);
+  sh.waves = new ShuttleWaves(sh);
+  return { sh, W: sh.waves, world, calls, made, unit: T('Stormtrooper_Squad') };
+};
+const tick = async (S, t) => {
+  S.world.time = t;
+  S.W.step();
+  await new Promise(r => setTimeout(r, 0));
+};
+const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.unit, company: S.unit, done });
+{
+  // the invader holds orbit: drops every 12 s; the defender at home walks in from its posts every 15 s
+  const S = waveStub({ setup: { mode: 'land', campaign: winCb } });
+  assert.equal(S.sh.orbit.waveEvery(0), 12);
+  assert.equal(S.sh.orbit.waveEvery(1), 15);
+  assert.equal(S.sh.orbit.drops(0), true);
+  assert.equal(S.sh.orbit.drops(1), false);
+  const gotQ = [];
+  // half-second ticks to 34 s, a bot for each side asking at 0, 10 and 20 s
+  for (let t = 0; t <= 34; t += 0.5) {
+    if (t === 0 || t === 10 || t === 20) {
+      bot(S, 0);
+      bot(S, 1, q => gotQ.push(q));
+    }
+    await tick(S, t);
+  }
+  assert.deepEqual(
+    S.calls.map(c => c.at),
+    [3, 15, 27],
+    'the holder launches at 3, 15, 27'
+  );
+  assert(S.calls.every(c => c.side === 0), 'the side at home under an enemy orbit sends no dropship (no world.reinforce)');
+  assert.equal(S.W.launchIn(0), 5, 'its next drop at 39');
+  const walked = S.made.filter(m => m.side === 1);
+  assert.deepEqual(
+    walked.map(m => m.at),
+    [3, 18, 33],
+    'the defender walks in at 3, 18, 33'
+  );
+  assert.equal(gotQ.length, 3, 'each walking bot is handed its squad (a conquest life held for it is given back)');
+  assert(gotQ.every(q => q && q.members.length), 'a real squad');
+  assert(
+    walked.every(m => Math.hypot(m.x - 900, m.y - 900) <= 80),
+    'at its own post, a little off it'
+  );
+  assert.equal(S.W.sent[1], 3, 'waves counted for the walking side as well');
+}
+{
+  // a player of the walking side: queued (still "waiting"), counted down, then set down on foot at the point he chose
+  const S = waveStub({ setup: { mode: 'land', campaign: winCb } }),
+    post = { x: 900, y: 900, reinforce: true, side: 1 };
+  await tick(S, 0);
+  await tick(S, 3);
+  S.world.time = 5;
+  S.W.add({ side: 1, who: 'me', cls: {}, unit: S.unit, company: S.unit, point: post, free: () => {} });
+  assert.equal(S.calls.length, 0, 'no shuttle for him');
+  assert(!S.W.inRoom(), 'no troop bay either');
+  assert.equal(S.W.waiting(1, 'me'), true, 'waiting while queued');
+  assert.equal(S.W.launchIn(1), 13, 'counted down to the next wave');
+  assert.equal(S.sh.orbit.waitText(1, 13), 'Reinforcements arrive on foot in 13 s');
+  await tick(S, 17.9);
+  assert.equal(S.W.waiting(1, 'me'), true, 'still waiting');
+  S.world.time = 18;
+  S.W.step();
+  assert.equal(S.W.waiting(1, 'me'), true, 'still waiting while his soldier is being made');
+  assert.equal(S.sh.orbit.waitText(1, 15), 'Reinforcements arriving on foot', 'not the next wave: this one');
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(S.W.waiting(1, 'me'), false);
+  const m = S.made.find(x => x.name === 'player');
+  assert(m && m.at === 18 && Math.hypot(m.x - 900, m.y - 900) <= 41, 'on foot at his post when the wave is due');
+  assert(S.sh.body, 'and in control of that soldier');
+  assert.equal(S.calls.length, 0);
+  // the holder's player still boards a dropship at once
+  S.W.add({ side: 0, who: 'me', cls: {}, unit: S.unit, company: S.unit, point: { x: 100, y: 100 }, free: () => {} });
+  assert.equal(S.calls.length, 1, 'the holder boards a dropship');
+  assert.equal(S.sh.orbit.waitText(0, 3), '', 'and keeps the boarding text');
+  S.W.endRoom();
+}
+{
+  // a raid: the raiders' first wave still drops, after that they walk in, every 22 s
+  const S = waveStub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'] });
+  assert.equal(S.sh.orbit.role(0), 'lost');
+  assert.equal(S.sh.orbit.waveEvery(0), 22);
+  assert.equal(S.sh.orbit.drops(0, 0), true, 'the first wave drops');
+  assert.equal(S.sh.orbit.drops(0, 1), false, 'later ones do not');
+  assert.equal(S.sh.orbit.pace(0), 'first wave drops, then on foot every 22 s');
+  await tick(S, 0);
+  await tick(S, 3);
+  assert.equal(S.W.sent[0] || 0, 0, 'an empty wave is not the first wave');
+  bot(S, 0);
+  bot(S, 0);
+  await tick(S, 25);
+  assert.equal(S.calls.filter(c => c.side === 0).length, 1, 'the first wave comes down by dropship');
+  assert.equal(S.made.filter(m => m.side === 0).length, 0);
+  assert.equal(S.sh.orbit.pace(0), 'reinforcements on foot every 22 s');
+  bot(S, 0);
+  await tick(S, 46.9);
+  await tick(S, 47);
+  assert.equal(S.calls.filter(c => c.side === 0).length, 1, 'no second dropship');
+  assert.deepEqual(
+    S.made.filter(m => m.side === 0).map(m => m.at),
+    [47],
+    'the second wave walks in 22 s later'
+  );
+  assert.equal(S.sh.orbit.pace(1), 'drops every 12 s', 'the defender holds its orbit');
+  // a client: no wave count of its own, the dropships it is shown tell it the first one is gone
+  const C = waveStub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'], client: true });
+  C.sh.orbit.netRec(raidRec);
+  assert.equal(C.sh.orbit.onFoot(0), false, 'before any dropship, the first wave will drop');
+  await C.W.visual(['shut', 7, 0, 'Rebel_Infantry_Squad', 10, 10, 0, 1, 12, 0]);
+  assert.equal(C.sh.orbit.onFoot(0), true, 'after it, on foot');
+  assert.equal(C.sh.orbit.waitText(0, 9), 'Reinforcements arrive on foot in 9 s');
+}
+{
+  // no record (a plain skirmish, or orbit rules off): exactly the old 15 s pace, every side drops
+  const S = waveStub({ setup: { mode: 'land' } });
+  assert.equal(S.sh.orbit.waveEvery(0), undefined);
+  assert.equal(S.sh.orbit.drops(1), undefined);
+  assert.equal(S.sh.orbit.pace(0), '');
+  for (const t of [3, 18, 33]) {
+    bot(S, 0);
+    bot(S, 1);
+    await tick(S, t);
+  }
+  assert.deepEqual(
+    S.calls.map(c => [c.side, c.at]),
+    [
+      [0, 3],
+      [1, 3],
+      [0, 18],
+      [1, 18],
+      [0, 33],
+      [1, 33]
+    ],
+    'both sides drop at 3, 18, 33'
+  );
+  assert.equal(S.made.length, 0, 'nobody walks in');
+  assert.equal(S.sh.orbit.waitText(0, 5), '');
+  // and without an orbit front at all (test-shooter-shuttle.mjs runs the whole shuttle so)
+  const N = waveStub({ setup: { mode: 'land', campaign: winCb } });
+  N.sh.orbit = undefined;
+  bot(N, 1);
+  await tick(N, 3);
+  assert.equal(N.calls.length, 1);
+  assert.equal(N.W.launchIn(1), 15);
+}
+{
+  // the deploy line carries the pace; nothing about it while the host has shuttles off
+  const sh = stub({ setup: { mode: 'land', campaign: winCb } });
+  assert.equal(sh.orbit.pace(0), 'drops every 12 s');
+  assert.equal(sh.orbit.pace(1), 'reinforcements on foot every 15 s');
+  sh.waves.on = () => false;
+  assert.equal(sh.orbit.pace(0), '', 'shuttles off: deploys are immediate');
+  sh.sky.dispose();
+}
+
 // The deploy panel line: painted under the faction line, in the holder's colour, only when there is a record.
 {
   const made = [];
@@ -437,6 +647,7 @@ let hostRec;
   sh.orbit.paint(sub, 0);
   assert.equal(after.length, 1);
   assert(after[0].textContent.startsWith('ORBIT HELD'), after[0].textContent);
+  assert(after[0].textContent.endsWith(' overhead · drops every 12 s'), 'with the wave pace: ' + after[0].textContent);
   assert.equal(after[0].style.color, 'var(--sh-ally-soft)');
   sh.orbit.paint(sub, 0);
   assert.equal(after.length, 1, 'made once');
@@ -448,6 +659,6 @@ let hostRec;
 }
 
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, unchanged 15 s without a record, pace on the deploy line'
 );
 process.exit(0);

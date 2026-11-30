@@ -8661,7 +8661,7 @@ export class Shooter {
     const boarding = this.waves.waiting(this.me, 'me') || (this.netClient && this.waves.clientWait > performance.now());
     if (boarding) {
       const left = this.netClient ? Math.max(0, Math.ceil((this.waves.clientWait - performance.now()) / 1000)) : this.waves.launchIn(this.me);
-      this.wait.textContent = left > 0 ? `Boarding - shuttle launches in ${left} s` : 'Boarding - shuttle launching';
+      this.wait.textContent = this.orbit?.waitText(this.me, left) || (left > 0 ? `Boarding - shuttle launches in ${left} s` : 'Boarding - shuttle launching');
       this.go.disabled = true;
       return;
     }
