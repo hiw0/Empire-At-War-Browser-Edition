@@ -462,11 +462,11 @@ const waveStub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], clien
     // a soldier made at o, the way direct() asks for one
     spawnKept: async (name, x, y, h, side) => {
       const q = { members: [{ x, y, side, name }] };
-      made.push({ side, name, x, y, at: world.time });
+      made.push({ side, name, x, y, h, at: world.time });
       return q;
     },
     spawnClass: async (c, o, h, side) => {
-      made.push({ side, name: 'player', x: o.x, y: o.y, at: world.time });
+      made.push({ side, name: 'player', x: o.x, y: o.y, h, at: world.time });
       return { members: [{ x: o.x, y: o.y, side }] };
     },
     boarded: (e, u) => (sh.body = u),
@@ -519,6 +519,31 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
     'at its own post, a little off it'
   );
   assert.equal(S.W.sent[1], 3, 'waves counted for the walking side as well');
+  // facing the middle of the map (n 100 cells of 20: 1000, 1000), as a dropship sets its riders down, not east along +x
+  const mid = m => Math.atan2(1000 - m.y, 1000 - m.x);
+  assert(walked.every(m => Math.abs(Math.atan2(Math.sin(m.h - mid(m)), Math.cos(m.h - mid(m)))) < 1e-9), 'facing the middle of the map');
+}
+{
+  // a player walks in at the post his side holds when the wave goes, not at a point he asked for: a peer's point is
+  // only what his client sent, and the post a player chose may be lost while he waits
+  const S = waveStub({ setup: { mode: 'land', campaign: winCb } }),
+    peer = [],
+    me = [];
+  await tick(S, 0);
+  await tick(S, 3);
+  S.W.add({ side: 1, who: 'p7', cls: {}, unit: S.unit, company: S.unit, point: { x: 100, y: 100 }, resolve: u => peer.push(u), free: () => {} });
+  S.W.add({ side: 1, who: 'me', cls: {}, unit: S.unit, company: S.unit, point: { x: 400, y: 600 }, free: () => {} });
+  assert.equal(S.W.waiting(1, 'p7'), true, 'the peer waits for the wave too');
+  await tick(S, 18);
+  await new Promise(r => setTimeout(r, 0));
+  const put = S.made.filter(m => m.name === 'player');
+  assert.equal(put.length, 2);
+  assert.equal(peer.length, 1, "the peer's deploy is answered with his soldier");
+  assert(
+    put.every(m => Math.hypot(m.x - 900, m.y - 900) <= 41),
+    'both at their own post (900, 900), not by the enemy post or out in the field: ' + JSON.stringify(put)
+  );
+  assert.equal(S.calls.length, 0);
 }
 {
   // a player of the walking side: queued (still "waiting"), counted down, then set down on foot at the point he chose
@@ -585,6 +610,30 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
   await C.W.visual(['shut', 7, 0, 'Rebel_Infantry_Squad', 10, 10, 0, 1, 12, 0]);
   assert.equal(C.sh.orbit.onFoot(0), true, 'after it, on foot');
   assert.equal(C.sh.orbit.waitText(0, 9), 'Reinforcements arrive on foot in 9 s');
+  // a client joining after the first raid drop was shown no dropship: the host's record tells it (sh-all, sky event)
+  const out = S.sh.orbit.netOut();
+  assert.deepEqual(out.wv, { on: true, sent: [1] }, "the host's word: shuttles on, the raiders have sent a wave");
+  assert.equal(out.teams, raidRec.teams, 'the record itself as before');
+  assert.equal(S.sh.orbit.rec.wv, undefined, "the host's own record is left as it is");
+  const L = waveStub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'], client: true });
+  L.sh.orbit.netRec(JSON.parse(JSON.stringify(out)));
+  assert.equal(L.sh.orbit.onFoot(0), true, 'the late client knows its raid walks in now');
+  assert.equal(L.sh.orbit.pace(0), 'reinforcements on foot every 22 s');
+  assert.equal(L.sh.orbit.onFoot(1), false);
+  // the host has shuttles off: every deploy is immediate, and its clients say nothing of a pace either
+  S.sh.cfg.shuttle = false;
+  const O = waveStub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'], client: true });
+  O.sh.orbit.netRec(JSON.parse(JSON.stringify(S.sh.orbit.netOut())));
+  assert.equal(O.sh.orbit.pace(0), '', 'no pace on a client of a host without shuttles');
+  assert.equal(O.sh.orbit.pace(1), '');
+  assert.equal(O.sh.orbit.onFoot(0), false, 'nor an on-foot wait');
+  assert(O.sh.orbit.line(0).startsWith('ORBIT LOST'), 'the orbit line stays');
+  // an older host's record without the wave word: the client goes by the record, as before
+  const P = waveStub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'], client: true });
+  P.sh.orbit.netRec(raidRec);
+  assert.equal(P.sh.orbit.pace(1), 'drops every 12 s');
+  assert.equal(S.sh.orbit.netOut().wv.on, false);
+  assert.equal(waveStub({ setup: { mode: 'land' } }).sh.orbit.netOut(), null, 'no record, nothing to send');
 }
 {
   // no record (a plain skirmish, or orbit rules off): exactly the old 15 s pace, every side drops
@@ -659,6 +708,6 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
 }
 
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, unchanged 15 s without a record, pace on the deploy line'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line'
 );
 process.exit(0);

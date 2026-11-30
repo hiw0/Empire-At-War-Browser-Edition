@@ -336,16 +336,19 @@ export class ShuttleWaves {
   }
 
   // Orbit rules: a side that cannot drop walks its wave in, each soldier or vehicle at a spawn point of its own the way
-  // a bot respawns without shuttles (spread by the front, off the point a little), a player at the point he chose.
+  // a bot respawns without shuttles (spread by the front, off the point a little), facing the middle of the map. A
+  // player gets the post his side holds now nearest the one he chose, as a dropship would land him: it may have been
+  // lost while he waited, and a peer's point is only what his client sent.
   walkIn(side, entries, zones) {
     const w = this.sh.world;
     for (const e of entries) {
-      const z = e.who !== 'bot' && e.point ? e.point : this.sh.front?.pick(side, zones) || zones[Math.floor(Math.random() * zones.length)];
+      const z = e.who !== 'bot' && e.point ? this.near(zones, e.point) || e.point : this.sh.front?.pick(side, zones) || zones[Math.floor(Math.random() * zones.length)];
       const a = Math.random() * Math.PI * 2,
         r = e.who === 'bot' ? 30 + Math.random() * 50 : 40,
-        o = z && (w.nearestOpen(z.x + Math.cos(a) * r, z.y + Math.sin(a) * r, e.car ? 3 : 1) || z);
+        o = z && (w.nearestOpen(z.x + Math.cos(a) * r, z.y + Math.sin(a) * r, e.car ? 3 : 1) || z),
+        face = o ? Math.atan2(w.n * 10 - o.y, w.n * 10 - o.x) : 0;
       this.walking.add(e);
-      this.direct(side, e, o).finally(() => this.walking.delete(e));
+      this.direct(side, e, o, face).finally(() => this.walking.delete(e));
     }
   }
 
@@ -397,13 +400,13 @@ export class ShuttleWaves {
     return true;
   }
 
-  async direct(side, e, at = null) {
+  async direct(side, e, at = null, face = 0) {
     const sh = this.sh,
       w = sh.world,
       z = at || e.point || sh.home(side) || sh.hq(side);
     if (!z) return this.lose(e);
     const o = w.nearestOpen(z.x, z.y) || { x: z.x, y: z.y },
-      u = await this.make(side, e, o, 0);
+      u = await this.make(side, e, o, face);
     if (u) this.out(e, u);
     else this.lose(e);
   }
