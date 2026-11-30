@@ -1,6 +1,6 @@
 // Space Battlefront, milestone 1 ("fly any ship"): who may fly, what can be flown, the pilot command on the battle
-// thread, the page's mouse-aim mapping through the mirror, wingman hand-off, the takeover AI leaving the flown craft
-// alone, and an unchanged battle with the mode off.
+// thread, the page's mouse-aim mapping through the mirror, wingman hand-off, the takeover AI, unit scripts and autofire
+// leaving the flown craft alone, an unchanged battle with the mode off, and the battle thread's own hooks.
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
@@ -34,6 +34,7 @@ const { SpaceMirror } = await import('../public/js/game/spacemirror.js');
 const { execute } = await import('../public/js/game/commands.js');
 const { stateHash } = await import('../public/js/game/netgame.js');
 const { SkirmishAI } = await import('../public/js/game/ai.js');
+const { aiUseAbilities } = await import('../public/js/game/abilities.js');
 const { loadSpaceBrain } = await import('../public/js/game/spacebrain.js');
 const { Pilots, craftChoices, craftKind, pilotWanted } = await import('../public/js/game/spacepilotrules.js');
 const P = await import('../public/js/game/spacepilot.js');
@@ -94,12 +95,14 @@ const pickType = (want, f) =>
 const ship = pickType('Tartan_Patrol_Cruiser', 'EMPIRE'),
   target = pickType('Corellian_Corvette', 'REBEL'),
   squadron = [...db.types.values()].find(t => S.isSquadronType(t) && of('EMPIRE')(t) && t.num('Build_Cost_Credits', 0) > 0),
-  station = db.type('Skirmish_Empire_Star_Base_1');
+  station = db.type('Skirmish_Empire_Star_Base_1'),
+  // a ship with an ability the sim's autofire loop uses (a tractor beam)
+  autoShip = ['Star_Destroyer', 'Generic_Star_Destroyer'].map(n => db.type(n)).find(Boolean);
 assert(ship && squadron && target && station, 'an Empire ship, squadron and station and a Rebel ship');
 
 const names = new Set(),
   seen = new Set();
-for (const t of [ship, squadron, target, station]) S.modelsForType(t, null, names, seen);
+for (const t of [ship, squadron, target, station, autoShip].filter(Boolean)) S.modelsForType(t, null, names, seen);
 await preloadModels([...names].filter(Boolean));
 
 function build(events, extra = null) {
@@ -424,6 +427,51 @@ const life = u => u.health + (u.shield || 0) + (u.hardpoints || []).reduce((s, h
   assert(flown.direct && flown.direct.pilot === me.id && flown.order.kind === 'idle' && !flown.aiPlan, 'the flown craft has no AI order');
 }
 
+// 8b. Unit scripts and the sim's autofire loop leave the flown craft's abilities to the pilot.
+if (autoShip) {
+  let flown, other;
+  const w = build(null, (w, [me]) => {
+    flown = w.spawn(autoShip, me, -2600, -1200, 0);
+    other = w.spawn(autoShip, me, -2600, -1800, 0);
+  });
+  const [me, foe] = w.players;
+  me.human = false;
+  const auto = u => u.abilities.find(s => s.def.autofire && (s.def.spec || s.def.blast));
+  assert(auto(flown), `${autoShip.name} has an ability the autofire loop uses`);
+  const kind = auto(flown).def.kind;
+  auto(flown).auto = auto(other).auto = true;
+  const used = [];
+  w.scripts = { cmd: { ability: (e, k) => (used.push([e, k]), null) } };
+  w.pilots = new Pilots(w, {}, listen);
+  pilotCmd(w, me, { op: 'take', u: [flown.id] });
+  assert.equal(auto(flown).auto, false, 'autofire is off on the flown craft');
+  assert.equal(auto(other).auto, true, 'and stays on for the rest of the side');
+  assert.notEqual(w.scripts.cmd.ability(flown, kind, true), null, 'a unit script cannot use the flown craft’s abilities');
+  assert.equal(w.scripts.cmd.ability(other, kind, true), null, 'it still can on the others');
+  assert.deepEqual(used, [[other, kind]]);
+  const foeShip = w.units.find(u => u.player === foe);
+  foeShip.x = flown.x + 600;
+  foeShip.y = flown.y - 300;
+  foeShip.setOrder({ kind: 'idle' });
+  for (let i = 0; i < 90; i++) {
+    flown.target = other.target = foeShip;
+    step(w);
+    w.pilots.step(TICK);
+    // the sim's own 0.5 s loop runs inside step(); this asks it every step
+    aiUseAbilities(w, flown, true);
+    aiUseAbilities(w, other, true);
+  }
+  const fired = st => st.active || st.cooldown > 0;
+  assert(fired(auto(other)), `the auto loop fires ${kind} from an AI craft (the test can tell)`);
+  assert(!fired(auto(flown)), 'and not from the flown craft');
+  auto(flown).auto = true;
+  w.pilots.step(TICK);
+  assert.equal(auto(flown).auto, false, 'autofire a script turns back on is off again by the next step');
+  pilotCmd(w, me, { op: 'leave' });
+  assert.equal(auto(flown).auto, true, 'leaving gives the AI its autofire back');
+  assert.equal(w.scripts.cmd.ability(flown, kind, true), null, 'and its scripts the abilities');
+}
+
 // 9. With the mode off the battle runs exactly as before; the pilot rules alone change nothing either.
 {
   const hashOf = (pilots, commands) => {
@@ -454,5 +502,103 @@ for (const id of ['SCROLL_UP', 'SCROLL_DOWN', 'SHOOTER_ENTER', 'SHOOTER_ABILITY_
     ACTIONS.some(a => a.id === id),
     `the pilot's key ${id} is bound`
   );
+
+// The deploy screen (and its Enter) waits for the load screen's Begin and for a cinematic such as the Instant Battle
+// fleet intro.
+{
+  const waits = game => P.SpacePilot.prototype.waiting.call({ game });
+  assert.equal(waits({ cine: { on: false } }), false, 'no load screen, no cinematic: the deploy screen shows');
+  assert.equal(waits({ cine: { on: true } }), true, 'it waits for the fleet intro');
+  assert.equal(waits({ cine: { on: false }, tacticalCinematics: { on: true } }), true, 'and a battle cinematic');
+}
+
+// 10. The battle thread itself (spacebattleworker.js), started as the page starts it: with setup.pilot it readies the
+// commander AI's brain, hands the human side to it once, adds no second one when the player leaves, and passes the
+// page's 'pilot' commands to the pilot rules. Last: the worker module takes over the global message handlers.
+{
+  globalThis.location ??= { search: '', href: 'http://localhost/' };
+  const { battleSnapshot } = await import('../public/js/game/spaceprobe.js');
+  const page = build(null);
+  const start = battleSnapshot({
+    world: page,
+    renderer: { rig: { x: 0, y: 0, dist: 1000, yaw: 0, pitch: 0.5 } },
+    map: { planet: 'Kuat', activeEnvironment: 0 },
+    setup: {
+      mode: 'space',
+      mapFile: mapFile.split('\\').pop(),
+      credits: 0,
+      popCap: 0,
+      fog: false,
+      teamFactions: ['Empire', 'Rebel'],
+      players: [],
+      pilot: { tickets: 150 }
+    },
+    ui: { groups: new Map(), selection: [] },
+    speed: 1,
+    human: page.players[0]
+  });
+  assert.equal(start.players[0].human, true, 'the page hands the battle thread a human player 0');
+  const minds = new Set(),
+    update = SkirmishAI.prototype.update;
+  SkirmishAI.prototype.update = function (...a) {
+    minds.add(this);
+    return update.apply(this, a);
+  };
+  const out = [];
+  let steps = 0,
+    acking = true;
+  globalThis.onmessage = null;
+  globalThis.postMessage = m => {
+    out.push(m);
+    // no route thread here: the battle plans its routes without one
+    if (m?.k === 'spawnRoute') m.port.close();
+    if (m?.k === 'step') {
+      steps++;
+      if (acking) setTimeout(() => globalThis.onmessage({ data: { k: 'seen', n: 1 } }));
+    }
+  };
+  await import('../public/js/game/spacebattleworker.js');
+  const toWorker = c => globalThis.onmessage({ data: c });
+  const until = async (ok, what, ms = 60000) => {
+    for (const t0 = Date.now(); !ok(); await new Promise(r => setTimeout(r, 5))) assert(Date.now() - t0 < ms, 'the battle thread ' + what);
+  };
+  toWorker({ ...start, k: 'run', base: '', nojobs: true, pageroutes: false, switches: ['noscripts'] });
+  await until(() => out.some(m => m?.k === 'ready') || out.some(m => m?.ok === false), 'gets ready');
+  assert(!out.some(m => m?.ok === false), 'the battle thread starts: ' + out.find(m => m?.ok === false)?.error);
+  toWorker({ k: 'pace', speed: 4 });
+  await until(() => steps >= 10, 'steps');
+  const ours = () => [...minds].filter(a => a.player.id === 0);
+  assert.equal(ours().length, 1, 'the commander AI runs the pilot’s side');
+  const w = ours()[0].world,
+    me = ours()[0].player;
+  assert.equal(me.human, false, 'the pilot’s side is no longer human to the battle');
+  assert(w.pilots instanceof Pilots, 'the battle has the pilot rules');
+  const craft = craftChoices(w, me)[0]?.e;
+  assert(craft, 'a craft to fly');
+  toWorker({ k: 'cmd', cmd: { c: 'pilot', op: 'take', u: [craft.id] } });
+  const at = steps;
+  await until(() => steps >= at + 3, 'steps after the take');
+  assert(craft.direct && craft.direct.pilot === 0, 'a take from the page reaches the pilot rules');
+  const took = out.flatMap(m => (m?.k === 'step' ? m.events : [])).find(e => e[1] === 'pilotEvent' && e[2][0] === 'took');
+  assert(took && took[2][1] === 0 && took[2][2].$u === craft.id, 'and the page hears of it');
+  toWorker({ k: 'cmd', cmd: { c: 'pilot', op: 'fly', u: [craft.id], t: 0, m: fly(0.5, 1, 0) } });
+  toWorker({ k: 'cmd', cmd: { c: 'left' } });
+  const at2 = steps;
+  await until(() => steps >= at2 + 10, 'steps after the player left');
+  assert.equal(craft.direct?.turn, 0.5, 'a fly from the page steers the craft');
+  assert.equal(ours().length, 1, 'a player who leaves gets no second commander AI');
+  // the pilot rules step with the battle: a craft shot down is let go and the page is told
+  const foe = w.players.find(p => p.team !== me.team);
+  for (const u of craft.isSquad ? [...craft.fighters] : [craft]) w.kill(u, foe);
+  const at3 = steps;
+  await until(() => steps >= at3 + 3, 'steps after the craft went down');
+  assert.equal(w.pilots.by.size, 0, 'the battle thread lets go of a craft shot down');
+  assert(
+    out.flatMap(m => (m?.k === 'step' ? m.events : [])).some(e => e[1] === 'pilotEvent' && e[2][0] === 'down' && e[2][1] === 0),
+    'and tells the page'
+  );
+  acking = false;
+  SkirmishAI.prototype.update = update;
+}
 
 console.log(`space battlefront ok (${ship.name}, ${squadron.name}, target ${target.name})`);
