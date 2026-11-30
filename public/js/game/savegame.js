@@ -20,7 +20,8 @@ const r1 = v => Math.round(v * 10) / 10;
 // cannot be saved yet. The reason, or '' when it can.
 const SHOOTER_NO_SAVE =
   'Battlefront multiplayer battles cannot be saved yet: a save holds only your own soldier, not the other players.';
-export const shooterNoSave = g => (g && (g.shooterNet || g.setup?.shooterNet) ? SHOOTER_NO_SAVE : '');
+const PILOT_NO_SAVE = 'Space Battlefront battles cannot be saved yet: a save does not hold the craft you fly.';
+export const shooterNoSave = g => (g && (g.shooterNet || g.setup?.shooterNet) ? SHOOTER_NO_SAVE : g?.pilot ? PILOT_NO_SAVE : '');
 
 export async function snapshotNow(game, name = '') {
   if (game.tacticalCinematics?.on) game.tacticalCinematics.endMode();

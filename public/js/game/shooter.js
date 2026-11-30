@@ -36,7 +36,7 @@ import { moveAllowed, fireAllowed, guardClock } from './netguard.js';
 const DUMMY_TYPES = new WeakMap();
 // A soldier on foot: infantry, or anything that walks as infantry (droids some mods give only a Droid category).
 const soldier = u => !!u && (u.kind === 'INFANTRY' || (!!u.foot && !u.structure && !u.flies));
-const REACH = 1600,
+export const REACH = 1600,
   STRAY = 500,
   SENS = 0.0022,
   JUMP = 70,
@@ -177,7 +177,7 @@ const REACH = 1600,
   SIGHT_TTL = 0.4,
   SPREAD = { still: 0.005, walk: 0.016, run: 0.03, air: 0.04, crouch: 0.6, zoom: 0.5, bloom: 0.03, cool: 0.1, max: 0.02 };
 
-const PALETTES = {
+export const PALETTES = {
   normal: { enemy: '#ff5040', enemyRGB: '255,80,64', enemySoft: '#ff7a64', ally: '#5fb3ff', allyRGB: '95,179,255', allySoft: '#7cc7ff', friend: '#4fd06a', friendRGB: '70,235,110' },
   safe: { enemy: '#ff9f1a', enemyRGB: '255,159,26', enemySoft: '#ffb85c', ally: '#4aa8ff', allyRGB: '74,168,255', allySoft: '#8cc8ff', friend: '#5ad1ff', friendRGB: '90,209,255' }
 };
@@ -188,9 +188,9 @@ function usePalette(safe) {
   r.setProperty('--sh-ally-soft', PAL.allySoft);
   r.setProperty('--sh-enemy-soft', PAL.enemySoft);
 }
-const CFG_KEY = 'swr-shooter-settings',
+export const CFG_KEY = 'swr-shooter-settings',
   CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true, sky: true };
-function loadCfg() {
+export function loadCfg() {
   let got = {};
   try {
     got = JSON.parse(localStorage.getItem(CFG_KEY) || '{}') || {};
@@ -207,14 +207,14 @@ const TIPS = [
   'Bolts that pass close by suppress soldiers - keep the pressure on.',
   'Press the view key in a vehicle for the cockpit or gun view.'
 ];
-const PAD = { dead: 0.16, look: 2.8, adsLook: 0.5, assist: 0.45, cone: 0.07, trigger: 0.4 };
+export const PAD = { dead: 0.16, look: 2.8, adsLook: 0.5, assist: 0.45, cone: 0.07, trigger: 0.4 };
 
 const LOWER_BONES = /ROOT|PELVIS|HIP|THIGH|CALF|SHIN|FOOT|TOE|LEG/i;
 
 const RIDE_CAM = { tall: 1.6, back: 1.9, side: 0.32, lift: 1.12, eye: 1.04, ahead: 0.62, settle: 7 },
   SHOT_GAIN = { foot: 1.7, ride: 1.35 };
 
-const SHOOTER_CSS = `
+export const SHOOTER_CSS = `
 .sh-hit { position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; margin: -20px 0 0 -20px; opacity: 0; transition: opacity .18s ease-out; filter: drop-shadow(0 0 1px #000); }
 .sh-hit.pop { animation: sh-pop .14s ease-out; }
 .sh-hit.kill svg { transform: scale(1.2); }
