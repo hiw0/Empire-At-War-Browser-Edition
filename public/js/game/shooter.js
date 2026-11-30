@@ -1170,7 +1170,7 @@ export class Shooter {
     let n = 0;
     for (const q of [...this.crewed]) {
       const v = q.members[0];
-      if (!v || v.dead || q.crew.in || C.crewed.has(q) || q.side < 0 || n >= CONQUEST.crewMax) continue;
+      if (!v || v.dead || v.inside || q.crew.in || C.crewed.has(q) || q.side < 0 || n >= CONQUEST.crewMax) continue;
       C.crewed.add(q);
       const t = this.crewType(q.side);
       if (!t) continue;
@@ -4296,7 +4296,7 @@ export class Shooter {
       const needGun = C.in && C.guns && !C.gunner && !C.gunClaim && this.gunQ !== q && this.rideQ !== q;
       if (!needGun && (C.in || C.claim)) continue;
       const v = q.members[0];
-      if (!v || (!C.in && v.health < v.maxHealth * VEH.bail)) continue;
+      if (!v || v.inside || (!C.in && v.health < v.maxHealth * VEH.bail)) continue;
       const near = [];
       for (const s of w.squads) {
         const m = s.members[0];
@@ -4473,7 +4473,8 @@ export class Shooter {
       bd = Infinity;
     for (const q of this.crewed) {
       const v = q.members[0];
-      if (!v || q.crew.in || q.side !== this.me) continue;
+      // A reinforcement vehicle still inside its shuttle is hidden in the bay, not yet a ride.
+      if (!v || v.inside || q.crew.in || q.side !== this.me) continue;
       const d = Math.hypot(v.x - b.x, v.y - b.y) - v.hitRadius;
       if (d < 45 && d < bd) {
         bd = d;
@@ -5663,7 +5664,7 @@ export class Shooter {
       const q = c.vehicle,
         v = q.members[0],
         foot = this.classes().find(x => !x.hero && !x.heroSpawn && !x.vehicle);
-      if (!v || v.dead || q.side !== this.me || (q.crew.in && (foot || !this.botCrew(q)))) return;
+      if (!v || v.dead || v.inside || q.side !== this.me || (q.crew.in && (foot || !this.botCrew(q)))) return;
       if (this.tickets && this.tickets[this.me] <= 0) return;
       const bot = foot ? null : this.botCrew(q),
         u = await this.deployWait(() => this.rideBody(q, this.me, foot));
@@ -5820,7 +5821,7 @@ export class Shooter {
       const v = this.game.shooterNet?.byId.get(vid),
         q = v && v.squad,
         foot = this.classes(side).find(k => !k.hero && !k.heroSpawn && !k.vehicle && k.company.name === name) || this.classes(side).find(k => !k.hero && !k.heroSpawn && !k.vehicle);
-      if (!v || v.dead || !q || !this.crewed.has(q) || q.side !== side || (q.crew.in && (foot || !this.botCrew(q)))) return null;
+      if (!v || v.dead || v.inside || !q || !this.crewed.has(q) || q.side !== side || (q.crew.in && (foot || !this.botCrew(q)))) return null;
       if (!foot && !this.footless(side)) return null;
       if (this.tickets && this.tickets[side] <= 0) return null;
       const u = await this.guarded(() => this.rideBody(q, side, foot));
@@ -5877,7 +5878,7 @@ export class Shooter {
     const take = new Map();
     for (const q of this.crewed) {
       const v = q.members[0];
-      if (!v || v.dead || q.side < 0 || v.health < v.maxHealth * VEH.bail) continue;
+      if (!v || v.dead || v.inside || q.side < 0 || v.health < v.maxHealth * VEH.bail) continue;
       if (q.crew.in) {
         if (!take.has(q.side)) take.set(q.side, this.footless(q.side));
         if (!take.get(q.side) || !this.botCrew(q)) continue;
@@ -5924,7 +5925,7 @@ export class Shooter {
   remoteEnter(peer, v) {
     const u = this.remotes.get(peer),
       q = v && v.squad;
-    if (!u || u.dead || u.inside || !q || v.dead || !this.crewed.has(q) || q.crew.in || q.side !== u.side) return false;
+    if (!u || u.dead || u.inside || !q || v.dead || v.inside || !this.crewed.has(q) || q.crew.in || q.side !== u.side) return false;
     if (Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius > REMOTE.reach + 25) return false;
     this.board(u, q);
     q.noAI = true;
@@ -6753,7 +6754,7 @@ export class Shooter {
     const take = this.footless(this.me);
     for (const q of this.crewed) {
       const v = q.members[0];
-      if (!v || v.dead || q.side !== this.me || (q.crew.in && !(take && this.botCrew(q))) || q === this.rideQ || v.health < v.maxHealth * VEH.bail) continue;
+      if (!v || v.dead || v.inside || q.side !== this.me || (q.crew.in && !(take && this.botCrew(q))) || q === this.rideQ || v.health < v.maxHealth * VEH.bail) continue;
       out.push({ company: q.type, unit: v.type, cost: 0, vehicle: q });
     }
     return out;
@@ -8532,6 +8533,7 @@ export class Shooter {
     if (locked && !ride && !this.post && b) {
       for (const q of this.crewed) {
         const v = q.members[0];
+        if (v && v.inside) continue;
         if (v && !q.crew.in && q.side === this.me && Math.hypot(v.x - b.x, v.y - b.y) - v.hitRadius < 45) {
           hint = `${this.keyText('SHOOTER_ENTER')}: get in ${this.nameOf(v.type)}`;
           break;
