@@ -19,8 +19,9 @@ export const GUARD = {
 
 // Where the host lets a peer's unit be: the reported spot, or as far towards it as its speed allows since the last
 // report. The allowance builds up while he stands still, up to one burst, so jitter and a dodge pass untouched.
-export function moveAllowed(R, u, x, y, now) {
-  const top = Math.max(10, u.speed || 0) * (u.foot ? GUARD.foot : GUARD.car),
+// boost: speed buffs the host's copy has (never below 1: a slow the client has not heard of yet is no cheat).
+export function moveAllowed(R, u, x, y, now, boost = 1) {
+  const top = Math.max(10, u.speed || 0) * (u.foot ? GUARD.foot : GUARD.car) * Math.max(1, boost || 1),
     cap = top * GUARD.burst + GUARD.slack;
   let G = R.go;
   if (!G || now - G.at > GUARD.gap) G = R.go = { x: u.x, y: u.y, at: now, left: cap };

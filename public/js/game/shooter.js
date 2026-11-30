@@ -6162,7 +6162,8 @@ export class Shooter {
     const n = [m.x, m.y, m.z, m.h];
     if (!n.every(Number.isFinite)) return;
     const R = u.remote,
-      at = moveAllowed(R, u, m.x, m.y, this.world.time);
+      w = this.world,
+      at = moveAllowed(R, u, m.x, m.y, w.time, (u.mod ? u.mod.speed : 1) * (w.combatFactor ? w.combatFactor(u, MOD.SPEED) : 1));
     R.s.push({ t: this.world.time, x: at.x, y: at.y, z: m.z, h: m.h, r: Number.isFinite(m.r) ? m.r : 0, p: Number.isFinite(m.p) ? m.p : 0, kind: typeof m.a === 'string' ? m.a.slice(0, 40) : R.kind });
     if (R.s.length > REMOTE.keep) R.s.splice(0, R.s.length - REMOTE.keep);
   }
