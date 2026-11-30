@@ -26,6 +26,7 @@ import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
 import { thiefOut } from './landabilities.js';
+import { moveAllowed, fireAllowed } from './netguard.js';
 
 // Company spawners and other unselectable script objects, by type: never soldiers.
 const DUMMY_TYPES = new WeakMap();
@@ -91,7 +92,7 @@ const REACH = 1600,
   FP_MUZZLE_Y = -0.42,
   SOUND_FALLOFF = 2,
   DUMMY = { wait: 15 },
-  REMOTE = { delay: 0.1, keep: 10, fire: 0.04, reach: 45 },
+  REMOTE = { delay: 0.1, keep: 10, reach: 45 },
   IDLE_GUN = { firing: false, target: null },
   LAG = { reach: 60 },
   PLAYER_TAG = { reach: 2400, foeReach: 700, font: 15, edge: 40, showDist: 120 },
@@ -6104,11 +6105,13 @@ export class Shooter {
       nade = m.w === -2,
       shooter = this.remoteUnit(peer, m.u | 0);
     if (!shooter) return;
-    if (nade ? now < (R.nadeAt || 0) : now < (R.fireAt || 0)) return;
+    // A gunner works the guns; the main weapon is the driver's.
+    if (shooter !== u && !(shooter.remote?.car && shooter.remote.peer === peer) && !(m.w > 0)) return;
+    if (nade && now < (R.nadeAt || 0)) return;
     const W = nade ? (shooter === u ? this.nadeWeapon() : null) : m.w === 0 ? shooter.weapon : shooter.guns?.[m.w - 1];
     if (!W || ![m.x, m.y, m.z].every(Number.isFinite)) return;
     if (nade) R.nadeAt = now + 0.8;
-    else R.fireAt = now + REMOTE.fire;
+    else if (!fireAllowed(R, W, w.fireDelay(shooter), now)) return;
     const tu = m.t ? N.byId.get(m.t) : null,
       t = tu && !tu.dead ? tu : (R.spot ||= { x: 0, y: 0, z: 0, aimZ: 0, hitRadius: 0, kind: 'INFANTRY', dead: true, side: -1, mvx: 0, mvy: 0, mvz: 0, path: [], spot: true });
     if (t === R.spot) {
@@ -6141,8 +6144,9 @@ export class Shooter {
     if (!u) return;
     const n = [m.x, m.y, m.z, m.h];
     if (!n.every(Number.isFinite)) return;
-    const R = u.remote;
-    R.s.push({ t: this.world.time, x: m.x, y: m.y, z: m.z, h: m.h, r: Number.isFinite(m.r) ? m.r : 0, p: Number.isFinite(m.p) ? m.p : 0, kind: typeof m.a === 'string' ? m.a.slice(0, 40) : R.kind });
+    const R = u.remote,
+      at = moveAllowed(R, u, m.x, m.y, this.world.time);
+    R.s.push({ t: this.world.time, x: at.x, y: at.y, z: m.z, h: m.h, r: Number.isFinite(m.r) ? m.r : 0, p: Number.isFinite(m.p) ? m.p : 0, kind: typeof m.a === 'string' ? m.a.slice(0, 40) : R.kind });
     if (R.s.length > REMOTE.keep) R.s.splice(0, R.s.length - REMOTE.keep);
   }
 
