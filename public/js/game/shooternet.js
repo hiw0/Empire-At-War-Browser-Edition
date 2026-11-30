@@ -149,7 +149,8 @@ export class ShooterNet {
     else if (m.k === 'sh-ab') this.game.shooter?.remoteAbility(from, m);
     else if (m.k === 'sh-exit') this.game.shooter?.remoteExit(from);
     else if (m.k === 'sh-enter') {
-      const got = this.game.shooter?.remoteSeat(from);
+      const v = +m.id ? this.byId.get(+m.id) : null,
+        got = this.game.shooter?.remoteSeat(from, v ? { seat: String(m.seat || ''), v } : null);
       this.session.send(from, got ? { k: 'sh-in', r: m.r, ok: 1, seat: got.seat, id: this.idOf(got.id) } : { k: 'sh-in', r: m.r, ok: 0 });
     }
     else if (m.k === 'sh-deploy') this.deployFor(from, m);
@@ -304,9 +305,9 @@ export class ShooterNet {
     return this.players;
   }
 
-  requestEnter() {
+  requestEnter(want = null) {
     const r = (this.req = (this.req || 0) + 1);
-    this.session.send(0, { k: 'sh-enter', r });
+    this.session.send(0, { k: 'sh-enter', r, ...(want && want.id ? { seat: want.seat, id: want.id } : {}) });
     return new Promise(res => {
       this.wantIn = { r, res };
       setTimeout(() => {
@@ -316,6 +317,27 @@ export class ShooterNet {
         }
       }, SEND.wait * 1000);
     });
+  }
+
+  // Host: who sits in each vehicle a soldier may enter, [id, 1 driver | 2 gunner], for the client's Enter and its hint.
+  crewRec() {
+    const out = [];
+    for (const q of this.game.shooter?.crewed || []) {
+      const v = q.members[0];
+      if (!v || v.dead || !this.ids.has(v)) continue;
+      out.push([this.ids.get(v), (q.crew.in ? 1 : 0) | (q.crew.gunner ? 2 : 0)]);
+    }
+    return out;
+  }
+
+  // Client: those crews as Shooter.pickSeat reads them.
+  crewRows() {
+    const out = [];
+    for (const [id, f] of this.crews || []) {
+      const v = this.byId.get(+id);
+      if (v && !v.dead && v.squad) out.push({ q: v.squad, v, in: !!(f & 1), gunner: !!(f & 2) });
+    }
+    return out;
   }
 
   pointsRec() {
@@ -369,6 +391,13 @@ export class ShooterNet {
       this.hidSent = hk;
       this.hidAt = w.time + ROSTER.every;
       msg.h = hid;
+    }
+    const cw = this.crewRec(),
+      ck = cw.join();
+    if (ck !== this.crewSent || w.time >= (this.crewAt || 0)) {
+      this.crewSent = ck;
+      this.crewAt = w.time + ROSTER.every;
+      msg.cw = cw;
     }
     if (sh?.tickets) {
       msg.T = sh.tickets.slice();
@@ -569,6 +598,7 @@ export class ShooterNet {
     }
     for (const ev of m.e || []) this.event(ev, m.t);
     if (Array.isArray(m.h)) this.hidden(m.h);
+    if (Array.isArray(m.cw)) this.crews = m.cw.filter(Array.isArray);
     for (const [id, r, p] of Array.isArray(m.o) ? m.o : []) {
       const T = this.track.get(id);
       if (T) T.o = [r / 100, p / 100, m.t];

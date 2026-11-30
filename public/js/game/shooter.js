@@ -93,6 +93,7 @@ const REACH = 1600,
   SOUND_FALLOFF = 2,
   DUMMY = { wait: 15 },
   REMOTE = { delay: 0.1, keep: 10, reach: 45 },
+  SEAT = { reach: 45, post: 60, lag: 25 },
   IDLE_GUN = { firing: false, target: null },
   LAG = { reach: 60 },
   PLAYER_TAG = { reach: 2400, foeReach: 700, font: 15, edge: 40, showDist: 120 },
@@ -4486,36 +4487,46 @@ export class Shooter {
     return Math.hypot(v.x - b.x, v.y - b.y) - v.hitRadius < pad;
   }
 
+  // The seat Enter takes and its hint names: the nearest free driver's seat, then free guns, then a garrison.
+  // The host answers a peer's Enter here too, first trying the seat his client picked (want), with room for lag.
+  // A client has no crews of its own: it reads the ones the host sends (ShooterNet.crewRows).
+  pickSeat(u, side, want = null, pad = 0) {
+    const w = this.world,
+      rows = this.netClient ? this.game.shooterNet?.crewRows() || [] : [...this.crewed].map(q => ({ q, v: q.members[0], in: !!q.crew.in, gunner: !!q.crew.gunner })),
+      gap = v => Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius,
+      car = (seat, r, more) => !!r.v && !r.v.dead && r.q.side === side && gap(r.v) < SEAT.reach + more && (seat === 'drive' ? !r.in : seat === 'gun' && r.in && !r.gunner && !!r.v.guns?.length),
+      post = (h, more) => !h.dead && !!h.slots && h.side === side && gap(h) < SEAT.post + more && canGarrison(w, u.squad, h);
+    if (want && want.v) {
+      const r = want.seat === 'post' ? null : rows.find(r => r.v === want.v);
+      if (r ? car(want.seat, r, pad) : want.seat === 'post' && post(want.v, pad)) return { seat: want.seat, q: r ? r.q : want.v.squad, v: want.v };
+    }
+    let best = null;
+    for (const r of rows) if (car('drive', r, 0) && (!best || gap(r.v) < gap(best.v))) best = r;
+    if (best) return { seat: 'drive', q: best.q, v: best.v };
+    for (const r of rows) if (car('gun', r, 0)) return { seat: 'gun', q: r.q, v: r.v };
+    for (const h of w.units) if (post(h, 0)) return { seat: 'post', q: h.squad, v: h };
+    return null;
+  }
+
+  seatHint(P) {
+    return `${this.keyText('SHOOTER_ENTER')}: ${P.seat === 'drive' ? 'get in' : P.seat === 'gun' ? 'man the guns of' : 'go into'} ${this.nameOf(P.v.type)}`;
+  }
+
   enter() {
     const b = this.body,
       w = this.world;
     if (!b || b.inside) return;
     if (this.netClient) return this.netEnter();
-    let best = null,
-      bd = Infinity;
-    for (const q of this.crewed) {
-      const v = q.members[0];
-      if (!v || q.crew.in || q.side !== this.me) continue;
-      const d = Math.hypot(v.x - b.x, v.y - b.y) - v.hitRadius;
-      if (d < 45 && d < bd) {
-        bd = d;
-        best = q;
-      }
-    }
-    if (best) return this.drive(best);
-    for (const q of this.crewed) {
-      const v = q.members[0];
-      if (v && q.crew.in && q.side === this.me && v.guns && v.guns.length && !q.crew.gunner && this.near(v, 45)) return this.takeGun(q);
-    }
-    for (const h of w.units) {
-      if (h.dead || !h.slots || h.side !== this.me || !this.near(h, 60) || !canGarrison(w, b.squad, h)) continue;
-      if (!putInside(w, b.squad, h)) continue;
-      b.gunner = false;
-      this.post = h;
-      this.yaw = h.heading || this.yaw;
-      this.note(`${this.nameOf(h.type)}: fire from inside, ${this.keyText('SHOOTER_ENTER')} to get out`);
-      return;
-    }
+    const P = this.pickSeat(b, this.me);
+    if (!P) return;
+    if (P.seat === 'drive') return this.drive(P.q);
+    if (P.seat === 'gun') return this.takeGun(P.q);
+    const h = P.v;
+    if (!putInside(w, b.squad, h)) return;
+    b.gunner = false;
+    this.post = h;
+    this.yaw = h.heading || this.yaw;
+    this.note(`${this.nameOf(h.type)}: fire from inside, ${this.keyText('SHOOTER_ENTER')} to get out`);
   }
 
   keyText(id) {
@@ -5807,7 +5818,9 @@ export class Shooter {
       N = this.game.shooterNet;
     if (!N || this.entering) return;
     this.entering = true;
-    const got = await N.requestEnter();
+    // The host gets the seat our hint names; it takes another only if that one is gone by then.
+    const P = this.pickSeat(b, this.me),
+      got = await N.requestEnter(P ? { seat: P.seat, id: N.ids.get(P.v) || 0 } : null);
     this.entering = false;
     const t = got && got.unit;
     if (!got || !t || !this.body || this.body.dead || t.dead) {
@@ -5909,38 +5922,22 @@ export class Shooter {
     return out;
   }
 
-  remoteSeat(peer) {
+  remoteSeat(peer, want = null) {
     const w = this.world,
       u = this.remotes.get(peer);
     if (!u || u.dead || u.inside) return null;
-    const near = (v, pad) => Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius < pad;
-    let best = null,
-      bd = Infinity;
-    for (const q of this.crewed) {
-      const v = q.members[0];
-      if (!v || v.dead || q.crew.in || q.side !== u.side) continue;
-      const d = Math.hypot(v.x - u.x, v.y - u.y) - v.hitRadius;
-      if (d < REMOTE.reach && d < bd) {
-        bd = d;
-        best = q;
-      }
+    const P = this.pickSeat(u, u.side, want, SEAT.lag);
+    if (!P) return null;
+    if (P.seat === 'drive') return this.remoteEnter(peer, P.v) ? { seat: 'drive', id: P.v } : null;
+    if (P.seat === 'gun') {
+      this.seat(u, P.q);
+      u.remote.gun = P.q;
+      return { seat: 'gun', id: P.v };
     }
-    if (best && this.remoteEnter(peer, best.members[0])) return { seat: 'drive', id: best.members[0] };
-    for (const q of this.crewed) {
-      const v = q.members[0];
-      if (!v || v.dead || !q.crew.in || q.crew.gunner || q.side !== u.side || !v.guns || !v.guns.length || !near(v, REMOTE.reach)) continue;
-      this.seat(u, q);
-      u.remote.gun = q;
-      return { seat: 'gun', id: v };
-    }
-    for (const h of w.units) {
-      if (h.dead || !h.slots || h.side !== u.side || !near(h, REMOTE.reach + 15) || !canGarrison(w, u.squad, h)) continue;
-      if (!putInside(w, u.squad, h)) continue;
-      u.gunner = false;
-      u.remote.post = h;
-      return { seat: 'post', id: h };
-    }
-    return null;
+    if (!putInside(w, u.squad, P.v)) return null;
+    u.gunner = false;
+    u.remote.post = P.v;
+    return { seat: 'post', id: P.v };
   }
 
   remoteEnter(peer, v) {
@@ -8561,23 +8558,8 @@ export class Shooter {
     let hint = this.healing ? 'Healing' : '';
     if (this.post && !this.post.dead) hint = `${this.keyText('SHOOTER_ENTER')}: leave ${this.nameOf(this.post.type)}`;
     if (locked && !ride && !this.post && b) {
-      for (const q of this.crewed) {
-        const v = q.members[0];
-        if (v && !q.crew.in && q.side === this.me && Math.hypot(v.x - b.x, v.y - b.y) - v.hitRadius < 45) {
-          hint = `${this.keyText('SHOOTER_ENTER')}: get in ${this.nameOf(v.type)}`;
-          break;
-        }
-        if (v && q.crew.in && !q.crew.gunner && q.side === this.me && v.guns && v.guns.length && Math.hypot(v.x - b.x, v.y - b.y) - v.hitRadius < 45) {
-          hint = `${this.keyText('SHOOTER_ENTER')}: man the guns of ${this.nameOf(v.type)}`;
-          break;
-        }
-      }
-      if (!hint)
-        for (const h of this.world.units)
-          if (!h.dead && h.slots && h.side === this.me && this.near(h, 60) && canGarrison(this.world, b.squad, h)) {
-            hint = `${this.keyText('SHOOTER_ENTER')}: go into ${this.nameOf(h.type)}`;
-            break;
-          }
+      const P = this.pickSeat(b, this.me);
+      if (P && (P.seat !== 'post' || !hint)) hint = this.seatHint(P);
     }
     if (this.hint.textContent !== hint) this.hint.textContent = hint;
   }
