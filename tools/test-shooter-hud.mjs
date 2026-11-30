@@ -23,6 +23,7 @@ await loadGameData();
 const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter } = await import('../public/js/game/shooter.js');
 const { MatchHud } = await import('../public/js/game/shooterhud.js');
+const { ShooterNet } = await import('../public/js/game/shooternet.js');
 
 const trooper = db.type('Stormtrooper') || db.type('Imperial_Stormtrooper'),
   rebel = db.type('Rebel_Trooper') || trooper;
@@ -148,6 +149,11 @@ sh.sfx = sh.hitSound = () => {};
 sh.react = () => {};
 sh.wrecked = () => {};
 sh.nearMiss = sh.shotLanded = sh.flashAt = () => {};
+// A thrown saber cuts what it passes while still flying (land.js flyShot), outside shotEnds.
+world.flyShot = function (s) {
+  for (const o of s.cuts) this.hurt(o, 99, s.from, '', s.w.proj);
+  return true;
+};
 const STOP = new Error('hooked');
 Object.defineProperty(sh, 'state', {
   configurable: true,
@@ -162,6 +168,16 @@ assert.throws(
 delete sh.state;
 sh.state = 'alive';
 assert(sh.hooked, 'the world hooks are installed');
+// The host's ShooterNet wraps logKill for the kill feed it relays; whatever the hurt wrapper passes must get through.
+{
+  const net = Object.assign(Object.create(ShooterNet.prototype), {
+    world: { spawn() {}, onDeath: null, onShot: null },
+    game: { shooter: sh },
+    peers: new Map(),
+    events: []
+  });
+  net.hookHost();
+}
 
 // Bug 12: a grenade thrown just before the player dies still scores for the player when it lands.
 {
@@ -197,6 +213,18 @@ assert(sh.hooked, 'the world hooks are installed');
   assert(!botNade.own, 'a bot shot is not tagged');
   world.shotEnds(botNade, null);
   assert(other.dead && sh.kills === kills0 + 2, 'and its kill is not credited to the player');
+  // A thrown saber still cutting on its way back after the thrower died.
+  const cut = unit(rebel, 40, 1);
+  cut.health = 1;
+  const saber = { from: me, w: { proj: me.weapon.proj }, damage: 0, x: 40, y: 0, z: 0, cuts: [cut] };
+  me.dead = false;
+  sh.body = me;
+  world.onShot(saber);
+  me.dead = true;
+  sh.body = null;
+  world.flyShot(saber, 1 / 30);
+  assert(cut.dead && sh.kills === kills0 + 3, 'a saber cut in flight scores for the thrower');
+  assert.equal(sh.ledger.get('me').kills, 3);
   // The new body after respawn: an assist left from the old life still counts when the old life's rocket lands.
   me.dead = false;
   sh.body = me;
@@ -216,6 +244,33 @@ assert(sh.hooked, 'the world hooks are installed');
   world.shotEnds(rocket, target);
   assert(target.dead, 'the rocket killed');
   assert.deepEqual(credits, [[5, 'kill']], 'the peer who fired it gets the kill');
+  // The seat changes hands while the rocket flies: the peer fired, got out, and the player took the vehicle. One kill,
+  // the peer's; none for the player.
+  credits.length = 0;
+  const kills0 = sh.kills,
+    target2 = unit(rebel, 70, 1);
+  target2.health = 1;
+  car.remote = { peer: 5 };
+  const rocket2 = { ...rocket, own: undefined, peer: undefined, x: 70 };
+  world.onShot(rocket2);
+  car.remote = null;
+  sh.rideQ = car.squad;
+  world.shotEnds(rocket2, target2);
+  assert(target2.dead && sh.kills === kills0, 'the player who climbed in later is not credited');
+  assert.deepEqual(credits, [[5, 'kill']], 'the peer is, once');
+  // And the other way round: the player fired, got out, and a peer climbed in.
+  credits.length = 0;
+  const target3 = unit(rebel, 80, 1);
+  target3.health = 1;
+  const rocket3 = { ...rocket, own: undefined, peer: undefined, x: 80 };
+  world.onShot(rocket3);
+  assert(rocket3.own, 'fired from the player’s seat');
+  sh.rideQ = null;
+  car.remote = { peer: 6 };
+  world.shotEnds(rocket3, target3);
+  assert(target3.dead && sh.kills === kills0 + 1, 'the player gets the kill');
+  assert.deepEqual(credits, [], 'and the peer now in the seat does not');
+  car.remote = null;
   sh.game.shooterNet = null;
 }
 
@@ -247,12 +302,12 @@ assert(sh.hooked, 'the world hooks are installed');
     waves: { inRoom: () => false }
   });
   sh.input();
-  const key = (code, target = canvas) => {
+  const key = (code, target = canvas, repeat = false) => {
     const e = {
       type: 'keydown',
       code,
       target,
-      repeat: false,
+      repeat,
       stopped: false,
       stopImmediatePropagation() {
         this.stopped = true;
@@ -272,6 +327,12 @@ assert(sh.hooked, 'the world hooks are installed');
   sh.openSettings();
   e = key('KeyO', { tagName: 'INPUT' });
   assert(sh.setEl.style.display === 'none' && e.stopped, 'O closes the settings from a focused slider');
+  // Holding O: the first press opens it, the key's auto-repeat does not shut it again.
+  key('KeyO');
+  assert.equal(sh.setEl.style.display, 'flex', 'O opens the settings');
+  e = key('KeyO', canvas, true);
+  assert.equal(sh.setEl.style.display, 'flex', 'a held O does not close them again');
+  sh.closeSettings();
   // Any other key stays with the overlay.
   sh.openSettings();
   e = key('KeyW');
@@ -429,6 +490,13 @@ assert(sh.hooked, 'the world hooks are installed');
   );
   assert.equal(tk[1].kids[0].kids[1].textContent, 'LAST STAND');
   assert.equal(tk[0].kids[1].kids[0].style.width, '15.0%');
+  // A ticket spent changes the row in place, so the bar's width slides and the blink keeps its beat.
+  const fill0 = tk[0].kids[1].kids[0];
+  sh.tickets[0] = 14;
+  sh.flow.tickets();
+  assert(sh.ticketEl.kids[0] === tk[0] && tk[0].kids[1].kids[0] === fill0, 'the same row and bar, not new ones');
+  assert.equal(fill0.style.width, '14.0%');
+  assert.equal(tk[0].kids[0].kids[1].textContent, '14');
   sh.tickets[0] = 0;
   sh.flow.tickets();
   assert.deepEqual(banners, ['LAST STAND'], 'our own last stand gets the banner');
@@ -499,6 +567,35 @@ assert(sh.hooked, 'the world hooks are installed');
   dots.length = 0;
   sh.drawRadar(at);
   assert.equal(dots.filter(d => d[0] === '#ff5040').length, 3, 'a shot puts the shooter on the radar');
+
+  // Fog off: an enemy building shows wherever it is, like the open map; cloaked ones still do not.
+  const base = unit(rebel, 4000, 1);
+  base.structure = true;
+  base.y = 3000;
+  assert(F.shows(base), 'an enemy building shows with the fog off');
+  base.cloaked = true;
+  assert(!F.shows(base), 'unless it is cloaked');
+  base.cloaked = false;
+  // Fog on: the game's own answer for the player's side stands (reveals, pings, buildings once seen, the linger),
+  // whatever the circles say; a recent shot still puts a unit on the radar.
+  world.viewSide = 0;
+  far.x = 3000;
+  far.seen = true;
+  nearMe.seen = false;
+  base.seen = true;
+  world.time += SPOT.every;
+  assert(F.shows(far), 'an enemy the fog shows (a reveal) shows, though no one is near');
+  assert(!F.shows(nearMe), 'one the fog hides does not, though it is close');
+  assert(F.shows(base), 'a building seen once stays');
+  base.seen = false;
+  assert(!F.shows(base), 'a building never seen is not shown');
+  far.cloaked = true;
+  assert(!F.shows(far), 'cloaked is never shown');
+  far.cloaked = false;
+  loud.seen = false;
+  world.onShot({ from: loud, w: { proj: loud.weapon.proj }, damage: 0, x: 0, y: 0, z: 0 });
+  assert(F.shows(loud), 'a shot in the fog still shows the shooter');
+  world.viewSide = undefined;
   world.points = [];
 }
 
@@ -581,6 +678,6 @@ assert(sh.hooked, 'the world hooks are installed');
 }
 
 console.log(
-  'PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed, ticket starts per side, drain and last stand, radar spotting and cloaks, edge-pinned posts under attack, tips under the capture panel'
+  'PASS: shooter hud - owner-tagged grenades, rockets and thrown sabers through seat changes and the host relay, settings keys and pad, aim look speed, ticket starts per side, drain and last stand, radar spotting with and without fog and cloaks, edge-pinned posts under attack, tips under the capture panel'
 );
 process.exit(0);

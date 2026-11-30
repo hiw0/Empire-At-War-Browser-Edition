@@ -817,8 +817,8 @@ export class Shooter {
     const u = s.from;
     // Whose shot it is is settled now: a grenade or rocket still in the air when the player dies, respawns or a peer
     // leaves his vehicle still scores for them (the hurt wrapper reads shotNow).
-    if (u && this.mine(u)) s.own = true;
-    if (u?.remote) s.peer = u.remote.peer;
+    s.own = !!u && this.mine(u);
+    s.peer = u?.remote ? u.remote.peer : null;
     this.flow?.heard(s);
     // Rapid fire trades damage for rate on the gun's own bolts only, so grenades, abilities and auras are untouched.
     if (u && u.rapid && s.w === u.weapon) {
@@ -4090,16 +4090,19 @@ export class Shooter {
         if (cap) cap(pt, was);
         this.captured(pt, was);
       };
-      const ends = w.shotEnds;
-      w.shotEnds = (s, hit) => {
+      // Damage a shot deals while it flies or lands is tagged with that shot, so the hurt wrapper can credit whoever
+      // fired it. flyShot covers a thrown saber's stun cuts in flight, shotEnds a blast or hit on landing.
+      const tag = f => (s, a) => {
         const was = this.shotNow;
         this.shotNow = s;
         try {
-          return ends.call(w, s, hit);
+          return f.call(w, s, a);
         } finally {
           this.shotNow = was;
         }
       };
+      w.shotEnds = tag(w.shotEnds);
+      w.flyShot = tag(w.flyShot);
       const hurt = w.hurt;
       w.hurt = (u, amount, from, how, shot) => {
         // hitScale flags the unit a head hit is about to land on; only this one call may use it.
@@ -4110,11 +4113,13 @@ export class Shooter {
           if (!u.dead && from) this.react(u, from.inside && from.inside.x !== undefined && !from.gunner ? from.inside : from);
         }
         // by: who dealt it for scoring and feedback; most Force abilities pass no source, castAs knows the caster.
-        // A shot landing now was tagged with its owner when fired (shotFired).
+        // A shot landing now was tagged with its owner when fired (shotFired), and that tag wins over whoever sits in
+        // the vehicle now: a rocket fired before a seat changes hands is credited once, to the one who fired it. A shot
+        // made without onShot has no tag and goes by the shooter as he is now.
         const by = from || this.castBy,
-          S = this.shotNow && this.shotNow.from === from ? this.shotNow : null,
-          own = !!by && (this.mine(by) || !!S?.own),
-          peer = by?.remote ? by.remote.peer : S?.peer ?? null,
+          S = this.shotNow && this.shotNow.from === from && this.shotNow.own !== undefined ? this.shotNow : null,
+          own = S ? !!S.own : !!by && this.mine(by),
+          peer = S ? S.peer ?? null : by?.remote ? by.remote.peer : null,
           hp0 = u.health,
           sh0 = u.shield || 0,
           foe = amount > 0 && own && u.side >= 0 && !w.ally(u.side, this.me),
@@ -6491,8 +6496,6 @@ export class Shooter {
     P.zoom = this.zoom;
   }
 
-  // The player's own pitch input. Pulling down while recoil is still owed pays that much of it,
-  // so the recovery only returns what the player has not already compensated and never overshoots.
   // Aiming down sights. A lightsaber guard (aim on a melee hero) is no aim: full look speed and no focus blur.
   aiming() {
     return this.zoom && !(this.melee && !this.seatOf());
@@ -6504,6 +6507,8 @@ export class Shooter {
     return (pad ? PAD.adsLook : ADS_LOOK) * (this.role === 'scout' && !this.seatOf() ? SCOPE.sens / ADS_LOOK : 1) * this.cfg.ads;
   }
 
+  // The player's own pitch input. Pulling down while recoil is still owed pays that much of it,
+  // so the recovery only returns what the player has not already compensated and never overshoots.
   lookPitch(dp) {
     const p0 = this.pitch;
     this.pitch = Math.max(-1.4, Math.min(1.35, p0 + dp));
@@ -7372,7 +7377,7 @@ export class Shooter {
       // The settings overlay takes the keyboard first, even from a focused slider: Escape or the settings key closes
       // it, and no key reaches the game menu or the soldier underneath.
       if (this.settingsOpen() && !this.game.menus?.open) {
-        if (e.code === 'Escape' || pressed(e, 'SHOOTER_SETTINGS')) {
+        if (e.code === 'Escape' || (!e.repeat && pressed(e, 'SHOOTER_SETTINGS'))) {
           e.preventDefault();
           this.closeSettings();
         }
@@ -8566,9 +8571,10 @@ export class Shooter {
       this.drawMap(this.bigCv);
     }
     this.drawCapture(u);
+    // The radar turns with the view, so it redraws every frame; the open scoreboard (a JSON compare) ten times a second.
+    this.drawRadar(u);
     if (now >= this.radarAt) {
       this.radarAt = now + 100;
-      this.drawRadar(u);
       if (this.scoreEl.style.display === 'block') this.drawBoard();
     }
     const locked = document.pointerLockElement === this.canvas();

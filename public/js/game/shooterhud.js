@@ -65,6 +65,7 @@ export class MatchHud {
     this.sh = sh;
     this.pal = pal;
     this.key = '';
+    this.rows = [];
     this.stand = new Set();
     this.loud = new WeakMap();
     this.seen = new WeakSet();
@@ -87,7 +88,12 @@ export class MatchHud {
     if (u.side < 0 || w.ally(u.side, sh.me)) return true;
     if (u.cloaked) return false;
     if (w.time - (this.loud.get(u) ?? -Infinity) < SPOT.loud) return true;
+    // With fog on the game has already worked out what the side sees (reveals, pings, structures once seen, the
+    // linger), so the radar shows what the world draws.
+    if (w.viewSide !== undefined && w.ally(w.viewSide, sh.me)) return u.seen !== false;
     if (u.seen === false) return false;
+    // Fog off: buildings never move and the map is open, so they always show; units only when someone sees them.
+    if (u.structure) return true;
     if (w.time >= this.lookAt || w.time < this.lookAt - SPOT.every * 2) this.look();
     return this.seen.has(u);
   }
@@ -151,29 +157,42 @@ export class MatchHud {
         sh.announce('No reinforcements left - every soldier in the field counts', 'bad');
       } else sh.announce(`${r.label} has no reinforcements left - finish them`, 'good');
     }
-    const key = rows.map(r => `${r.mine ? 1 : 0}${r.label}:${r.t}:${Math.round(r.frac * 240)}:${+r.low}${+r.drain}${+r.stand}`).join('|');
-    if (this.key === key) return;
-    this.key = key;
-    el.replaceChildren(
-      ...rows.map(r => {
+    // Rows are built once per team list and then changed in place, so the bars slide and the blinks keep their beat.
+    const key = rows.map(r => `${r.mine ? 1 : 0}${r.label}`).join('|');
+    if (this.key !== key || this.el !== el) {
+      this.key = key;
+      this.el = el;
+      this.rows = rows.map(() => {
         const sp = document.createElement('span'),
           top = document.createElement('div'),
           b = document.createElement('b'),
           em = document.createElement('em'),
           bar = document.createElement('div'),
           fill = document.createElement('i');
-        sp.className = 'sh-tk' + (r.mine ? ' mine' : '') + (r.low ? ' low' : '') + (r.drain ? ' drain' : '') + (r.stand ? ' stand' : '');
-        sp.title = r.drain ? 'Losing a ticket every few seconds: the other side holds most of the posts' : '';
         top.className = 'sh-tk-r';
-        b.textContent = r.stand ? 'LAST STAND' : String(r.t);
-        top.append(r.label, b, em);
         bar.className = 'sh-tk-bar';
-        fill.style.width = `${(r.frac * 100).toFixed(1)}%`;
         bar.appendChild(fill);
         sp.append(top, bar);
-        return sp;
-      })
-    );
+        return { sp, top, b, em, fill, label: null, cls: null, text: null, width: null };
+      });
+      el.replaceChildren(...this.rows.map(e => e.sp));
+    }
+    rows.forEach((r, i) => {
+      const e = this.rows[i],
+        cls = 'sh-tk' + (r.mine ? ' mine' : '') + (r.low ? ' low' : '') + (r.drain ? ' drain' : '') + (r.stand ? ' stand' : ''),
+        text = r.stand ? 'LAST STAND' : String(r.t),
+        width = `${(r.frac * 100).toFixed(1)}%`;
+      if (e.label !== r.label) {
+        e.label = r.label;
+        e.top.replaceChildren(r.label, e.b, e.em);
+      }
+      if (e.cls !== cls) {
+        e.sp.className = e.cls = cls;
+        e.sp.title = r.drain ? 'Losing a ticket every few seconds: the other side holds most of the posts' : '';
+      }
+      if (e.text !== text) e.b.textContent = e.text = text;
+      if (e.width !== width) e.fill.style.width = e.width = width;
+    });
   }
 
   // Command post markers. On screen: the post's letter, a capture ring and the distance. Off screen or behind: pinned

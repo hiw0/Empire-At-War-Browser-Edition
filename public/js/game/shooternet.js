@@ -121,8 +121,8 @@ export class ShooterNet {
     const sh = this.game.shooter;
     if (sh) {
       const log = sh.logKill.bind(sh);
-      sh.logKill = (killer, victim) => {
-        log(killer, victim);
+      sh.logKill = (killer, victim, ...rest) => {
+        log(killer, victim, ...rest);
         if (this.peers.size && victim) this.events.push(['kf', killer && killer.x !== undefined ? this.idOf(killer) : 0, this.idOf(victim)]);
       };
     }
