@@ -7,6 +7,8 @@ import { pressed, keysOf, keyName } from './keybinds.js';
 // on the big map. The order is pinned on the team (T.pin) and Shooter.directSide leaves the team alone until it is
 // done (the post is taken), cancelled, or given up as out of reach. The host runs every squad; a client sends its
 // orders to the host and gets its squad back to draw.
+// Also here: teams a side sends at a strongly held post gather at a rally spot out of the defenders' reach and go in
+// together, instead of walking into the post one team at a time.
 export const ORDERS = {
   reach: 900, // the nearest fireteam this close becomes the player's squad
   keep: 1500, // the squad is kept while its lead is this close; farther, a nearer free team takes over
@@ -19,6 +21,15 @@ export const ORDERS = {
   gap: 0.25, // seconds between a peer's orders
   tags: 900 // squadmate marks are drawn this close
 };
+export const GATHER = {
+  threat: 3, // foes at a post that make it strongly held
+  odds: 1.25, // attackers gathered per foe at the post to go in at once
+  wait: 20, // seconds the first team at the rally waits for the rest
+  dist: 480, // the rally spot lies this far from the post, out of its guard reach (TEAM.guard 350)
+  near: 120, // a team whose lead is this close to the rally has gathered
+  keep: 10, // seconds an assault is remembered with no team on it
+  broke: 0.5 // a wave that went in a wait ago with fewer men than this per foe left near the post has broken
+};
 const KINDS = ['follow', 'hold', 'point', 'free'],
   GOLD = '#ffd76a',
   _v = new THREE.Vector3();
@@ -27,6 +38,7 @@ export class SquadOrders {
   constructor(sh) {
     this.sh = sh;
     this.own = new Map(); // who leads ('me' for the local player, else the peer) -> team
+    this.assaults = new Map(); // side -> Map(post -> { rally, at, first, seen, go: when the teams went in, or 0 })
     this.sent = new Map();
     this.view = null; // a client's squad, as the host last sent it
     this.picking = false;
@@ -230,6 +242,10 @@ export class SquadOrders {
       }
       return P.spot;
     }
+    if (T.role === 'attack' && T.post) {
+      const R = this.assaults.get(T.side)?.get(T.post);
+      if (R && !R.go) return R.rally;
+    }
     return undefined;
   }
 
@@ -240,6 +256,61 @@ export class SquadOrders {
       const A = asks.find(a => a.p === T.post && a.role === T.role);
       if (A && A.want > 0) A.want--;
     }
+  }
+
+  // --- gathering before an assault -------------------------------------------------------------------
+
+  // After the director's round: teams sent at a strongly held post wait at a rally spot out of its reach until enough
+  // of them are there to outnumber the defenders, or the first one there has waited long enough, then all go in.
+  // An assault that has broken (too few attackers left at the post) gathers again rather than feeding teams in.
+  gather(side, asks) {
+    const sh = this.sh,
+      now = sh.world.time;
+    let M = this.assaults.get(side);
+    if (!M) this.assaults.set(side, (M = new Map()));
+    for (const A of asks) {
+      if (A.role !== 'attack') continue;
+      const on = sh.teams.filter(T => T.side === side && !T.pin && T.role === 'attack' && T.post === A.p && T.lead && !T.lead.dead);
+      let R = M.get(A.p);
+      if (!on.length) {
+        if (R && now - R.seen > GATHER.keep) M.delete(A.p);
+        continue;
+      }
+      if (R) R.seen = now;
+      else if ((A.threat || 0) >= GATHER.threat) M.set(A.p, (R = { rally: this.rallyFor(A.p, on), at: now, first: 0, seen: now, go: 0 }));
+      if (!R) continue;
+      const men = T => T.mates.filter(m => !m.dead).length;
+      if (R.go) {
+        if (now - R.go < GATHER.wait) continue;
+        let close = 0;
+        for (const T of on) if (Math.hypot(T.lead.x - A.p.x, T.lead.y - A.p.y) < GATHER.dist * 0.75) close += men(T);
+        if (close >= (A.threat || 0) * GATHER.broke) continue;
+        Object.assign(R, { rally: this.rallyFor(A.p, on), first: 0, go: 0 });
+      }
+      let n = 0;
+      for (const T of on) if (Math.hypot(T.lead.x - R.rally.x, T.lead.y - R.rally.y) <= GATHER.near) n += men(T);
+      if (n && !R.first) R.first = now;
+      // go holds the time the teams went in
+      if ((A.threat || 0) < GATHER.threat || n >= A.threat * GATHER.odds || (R.first && now - R.first >= GATHER.wait)) R.go = now || 1e-6;
+    }
+    // a post that was taken (or locked) is no longer an attack
+    for (const p of [...M.keys()]) if (!asks.some(A => A.p === p && A.role === 'attack')) M.delete(p);
+  }
+
+  // out of the post's reach, on the side the teams come from
+  rallyFor(p, teams) {
+    const w = this.sh.world;
+    let cx = 0,
+      cy = 0;
+    for (const T of teams) {
+      cx += T.lead.x / teams.length;
+      cy += T.lead.y / teams.length;
+    }
+    const d = Math.hypot(cx - p.x, cy - p.y) || 1,
+      x = p.x + ((cx - p.x) / d) * GATHER.dist,
+      y = p.y + ((cy - p.y) / d) * GATHER.dist,
+      L = teams[0].lead;
+    return w.nearestOpen(x, y, (L.need & ~3) | 1) || { x, y };
   }
 
   // --- net ---------------------------------------------------------------------------------------------

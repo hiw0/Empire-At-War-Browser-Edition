@@ -2189,7 +2189,7 @@ export class Shooter {
       } else {
         // the more foes guard a point for the side's own bots, the lower it ranks, so teams try a softer one first
         const odds = Math.min(1, threat / Math.max(1, strength));
-        asks.push({ p, role: 'attack', want, score: value - fromBase(p) / 1500 - odds * OBJECTIVE.threat });
+        asks.push({ p, role: 'attack', want, threat, score: value - fromBase(p) / 1500 - odds * OBJECTIVE.threat });
       }
     }
     asks.sort((a, b) => b.score - a.score);
@@ -2257,6 +2257,7 @@ export class Shooter {
         else this.task(T, 'push', null, null);
       }
     }
+    this.orders?.gather(side, asks);
   }
 
   // The nearest armour the team can shoot and walk to. Prey it gave up on, or found no way to, is left alone for a

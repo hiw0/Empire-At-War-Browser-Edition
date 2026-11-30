@@ -22,7 +22,7 @@ const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
 const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter } = await import('../public/js/game/shooter.js');
-const { SquadOrders, ORDERS } = await import('../public/js/game/squadorders.js');
+const { SquadOrders, ORDERS, GATHER } = await import('../public/js/game/squadorders.js');
 const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
 
 const trooper = db.type('Imperial_Stormtrooper') || db.type('Stormtrooper');
@@ -432,7 +432,91 @@ assert(
 sh.game.shooterNet = null;
 sh.game.players = [{}, { human: true }, {}];
 
+// --- gathering before an assault on a strongly held post ------------------------------------------------
+reset();
+sh.body = null;
+const P = { x: 0, y: 0, radius: 100, side: 0, taker: -1, reinforce: true };
+world.points.push(P);
+for (let i = 0; i < 6; i++) unit(-20 + i * 8, 10, 0);
+const A1 = team(1500, 0),
+  A2 = team(1500, 400);
+sh.directSide(1);
+assert.equal(A1.post, P);
+assert.equal(A2.post, P, 'two teams are sent at a post six foes hold');
+const R = sh.orders.assaults.get(1).get(P);
+assert(R && !R.go, 'a strongly held post is gathered for');
+const rally = sh.goalOf(A1);
+assert(Math.abs(Math.hypot(rally.x, rally.y) - GATHER.dist) < 1, 'the teams meet out of its reach');
+assert(rally.x > 0, 'on the side they come from');
+assert.deepEqual(sh.goalOf(A2), rally, 'both at one rally spot');
+moveTeam(A1, rally.x, rally.y);
+world.time += 2;
+sh.directSide(1);
+assert(!R.go, 'the first team there waits for the second');
+world.time += 5;
+moveTeam(A2, rally.x, rally.y + 20);
+sh.directSide(1);
+assert(R.go, 'with both there they outnumber the defenders and go in');
+const inPost = sh.goalOf(A1);
+assert(Math.hypot(inPost.x, inPost.y) <= 100, 'now for the post itself');
+moveTeam(A1, 60, 0);
+moveTeam(A2, 60, 30);
+world.time += GATHER.wait + 1;
+sh.directSide(1);
+assert(R.go, 'a wave fighting at the post in strength keeps going');
+// the wave is cut down: one man of the first team is left at the post, the second team is still on its way
+A1.mates.slice(1).forEach(m => (m.dead = true));
+A2.mates.forEach(m => (m.dead = true));
+const A3 = team(1500, -300);
+world.time += 2;
+sh.directSide(1);
+assert.equal(A3.post, P);
+assert(!R.go, 'a broken assault gathers again');
+assert(Math.hypot(sh.goalOf(A3).x, sh.goalOf(A3).y) > 300, 'so the next team waits out of reach instead of walking in alone');
+// a lone team waits only so long
+reset();
+const Q = { x: 0, y: 0, radius: 100, side: 0, taker: -1, reinforce: true };
+world.points.push(Q);
+for (let i = 0; i < 3; i++) unit(i * 8, 10, 0);
+const lone = team(1500, 0, 2);
+sh.directSide(1);
+const R2 = sh.orders.assaults.get(1).get(Q);
+assert(R2 && !R2.go);
+moveTeam(lone, sh.goalOf(lone).x, sh.goalOf(lone).y);
+sh.directSide(1);
+assert(!R2.go, 'two men do not go at three foes at once');
+world.time += GATHER.wait + 1;
+sh.directSide(1);
+assert(R2.go, 'but after waiting a while they go anyway');
+// a lightly held post is walked into straight away
+reset();
+const E = { x: 0, y: 0, radius: 100, side: 0, taker: -1, reinforce: true };
+world.points.push(E);
+unit(0, 10, 0);
+const T3 = team(1500, 0);
+sh.directSide(1);
+assert.equal(T3.post, E);
+assert(!sh.orders.assaults.get(1)?.get(E), 'one foe is no reason to gather');
+assert(Math.hypot(sh.goalOf(T3).x, sh.goalOf(T3).y) <= 100, 'the team heads straight for the post');
+// a player's squad told to take the post does not wait for anyone
+reset();
+const H2 = { x: 0, y: 0, radius: 100, side: 0, taker: -1, reinforce: true };
+world.points.push(H2);
+for (let i = 0; i < 6; i++) unit(i * 8, 10, 0);
+sh.body = unit(1400, 0, 1);
+const mineT = team(1500, 0),
+  botT = team(1500, 300);
+sh.orders.give('point', H2);
+sh.directSide(1);
+assert.equal(botT.post, H2);
+assert.notDeepEqual(sh.goalOf(botT), sh.goalOf(mineT));
+assert(Math.hypot(sh.goalOf(mineT).x, sh.goalOf(mineT).y) <= 100, 'the ordered squad goes straight in');
+// the record is dropped once the post is taken
+H2.side = 1;
+sh.directSide(1);
+assert(!sh.orders.assaults.get(1).get(H2), 'a taken post is no longer gathered for');
+
 console.log(
-  'PASS: shooter squad - order keys, nearest squad, follow / hold / take / guard / release, director leaves pinned squads, done and give-up, spawn squad, peer orders and sync, client view and map pick'
+  'PASS: shooter squad - order keys, nearest squad, follow / hold / take / guard / release, director leaves pinned squads, done and give-up, spawn squad, peer orders and sync, client view and map pick, gather before strong assaults'
 );
 process.exit(0);
