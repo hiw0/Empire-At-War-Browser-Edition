@@ -382,6 +382,8 @@ export class ShooterNet {
     const shot = w.onShot;
     w.onShot = s => {
       if (shot) shot(s);
+      // A shot the host already fired, replayed here: sending it back would fire it twice.
+      if (this.replaying) return;
       const sh = this.game.shooter,
         b = sh?.body,
         f = s.from,
@@ -634,7 +636,8 @@ export class ShooterNet {
     } else if (ev[0] === 'sh') {
       const u = this.byId.get(ev[1]),
         sh = this.game.shooter;
-      if (!u || u.dead || u === sh?.body || (sh?.rideQ && u.squad === sh.rideQ)) return;
+      // Our own soldier and ride, and the guns we man, already fired here.
+      if (!u || u.dead || u === sh?.body || (sh?.rideQ && u.squad === sh.rideQ) || (sh?.gunQ && u.squad === sh.gunQ && ev[2] > 0)) return;
       const W = ev[2] === 0 ? u.weapon : ev[2] === -2 ? sh?.nadeWeapon() : u.guns?.[ev[2] - 1];
       if (!W) return;
       const tu = ev[3] ? this.byId.get(ev[3]) : null,
@@ -658,7 +661,13 @@ export class ShooterNet {
           this.later[k++] = f;
           continue;
         }
-        if (!f.u.dead && !f.u.gone && (!f.t.dead || f.t.spot)) w.fire(f.u, f.t, f.W);
+        if (f.u.dead || f.u.gone || (f.t.dead && !f.t.spot)) continue;
+        this.replaying = true;
+        try {
+          w.fire(f.u, f.t, f.W);
+        } finally {
+          this.replaying = false;
+        }
       }
       this.later.length = k;
     }
