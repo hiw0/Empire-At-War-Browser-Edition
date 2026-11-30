@@ -1,6 +1,9 @@
 // Space Battlefront, milestone 1 ("fly any ship"): who may fly, what can be flown, the pilot command on the battle
 // thread, the page's mouse-aim mapping through the mirror, wingman hand-off, the takeover AI, unit scripts and autofire
 // leaving the flown craft alone, an unchanged battle with the mode off, and the battle thread's own hooks.
+// Milestone 2 ("feels like a starfighter"): the classic command keeps milestone 1's battle, the sim intents (goal and
+// height band, heading goal under input delay, turrets on their own, loops, boost, subsystems), the page's lock and
+// cycle, barrel roll, flight schemes and settings, and the target key's slot.
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
@@ -36,9 +39,10 @@ const { stateHash } = await import('../public/js/game/netgame.js');
 const { SkirmishAI } = await import('../public/js/game/ai.js');
 const { aiUseAbilities } = await import('../public/js/game/abilities.js');
 const { loadSpaceBrain } = await import('../public/js/game/spacebrain.js');
-const { Pilots, craftChoices, craftKind, pilotWanted } = await import('../public/js/game/spacepilotrules.js');
+const { Pilots, craftChoices, craftKind, pilotWanted, PILOT } = await import('../public/js/game/spacepilotrules.js');
 const P = await import('../public/js/game/spacepilot.js');
-const { ACTIONS } = await import('../public/js/game/keybinds.js');
+const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
+const { CFG_KEY } = await import('../public/js/game/shooter.js');
 
 const TICK = 1 / 30;
 const nothing = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => 0 : nothing), apply: () => undefined });
@@ -97,12 +101,16 @@ const ship = pickType('Tartan_Patrol_Cruiser', 'EMPIRE'),
   squadron = [...db.types.values()].find(t => S.isSquadronType(t) && of('EMPIRE')(t) && t.num('Build_Cost_Credits', 0) > 0),
   station = db.type('Skirmish_Empire_Star_Base_1'),
   // a ship with an ability the sim's autofire loop uses (a tractor beam)
-  autoShip = ['Star_Destroyer', 'Generic_Star_Destroyer'].map(n => db.type(n)).find(Boolean);
+  autoShip = ['Star_Destroyer', 'Generic_Star_Destroyer'].map(n => db.type(n)).find(Boolean),
+  // a frigate whose turrets defend it while its pilot looks elsewhere (milestone 2)
+  frigate = ['Acclamator_Assault_Ship', 'Victory_Destroyer'].map(n => db.type(n)).find(Boolean) || ship,
+  // a Rebel ship with subsystems to single out
+  capital = ['Nebulon_B_Frigate', 'Calamari_Cruiser'].map(n => db.type(n)).find(Boolean);
 assert(ship && squadron && target && station, 'an Empire ship, squadron and station and a Rebel ship');
 
 const names = new Set(),
   seen = new Set();
-for (const t of [ship, squadron, target, station, autoShip].filter(Boolean)) S.modelsForType(t, null, names, seen);
+for (const t of [ship, squadron, target, station, autoShip, frigate, capital].filter(Boolean)) S.modelsForType(t, null, names, seen);
 await preloadModels([...names].filter(Boolean));
 
 function build(events, extra = null) {
@@ -328,9 +336,11 @@ const aimAt = (C, x, y, z) => {
 };
 const life = u => u.health + (u.shield || 0) + (u.hardpoints || []).reduce((s, hp) => s + (hp.health || 0), 0);
 
-// 6. Fire only while held, at the enemy under the reticle.
+// 6. Fire only while held, at the enemy under the reticle (classic controls: with mouse-aim a ship's turrets also fire
+// on their own, milestone 2).
 {
   const { worker, page, pilot, run, twin, mirror } = joined();
+  pilot.cfg.spaceAim = 'classic';
   run(3);
   const pe = page.units.find(u => u.type === ship),
     we = twin(pe);
@@ -510,6 +520,387 @@ for (const id of ['SCROLL_UP', 'SCROLL_DOWN', 'SHOOTER_ENTER', 'SHOOTER_ABILITY_
   assert.equal(waits({ cine: { on: false } }), false, 'no load screen, no cinematic: the deploy screen shows');
   assert.equal(waits({ cine: { on: true } }), true, 'it waits for the fleet intro');
   assert.equal(waits({ cine: { on: false }, tacticalCinematics: { on: true } }), true, 'and a battle cinematic');
+}
+
+// ---- Milestone 2: "feels like a starfighter" ----
+const F = PILOT.flag;
+const flyM = (w, p, e, m, t = 0) => pilotCmd(w, p, { op: 'fly', u: [e.id], t, m });
+
+// M2-1. The classic command (milestone 1's, and its 8-field form) leaves the battle exactly as milestone 1 flew it:
+// the starfighter intents are only read while their flags are set.
+{
+  const hashFly = (pick, how) => {
+    const w = build(null);
+    w.pilots = new Pilots(w, {}, () => {});
+    const [me] = w.players;
+    const ai = new SkirmishAI(w, w.players[1], 'medium', null);
+    for (let i = 0; i < 600; i++) {
+      const e = pick(w);
+      if (e && !e.dead) {
+        if (!i) pilotCmd(w, me, { op: 'take', u: [e.id] });
+        else if (how === 'direct' && e.direct) Object.assign(e.direct, { turn: 1, throttle: 1, firing: true, target: null });
+        else if (how) flyM(w, me, e, how === 'm8' ? [1, 1, 1, 0, 0, 0, 0, 0] : fly(1, 1, 1));
+      }
+      step(w);
+      w.pilots.step(TICK);
+      ai.update(TICK);
+    }
+    return stateHash(w);
+  };
+  for (const [what, pick] of [
+    ['a squadron', w => w.squads.find(s => s.player === w.players[0])],
+    ['a ship', w => w.units.find(u => u.type === ship)]
+  ]) {
+    const m1 = hashFly(pick, 'direct');
+    assert.equal(hashFly(pick, 'm10'), m1, `${what}: the 10-field classic command flies as milestone 1 did`);
+    assert.equal(hashFly(pick, 'm8'), m1, `${what}: and so does the 8-field one`);
+    assert.notEqual(hashFly(pick, null), m1, `${what}: flying changes the battle (the test can tell)`);
+  }
+  // the classic page sends no starfighter intent
+  const { page, pilot, run } = joined();
+  pilot.cfg.spaceAim = 'classic';
+  run(3);
+  pilot.select(page.units.find(u => u.type === ship));
+  pilot.deploySelected();
+  run(2);
+  pilot.keys.add('KeyD');
+  pilot.keys.add('KeyW');
+  run(2);
+  const m = pilot.sentM;
+  assert.equal(m[0], 1, 'D turns right');
+  assert.equal(m[1], 1, 'W is full throttle');
+  assert.equal(m[3] + m[4], 0, 'no boost, no heading goal');
+  assert.equal(m[8] & ~F.spot, 0, 'no starfighter flag: ' + m[8]);
+}
+
+// M2-2. D.goal: a squadron climbs to the goal's height, never past the band, and settles on a lower one.
+{
+  const w = build(null);
+  const [me] = w.players;
+  w.pilots = new Pilots(w, {}, () => {});
+  const sq = w.squads.find(s => s.player === me);
+  pilotCmd(w, me, { op: 'take', u: [sq.id] });
+  const lead = () => sq.fighters[0];
+  const goal = gz => {
+    const l = lead();
+    flyM(w, me, sq, [0, 0.5, 0, 0, 0, l.x + Math.cos(l.heading) * 1500, l.y + Math.sin(l.heading) * 1500, gz, F.goal | F.pace, -1]);
+  };
+  goal(5000);
+  assert.equal(sq.direct.goal.z, PILOT.goalBand, 'a goal above the band is brought down to it');
+  assert.equal(sq.direct.intent, true, 'the squadron is flown by the intents');
+  assert.equal(w.fighterDecisions.fitsKernel(sq, sq.fighters), false, 'so it is decided by World.updateFighter, not the kernel');
+  const z0 = lead().z;
+  let top = -Infinity;
+  for (let i = 0; i < 900; i++) {
+    goal(5000);
+    step(w);
+    w.pilots.step(TICK);
+    top = Math.max(top, lead().z);
+  }
+  assert(top > z0 + 400, `the squadron climbs (${z0.toFixed(0)} to ${top.toFixed(0)})`);
+  assert(top <= PILOT.goalBand + 60, `and stays in the band (${top.toFixed(0)})`);
+  // the climb rate follows the goal's angle, so the last of the height comes in slowly
+  for (let i = 0; i < 1200; i++) {
+    goal(200);
+    step(w);
+    w.pilots.step(TICK);
+  }
+  assert(Math.abs(lead().z - 200) < 60, `it settles on a lower goal (${lead().z.toFixed(0)})`);
+  // the classic command hands the squadron back to the kernel
+  flyM(w, me, sq, fly(0, 0, 0));
+  assert.equal(sq.direct.goal, null);
+  assert.equal(w.fighterDecisions.fitsKernel(sq, sq.fighters), true, 'a classic squadron goes back to the kernel');
+  console.log(`  goal: ${squadron.name} climbed to ${top.toFixed(0)}, settled at ${lead().z.toFixed(0)}`);
+}
+
+// M2-3. D.face: a ship follows a camera swung through 90 degrees with its commands 6 steps late, and overshoots by
+// no more than 0.15 rad (milestone 1's turn controller, for comparison, is printed).
+{
+  const swing = useFace => {
+    const w = build(null);
+    const [me] = w.players;
+    w.pilots = new Pilots(w, {}, () => {});
+    const e = w.units.find(u => u.type === ship);
+    pilotCmd(w, me, { op: 'take', u: [e.id] });
+    const h0 = e.heading,
+      want = h0 + Math.PI / 2,
+      late = [];
+    let over = 0,
+      t = 0;
+    for (; t < 300; t++) {
+      const yaw = h0 + (Math.PI / 2) * Math.min(1, t / 15),
+        err = angle(e.heading - yaw),
+        turn = Math.abs(err) < 0.004 ? 0 : Math.max(-1, Math.min(1, err / ((e.turnRate || 0.3) * 0.35)));
+      late.push(useFace ? [0, 0.5, 0, 0, yaw, 0, 0, 0, F.face, -1] : [turn, 0.5, 0, 0, 0, 0, 0, 0, 0, -1]);
+      if (late.length > 6) flyM(w, me, e, late.shift());
+      step(w);
+      w.pilots.step(TICK);
+      over = Math.max(over, angle(e.heading - want));
+    }
+    return { over, off: Math.abs(angle(e.heading - want)) };
+  };
+  const face = swing(true),
+    turn = swing(false);
+  assert(face.off < 0.02, `the heading goal is reached (${face.off.toFixed(3)} rad off)`);
+  assert(face.over <= 0.15, `with no more than 0.15 rad overshoot (${face.over.toFixed(3)})`);
+  console.log(`  face: overshoot ${face.over.toFixed(3)} rad with a 6-step delay (the turn controller: ${turn.over.toFixed(3)})`);
+}
+
+// M2-4. D.auto: a frigate's turrets fire on their own with no trigger held, and not without the flag.
+{
+  const hurt = auto => {
+    let fr;
+    const w = build(null, (w, [me]) => (fr = w.spawn(frigate, me, 1400, 0, 0)));
+    const [me] = w.players;
+    w.pilots = new Pilots(w, {}, () => {});
+    const foe = w.units.find(u => u.type === target);
+    foe.x = fr.x + 700;
+    foe.y = fr.y + 200;
+    foe.setOrder({ kind: 'idle' });
+    pilotCmd(w, me, { op: 'take', u: [fr.id] });
+    // the pilot looks the other way, trigger up; only the frigate's own shots count (its hangar launches bombers)
+    let dealt = 0;
+    const apply = w.applyDamage;
+    w.applyDamage = function (t, amount, o) {
+      if (o && o.from === fr) dealt += amount;
+      return apply.call(this, t, amount, o);
+    };
+    for (let i = 0; i < 240; i++) {
+      flyM(w, me, fr, [0, 0, 0, 0, fr.heading, fr.x - 2000, fr.y, 0, F.spot | (auto ? F.auto | F.face : 0), -1]);
+      foe.setOrder({ kind: 'idle' });
+      foe.target = null;
+      step(w);
+      w.pilots.step(TICK);
+    }
+    return dealt;
+  };
+  assert.equal(hurt(false), 0, 'without the flag the turrets wait for the trigger');
+  assert(hurt(true) > 0, `${frigate.name}'s turrets defend it on their own`);
+}
+
+// M2-5. D.loops: a squadron reverses through a loop in about its loop time; without the flag it turns flat, slower.
+{
+  const reverse = loops => {
+    const w = build(null);
+    const [me] = w.players;
+    w.pilots = new Pilots(w, {}, () => {});
+    const sq = w.squads.find(s => s.player === me),
+      l = sq.fighters[0];
+    pilotCmd(w, me, { op: 'take', u: [sq.id] });
+    for (let i = 0; i < 60; i++) {
+      flyM(w, me, sq, [0, 1, 0, 0, 0, l.x + Math.cos(l.heading) * 1500, l.y + Math.sin(l.heading) * 1500, l.z, F.goal | F.pace, -1]);
+      step(w);
+    }
+    const back = l.heading + Math.PI,
+      gx = l.x + Math.cos(back) * 1500,
+      gy = l.y + Math.sin(back) * 1500;
+    let t = 0;
+    for (; t < 300 && Math.abs(angle(l.heading - back)) > 0.35; t++) {
+      flyM(w, me, sq, [0, 1, 0, 0, 0, gx, gy, l.z, F.goal | F.pace | (loops ? F.loops : 0), -1]);
+      step(w);
+    }
+    return { t: t / 30, lift: w.flight(l).lift };
+  };
+  const loop = reverse(true),
+    flat = reverse(false),
+    loopTime = Math.PI / 2 / loop.lift;
+  assert(loop.lift > 0, 'the fighter can pitch');
+  assert(loop.t <= loopTime + 0.5, `a loop reverses within its loop time (${loop.t.toFixed(2)} s, loop ${loopTime.toFixed(2)} s)`);
+  assert(loop.t < flat.t, `faster than a flat turn (${flat.t.toFixed(2)} s)`);
+}
+
+// M2-6. Boost: the energy boost is granted while there is energy, makes the craft faster, and once spent needs a share
+// back before it starts again.
+{
+  const w = build(null);
+  const [me] = w.players;
+  w.pilots = new Pilots(w, {}, () => {});
+  const e = w.units.find(u => u.type === ship);
+  pilotCmd(w, me, { op: 'take', u: [e.id] });
+  const go = (boost, n) => {
+    for (let i = 0; i < n; i++) {
+      flyM(w, me, e, [0, 1, 0, boost, 0, 0, 0, 0, 0, -1]);
+      step(w);
+      w.pilots.step(TICK);
+    }
+  };
+  go(0, 150);
+  const cruise = e.speed;
+  go(1, 30);
+  assert.equal(e.direct.boost, PILOT.boost.mult, 'boost is granted');
+  go(1, 30);
+  assert(e.speed > cruise * 1.2, `and the ship goes faster (${cruise.toFixed(0)} to ${e.speed.toFixed(0)})`);
+  let n = 0;
+  for (; e.direct.boost > 0 && n < PILOT.boost.drain * 30; n++) go(1, 1);
+  assert.equal(e.direct.boost, 0, `the energy runs out, and the boost with it (after ${((n + 60) / 30).toFixed(1)} s)`);
+  go(1, 30);
+  assert.equal(e.direct.boost, 0, 'held on empty, it does not start again at once');
+  go(1, PILOT.boost.restart * PILOT.boost.refill * 30);
+  assert.equal(e.direct.boost, PILOT.boost.mult, 'with a share back it does');
+}
+
+// M2-7. Subsystems: the page's lock key steps from the enemy under the reticle through its subsystems, and a pilot's
+// chosen subsystem is the hardpoint that takes the shots.
+{
+  assert(capital, 'a Rebel ship with subsystems');
+  const w = build(null, (w, [, foe]) => w.spawn(capital, foe, 2500, -600, Math.PI));
+  const [me] = w.players;
+  const foe = w.units.find(u => u.type === capital),
+    other = w.units.find(u => u.type === target);
+  other.x = 1500;
+  other.y = foe.y + 400;
+  w.units.find(u => u.type === target && u !== other).x = -9000;
+  const R = { x: 0, y: foe.y, z: foe.z, dx: 1, dy: 0, dz: 0 },
+    subs = P.subsystemsOf(foe);
+  assert(foe.hpDriven && subs.length > 1, `${capital.name} has subsystems`);
+  let L = P.nextLock(w, me, R, null, null);
+  assert.equal(L.lock, foe, 'the first press locks the enemy under the reticle');
+  assert.equal(L.hp, null);
+  for (const h of subs) {
+    L = P.nextLock(w, me, R, L.lock, L.hp);
+    assert.equal(L.hp, h, 'each press then picks the next subsystem: ' + P.subsystemName(h));
+  }
+  L = P.nextLock(w, me, R, L.lock, L.hp);
+  assert.equal(L.lock, other, 'then the next enemy ahead');
+  L = P.nextLock(w, me, { ...R, dx: -1 }, null, null);
+  assert.equal(L.lock, null, 'nothing ahead, nothing locked');
+  assert.equal(P.subsystemName({ kind: 'HARD_POINT_SHIELD_GENERATOR' }), 'Shield generator');
+
+  // the shots go to the chosen hardpoint (shields down, so the hardpoint itself takes them)
+  const hit = (pick, at) => {
+    const w = build(null, (w, [, foe]) => w.spawn(capital, foe, 9000, -9000, Math.PI));
+    const [me] = w.players;
+    w.pilots = new Pilots(w, {}, () => {});
+    const e = pick(w),
+      lead = e.isSquad ? e.fighters[0] : e,
+      foe = w.units.find(u => u.type === capital);
+    foe.x = lead.x + Math.cos(lead.heading) * at;
+    foe.y = lead.y + Math.sin(lead.heading) * at;
+    foe.z = lead.z;
+    foe.shield = foe.maxShield = 0;
+    pilotCmd(w, me, { op: 'take', u: [e.id] });
+    // the nearest subsystem the battle's own choice would not take
+    const subs = P.subsystemsOf(foe),
+      usual = w.pickHardpoint(foe, lead.x, lead.y, lead),
+      at2 = h => {
+        const p = h.worldPos({});
+        return (p.x - lead.x) ** 2 + (p.y - lead.y) ** 2;
+      },
+      want = subs.filter(h => h !== usual).sort((a, b) => at2(a) - at2(b))[0],
+      k = foe.hardpoints.indexOf(want);
+    for (let i = 0; i < 300 && want.alive && want.health === want.maxHealth; i++) {
+      foe.setOrder({ kind: 'idle' });
+      foe.target = null;
+      // a squadron flies at the target at its slowest, a ship holds still
+      flyM(w, me, e, [0, 0, 1, 0, 0, foe.x, foe.y, foe.z, e.isSquad ? F.goal | F.pace : 0, k], foe.id);
+      step(w);
+      w.pilots.step(TICK);
+    }
+    assert.equal(e.isSquad ? e.direct.hp : e.targetHp, want, 'the pick reaches the battle');
+    const loss = h => 1 - h.health / h.maxHealth;
+    console.log(
+      '  ' + e.type.name,
+      subs.map(h => P.subsystemName(h) + (h === want ? '*' : '') + (h === usual ? '(usual)' : '') + ' ' + loss(h).toFixed(2)).join(', ')
+    );
+    assert(loss(want) > 0, `${e.type.name} hits the chosen ${P.subsystemName(want)}`);
+    for (const h of subs) if (h !== want) assert(loss(h) <= loss(want), `${P.subsystemName(h)} is not hit harder than the pick`);
+  };
+  hit(w => w.units.find(u => u.type === ship), 700);
+  hit(w => w.squads.find(s => s.player === w.players[0]), 350);
+}
+
+// M2-8. The page: mouse-aim sends a squadron a goal along the camera's look and a ship a heading, with its turrets on
+// their own; the barrel roll pushes the goal sideways and rolls the camera; the settings are shared with the land
+// Battlefront's.
+{
+  const { page, pilot, run, twin } = joined();
+  run(3);
+  const pq = page.squads.find(s => s.player === page.players[0]);
+  pilot.select(pq);
+  pilot.deploySelected();
+  run(2);
+  assert.equal(pilot.cam.pitch, 0, 'a fighter starts looking level');
+  pilot.cam.pitch = -0.4;
+  run(2);
+  let m = pilot.sentM;
+  assert.equal(m[8] & (F.goal | F.pace | F.loops), F.goal | F.pace | F.loops, 'a squadron gets a goal, a throttle and loops');
+  const wq = twin(pq);
+  assert(wq.direct.goal && wq.direct.goal.z > pilot.lead().z + 300, 'looking up puts the goal above the craft');
+  // the roll: the goal moves to the right of the look and back, the camera turns once round
+  const R = P.camRay(pilot.cam),
+    l = pilot.lead(),
+    side = P.goalOf(l, R, 1500, 200),
+    mid = P.goalOf(l, R, 1500, 0);
+  assert(Math.abs((side.x - mid.x) * R.dx + (side.y - mid.y) * R.dy) < 1e-6, 'the sideways push is square to the look');
+  assert(Math.abs(Math.hypot(side.x - mid.x, side.y - mid.y) - 200) < 1e-6);
+  assert((side.x - mid.x) * R.dy - (side.y - mid.y) * R.dx > 0, 'a positive push is to the right');
+  pilot.barrelRoll();
+  pilot.rollAt -= P.FEEL.roll.time / 2;
+  const r = pilot.rollNow(true);
+  assert(Math.abs(r.side) > 0 && Math.abs(r.angle) > 0, 'mid-roll the goal is pushed and the camera rolled');
+  pilot.rollAt -= P.FEEL.roll.time;
+  assert.deepEqual(pilot.rollNow(true), { angle: 0, side: 0 }, 'and the roll ends');
+  pilot.leave();
+  run(2);
+  const ps = page.units.find(u => u.type === ship);
+  pilot.select(ps);
+  pilot.deploySelected();
+  run(2);
+  pilot.cam.yaw += 0.5;
+  run(2);
+  m = pilot.sentM;
+  assert.equal(m[8] & (F.face | F.auto), F.face | F.auto, 'a ship gets a heading goal and its turrets on their own');
+  assert(Math.abs(angle(m[4] - pilot.cam.yaw)) < 2e-3, 'the heading is the camera’s');
+  assert.equal(m[8] & F.goal, 0, 'and no squadron goal');
+  // settings: one storage key with the land Battlefront, which keeps its own entries
+  const store = new Map([[CFG_KEY, JSON.stringify({ fov: 90, view: 'first' })]]),
+    was = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: k => store.delete(k)
+  };
+  pilot.setCfg('spaceAim', 'classic');
+  pilot.setCfg('spaceView', 'cockpit');
+  const saved = JSON.parse(store.get(CFG_KEY));
+  assert.equal(saved.spaceAim, 'classic');
+  assert.equal(saved.spaceView, 'cockpit');
+  assert(saved.fov === 90 && saved.view === 'first', 'the land settings are kept');
+  assert.equal(pilot.cam.cockpit, true, 'the cockpit view comes on');
+  assert.equal(
+    P.SpacePilot.headless({ ...pilot.game, world: page, human: page.players[0] }).cfg.spaceAim,
+    'classic',
+    'and the next flight reads them'
+  );
+  globalThis.localStorage = was;
+  // in the cockpit the reticle's ray starts at the nose
+  const E = pilot.eyeAt(pilot.lead(), pilot.cam.eye),
+    C = P.camRay(pilot.cam);
+  assert(C.x === E.x && C.y === E.y && C.z === E.z, 'the cockpit ray starts at the eye');
+  assert(Math.hypot(E.x - pilot.lead().x, E.y - pilot.lead().y) < pilot.lead().hitRadius, 'which sits inside the craft');
+}
+
+// M2-9. The target key has its own slot on the Battlefront controls page and a key no other Battlefront action uses;
+// step 3's orbital strike keeps column 1, row 20.
+{
+  const act = ACTIONS.find(a => a.id === 'SHOOTER_TARGET');
+  assert(act && act.page === 5 && /^Battlefront: /.test(act.label) && act.keys.length, 'the target lock is a Battlefront key bind');
+  assert(act.extra.row >= 21, 'below the rows already used');
+  const taken = new Set(ACTIONS.filter(a => a.id.startsWith('SHOOTER_') && a !== act).flatMap(a => a.keys));
+  assert(!keysOf('SHOOTER_TARGET').some(k => taken.has(k) || k === 'KeyU'), 'on a key no other Battlefront action uses (U is the strike)');
+  assert(
+    !ACTIONS.some(a => a !== act && a.page === 5 && a.extra && a.extra.col === act.extra.col && a.extra.row === act.extra.row),
+    'in its own slot'
+  );
+  assert(
+    !ACTIONS.some(a => a.page === 5 && a.extra && a.extra.col === 1 && a.extra.row === 20 && a.id !== 'SHOOTER_STRIKE'),
+    'the strike slot stays free'
+  );
+  for (const id of ['SHOOTER_SPRINT', 'SHOOTER_DODGE', 'DIRECT_VIEW', 'SHOOTER_SETTINGS', 'SCROLL_LEFT', 'SCROLL_RIGHT'])
+    assert(
+      ACTIONS.some(a => a.id === id),
+      `the pilot's key ${id} is bound`
+    );
 }
 
 // 10. The battle thread itself (spacebattleworker.js), started as the page starts it: with setup.pilot it readies the
