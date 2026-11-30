@@ -211,5 +211,106 @@ assert(sh.hooked, 'the world hooks are installed');
   sh.game.shooterNet = null;
 }
 
-console.log('PASS: shooter hud - owner-tagged grenades and rockets');
+// Bugs 28, 29, 31: the settings overlay owns the keyboard and the pad; a lightsaber guard is no aim.
+{
+  const handlers = {},
+    canvas = { requestPointerLock() {} },
+    doc = { pointerLockElement: null, addEventListener() {}, exitPointerLock() {} };
+  globalThis.document = doc;
+  Object.assign(sh.game, { listen: (ev, fn) => (handlers[ev] = fn), renderer: { domElement: canvas }, life: { signal: null }, menus: { open: false } });
+  Object.assign(sh, {
+    keys: new Set(),
+    padWas: [],
+    padMove: { f: 0, s: 0, run: false },
+    padOn: true,
+    introUntil: 0,
+    yaw: 0,
+    pitch: 0,
+    kickDebt: 0,
+    scoreEl: { style: { display: 'none' } },
+    bigMap: { style: { display: 'none' } },
+    panel: { style: { display: 'none' } },
+    setEl: { style: { display: 'none' } },
+    waves: { inRoom: () => false }
+  });
+  sh.input();
+  const key = (code, target = canvas) => {
+    const e = { type: 'keydown', code, target, repeat: false, stopped: false, stopImmediatePropagation() { this.stopped = true; }, preventDefault() {} };
+    handlers.keydown(e);
+    return e;
+  };
+  // Escape with the overlay open closes it, and the game menu (a later listener) never sees it.
+  sh.keys.add('KeyW');
+  sh.openSettings();
+  assert(!sh.keys.size, 'opening the settings lets go of held keys');
+  let e = key('Escape');
+  assert(sh.setEl.style.display === 'none' && e.stopped, 'Escape closes the settings and stops there');
+  // The settings key closes it even when a slider has focus.
+  sh.openSettings();
+  e = key('KeyO', { tagName: 'INPUT' });
+  assert(sh.setEl.style.display === 'none' && e.stopped, 'O closes the settings from a focused slider');
+  // Any other key stays with the overlay.
+  sh.openSettings();
+  e = key('KeyW');
+  assert(sh.setEl.style.display === 'flex' && e.stopped && !sh.keys.has('KeyW'), 'other keys do not reach the soldier');
+  sh.closeSettings();
+  // Closed: Escape is the game's again (the menu).
+  e = key('Escape');
+  assert(!e.stopped, 'with the settings closed Escape goes on to the game menu');
+
+  // The pad: stick forward walks; with the overlay open the stick lets go, A does not deploy, B closes.
+  let pad = { connected: true, mapping: 'standard', axes: [0, -1, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { getGamepads: () => [pad] } });
+  const press = (i, on = true) => (pad.buttons[i] = { pressed: on, value: on ? 1 : 0 });
+  sh.gamepad(1 / 60);
+  assert.equal(sh.padMove.f, 1, 'the stick walks');
+  sh.openSettings();
+  sh.gamepad(1 / 60);
+  assert.equal(sh.padMove.f, 0, 'the overlay stops the walk (no frozen stick)');
+  press(1);
+  sh.gamepad(1 / 60);
+  assert.equal(sh.setEl.style.display, 'none', 'B closes the settings');
+  assert(!sh.crouched, 'and does not crouch on the same press');
+  press(1, false);
+  let deployed = 0;
+  sh.deploy = () => deployed++;
+  sh.state = 'deploy';
+  sh.openSettings();
+  press(0);
+  sh.gamepad(1 / 60);
+  assert.equal(deployed, 0, 'A does not deploy behind the overlay');
+  press(0, false);
+  press(9);
+  sh.gamepad(1 / 60);
+  assert.equal(sh.setEl.style.display, 'none', 'Menu closes the settings');
+  press(9, false);
+  sh.gamepad(1 / 60);
+  press(0);
+  sh.gamepad(1 / 60);
+  assert.equal(deployed, 1, 'and A deploys again once it is closed');
+  press(0, false);
+  sh.state = 'alive';
+
+  // Look speed: a lightsaber guard keeps full speed and no focus blur; the scope slows pad and mouse alike.
+  Object.assign(sh, { zoom: true, melee: true, role: 'trooper' });
+  assert(!sh.aiming() && sh.aimSens() === 1 && sh.aimSens(true) === 1, 'a lightsaber guard is not aiming');
+  doc.pointerLockElement = canvas;
+  handlers.mousemove({ movementX: 100, movementY: 0, stopImmediatePropagation() {} });
+  const guardYaw = -sh.yaw;
+  sh.melee = false;
+  sh.yaw = 0;
+  handlers.mousemove({ movementX: 100, movementY: 0, stopImmediatePropagation() {} });
+  const adsYaw = -sh.yaw;
+  assert(Math.abs(adsYaw / guardYaw - 0.45) < 1e-9, 'aiming a gun slows the mouse, the guard does not: ' + adsYaw / guardYaw);
+  sh.yaw = 0;
+  const ads = [sh.aimSens(), sh.aimSens(true)];
+  sh.role = 'scout';
+  const scope = [sh.aimSens(), sh.aimSens(true)];
+  assert(Math.abs(scope[0] - 0.18) < 1e-9, 'the mouse scope keeps its speed: ' + scope[0]);
+  assert(Math.abs(scope[1] / scope[0] - ads[1] / ads[0]) < 1e-9, 'the pad scope is as slow, relative to its aim, as the mouse scope: ' + scope);
+  Object.assign(sh, { zoom: false, role: 'trooper' });
+  doc.pointerLockElement = null;
+}
+
+console.log('PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed');
 process.exit(0);

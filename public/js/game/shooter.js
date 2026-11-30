@@ -57,6 +57,7 @@ const REACH = 1600,
   AIR = { slow: 0.35, cruise: 0.7, accel: 0.8, floor: 12, ceil: 380, climb: 0.9, lift: 0.6, roll: 0.9, look: 60 },
   RADAR = { size: 170, range: 900 },
   ADS_SPEED = 0.65,
+  ADS_LOOK = 0.45,
   HOME = { reach: 420, out: 70, tries: 12 },
   FIELD_CAP = 50,
   HEAT = { burst: 3.5, cool: 0.55, delay: 0.3, unlock: 0.25, minShots: 6 },
@@ -2960,6 +2961,11 @@ export class Shooter {
     this.setEl.style.display = 'flex';
     if (document.pointerLockElement) document.exitPointerLock?.();
     this.fire = this.zoom = false;
+    this.keys?.clear();
+  }
+
+  settingsOpen() {
+    return !!this.setEl && this.setEl.style.display !== 'none';
   }
 
   closeSettings() {
@@ -3098,7 +3104,12 @@ export class Shooter {
       this.padOn = true;
       this.note('Gamepad connected - left stick moves, right stick looks, triggers aim and fire');
     }
-    if (this.state !== 'alive') {
+    if (this.settingsOpen()) {
+      // The settings overlay owns the pad: nothing walks, fires or deploys under it, and Menu or B closes it.
+      M.f = M.s = 0;
+      M.run = false;
+      if (down(9) || down(1)) this.closeSettings();
+    } else if (this.state !== 'alive') {
       M.f = M.s = 0;
       if (down(0)) {
         if (this.introUntil > performance.now()) this.introUntil = 0;
@@ -3121,13 +3132,13 @@ export class Shooter {
         }
       }
       if (down(9)) this.openSettings();
-    } else if (!this.setEl || this.setEl.style.display === 'none') {
+    } else {
       M.f = -ly;
       M.s = lx;
       if (down(10)) M.run = !M.run;
       if (Math.hypot(lx, ly) < 0.3) M.run = false;
       const C = this.cfg;
-      let rate = PAD.look * C.sens * real * (this.zoom ? PAD.adsLook * C.ads : 1);
+      let rate = PAD.look * C.sens * real * this.aimSens(true);
       if (C.assist && (rx || ry) && this.assistTarget()) rate *= PAD.assist;
       this.yaw = wrap(this.yaw - rx * rate);
       this.lookPitch(-ry * rate * (C.invert ? -1 : 1));
@@ -3297,7 +3308,7 @@ export class Shooter {
     u.contrast.value = GRADE.contrast;
     u.vignette.value = GRADE.vignette;
     const focus = typeof globalThis.shooterFocus === 'number' ? globalThis.shooterFocus : globalThis.shooterFocus === false ? 0 : 1,
-      aim = this.state === 'alive' && this.zoom && focus > 0 && !(this.role === 'scout' && !this.seatOf());
+      aim = this.state === 'alive' && this.aiming() && focus > 0 && !(this.role === 'scout' && !this.seatOf());
     this.focusK += ((aim ? focus : 0) - this.focusK) * Math.min(1, real * GRADE.focus);
     u.focus.value = this.focusK < 0.01 ? 0 : this.focusK;
     const L = this.lastLook || (this.lastLook = { yaw: this.yaw, pitch: this.pitch });
@@ -6483,6 +6494,17 @@ export class Shooter {
 
   // The player's own pitch input. Pulling down while recoil is still owed pays that much of it,
   // so the recovery only returns what the player has not already compensated and never overshoots.
+  // Aiming down sights. A lightsaber guard (aim on a melee hero) is no aim: full look speed and no focus blur.
+  aiming() {
+    return this.zoom && !(this.melee && !this.seatOf());
+  }
+
+  // Look speed while aiming; the scout scope slows a pad by the same share it slows a mouse.
+  aimSens(pad = false) {
+    if (!this.aiming()) return 1;
+    return (pad ? PAD.adsLook : ADS_LOOK) * (this.role === 'scout' && !this.seatOf() ? SCOPE.sens / ADS_LOOK : 1) * this.cfg.ads;
+  }
+
   lookPitch(dp) {
     const p0 = this.pitch;
     this.pitch = Math.max(-1.4, Math.min(1.35, p0 + dp));
@@ -7348,14 +7370,19 @@ export class Shooter {
     const g = this.game,
       on = (ev, fn) => g.listen(ev, fn, { capture: true });
     on('keydown', e => {
-      if (e.code === 'Escape' && document.pointerLockElement === this.canvas()) document.exitPointerLock?.();
-      if (!this.owns(e)) return;
-      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-      if (this.setEl && this.setEl.style.display !== 'none') {
-        if (e.code === 'Escape' || pressed(e, 'SHOOTER_SETTINGS')) this.closeSettings();
+      // The settings overlay takes the keyboard first, even from a focused slider: Escape or the settings key closes
+      // it, and no key reaches the game menu or the soldier underneath.
+      if (this.settingsOpen() && !this.game.menus?.open) {
+        if (e.code === 'Escape' || pressed(e, 'SHOOTER_SETTINGS')) {
+          e.preventDefault();
+          this.closeSettings();
+        }
         e.stopImmediatePropagation();
         return;
       }
+      if (e.code === 'Escape' && document.pointerLockElement === this.canvas()) document.exitPointerLock?.();
+      if (!this.owns(e)) return;
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       if (this.ov?.on && pressed(e, 'SHOOTER_OVERLORD')) {
         e.stopImmediatePropagation();
         e.preventDefault();
@@ -7429,7 +7456,7 @@ export class Shooter {
       if ((this.state !== 'alive' && !this.waves?.inRoom()) || document.pointerLockElement !== this.canvas()) return;
       e.stopImmediatePropagation();
       const C = this.cfg,
-        k = (this.zoom ? (this.role === 'scout' && !this.seatOf() ? SCOPE.sens : 0.45) * C.ads : 1) * C.sens;
+        k = this.aimSens() * C.sens;
       this.yaw = wrap(this.yaw - e.movementX * SENS * k);
       this.lookPitch(-e.movementY * SENS * k * (C.invert ? -1 : 1));
     });
