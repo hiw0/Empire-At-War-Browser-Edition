@@ -22,6 +22,7 @@ const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
 const { LandWorld } = await import('../public/js/game/land.js');
 const { Shooter } = await import('../public/js/game/shooter.js');
+const { MatchHud } = await import('../public/js/game/shooterhud.js');
 
 const trooper = db.type('Stormtrooper') || db.type('Imperial_Stormtrooper'),
   rebel = db.type('Rebel_Trooper') || trooper;
@@ -139,6 +140,7 @@ const sh = Object.assign(Object.create(Shooter.prototype), {
   A: {}
 });
 world.shooter = sh;
+sh.flow = new MatchHud(sh, { allyRGB: '95,179,255', enemyRGB: '255,80,64' });
 sh.popup = t => pops.push(t);
 sh.announce = (t, tone) => said.push([t, tone]);
 sh.banner = t => banners.push(t);
@@ -173,13 +175,19 @@ assert(sh.hooked, 'the world hooks are installed');
   sh.body = null;
   const kills0 = sh.kills;
   world.shotEnds(nade, null);
-  assert(foes.every(f => f.dead), 'the blast killed both');
+  assert(
+    foes.every(f => f.dead),
+    'the blast killed both'
+  );
   assert.equal(sh.kills, kills0 + 2, 'both kills are the player’s');
   assert(sh.killUntil > performance.now(), 'with the kill marker');
   const mineRow = sh.ledger.get('me');
   assert(mineRow && mineRow.kills === 2, 'the scoreboard credits "You", not a row named after the corpse');
   assert(![...sh.ledger.keys()].includes(me), 'no ledger row for the corpse');
-  assert(sh.feed.slice(-2).every(f => f.a === 'You' && f.mine), 'the kill feed names the player');
+  assert(
+    sh.feed.slice(-2).every(f => f.a === 'You' && f.mine),
+    'the kill feed names the player'
+  );
   // A bot's grenade from the same corpse-free world is not the player's.
   const bot = unit(trooper, -40, 0),
     other = unit(rebel, 30, 1);
@@ -217,7 +225,12 @@ assert(sh.hooked, 'the world hooks are installed');
     canvas = { requestPointerLock() {} },
     doc = { pointerLockElement: null, addEventListener() {}, exitPointerLock() {} };
   globalThis.document = doc;
-  Object.assign(sh.game, { listen: (ev, fn) => (handlers[ev] = fn), renderer: { domElement: canvas }, life: { signal: null }, menus: { open: false } });
+  Object.assign(sh.game, {
+    listen: (ev, fn) => (handlers[ev] = fn),
+    renderer: { domElement: canvas },
+    life: { signal: null },
+    menus: { open: false }
+  });
   Object.assign(sh, {
     keys: new Set(),
     padWas: [],
@@ -235,7 +248,17 @@ assert(sh.hooked, 'the world hooks are installed');
   });
   sh.input();
   const key = (code, target = canvas) => {
-    const e = { type: 'keydown', code, target, repeat: false, stopped: false, stopImmediatePropagation() { this.stopped = true; }, preventDefault() {} };
+    const e = {
+      type: 'keydown',
+      code,
+      target,
+      repeat: false,
+      stopped: false,
+      stopImmediatePropagation() {
+        this.stopped = true;
+      },
+      preventDefault() {}
+    };
     handlers.keydown(e);
     return e;
   };
@@ -259,7 +282,12 @@ assert(sh.hooked, 'the world hooks are installed');
   assert(!e.stopped, 'with the settings closed Escape goes on to the game menu');
 
   // The pad: stick forward walks; with the overlay open the stick lets go, A does not deploy, B closes.
-  let pad = { connected: true, mapping: 'standard', axes: [0, -1, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
+  let pad = {
+    connected: true,
+    mapping: 'standard',
+    axes: [0, -1, 0, 0],
+    buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }))
+  };
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { getGamepads: () => [pad] } });
   const press = (i, on = true) => (pad.buttons[i] = { pressed: on, value: on ? 1 : 0 });
   sh.gamepad(1 / 60);
@@ -307,10 +335,110 @@ assert(sh.hooked, 'the world hooks are installed');
   sh.role = 'scout';
   const scope = [sh.aimSens(), sh.aimSens(true)];
   assert(Math.abs(scope[0] - 0.18) < 1e-9, 'the mouse scope keeps its speed: ' + scope[0]);
-  assert(Math.abs(scope[1] / scope[0] - ads[1] / ads[0]) < 1e-9, 'the pad scope is as slow, relative to its aim, as the mouse scope: ' + scope);
+  assert(
+    Math.abs(scope[1] / scope[0] - ads[1] / ads[0]) < 1e-9,
+    'the pad scope is as slow, relative to its aim, as the mouse scope: ' + scope
+  );
   Object.assign(sh, { zoom: false, role: 'trooper' });
   doc.pointerLockElement = null;
 }
 
-console.log('PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed');
+// Bug 19 and the ticket HUD: each side measured against its own start, the bleed shown, the last stand called.
+{
+  const fake = () => ({
+    style: {},
+    className: '',
+    textContent: '',
+    title: '',
+    kids: [],
+    append(...k) {
+      this.kids.push(...k);
+    },
+    appendChild(k) {
+      this.kids.push(k);
+    },
+    replaceChildren(...k) {
+      this.kids = k;
+    }
+  });
+  globalThis.document.createElement = fake;
+  sh.ticketEl = fake();
+  sh.lowWarned = [];
+  sh.ticketStart = 160;
+  // Conquest: the attacker brought 30 lives, the defender 160 (conquestSetup records each side's own start).
+  sh.tickets = [30, 160];
+  sh.ticketStarts = [30, 160];
+  said.length = 0;
+  sh.warnLow();
+  assert.deepEqual(said, [], 'a small attacker at its own full strength is not "running low"');
+  sh.tickets[0] = 6;
+  sh.warnLow();
+  assert.deepEqual(said, [['Our reinforcements are running low', 'bad']], 'it warns at 20% of its own start');
+  sh.tickets[1] = 32;
+  sh.warnLow();
+  assert.equal(said.length, 2, 'and the defender at 20% of its 160');
+  sh.tickets[1] = 33;
+  sh.lowWarned = [];
+  said.length = 0;
+  sh.warnLow();
+  assert.deepEqual(said, [['Our reinforcements are running low', 'bad']], 'the defender above its own 20% is quiet');
+  // Without conquest every side starts from ticketStart.
+  sh.ticketStarts = null;
+  assert.equal(sh.startOf(0), 160);
+
+  // The drain indicator follows the bleed rule: side 1 holds two of three open posts, so side 0 bleeds.
+  sh.tickets = [100, 100];
+  sh.ticketStarts = [100, 100];
+  world.points = [
+    { x: 0, y: 0, side: 1, taker: -1, progress: 0, reinforce: true, sight: 250 },
+    { x: 500, y: 0, side: 1, taker: -1, progress: 0, reinforce: true, sight: 250 },
+    { x: 900, y: 0, side: 0, taker: -1, progress: 0, reinforce: true, sight: 250 },
+    { x: 2000, y: 0, side: 0, taker: -1, progress: 0, locked: true }
+  ];
+  let rows = sh.flow.ticketRows();
+  assert.deepEqual(
+    rows.map(r => [r.label, r.drain, r.mine]),
+    [
+      ['Empire', true, true],
+      ['Rebels', false, false]
+    ],
+    'the side losing the posts is shown draining'
+  );
+  const before = sh.tickets.slice();
+  sh.bleed();
+  assert.deepEqual(
+    sh.tickets.map((t, i) => t < before[i]),
+    rows.map(r => r.drain),
+    'exactly the sides the bleed takes from'
+  );
+  world.points[0].side = -1;
+  assert(!sh.flow.ticketRows().some(r => r.drain), 'one post each and one neutral drains no one');
+  // Bars, low and last stand.
+  sh.tickets = [15, 0];
+  rows = sh.flow.ticketRows();
+  assert(Math.abs(rows[0].frac - 0.15) < 1e-9 && rows[0].low && !rows[0].stand, 'bar fill and low mark against the own start');
+  assert(rows[1].stand && rows[1].frac === 0 && !rows[1].low && !rows[1].drain, 'out of tickets is a last stand');
+  said.length = banners.length = 0;
+  sh.flow.tickets();
+  sh.flow.tickets();
+  assert.deepEqual(said, [['Rebels has no reinforcements left - finish them', 'good']], 'the enemy last stand is called once');
+  const tk = sh.ticketEl.kids;
+  assert(
+    tk.length === 2 && /\bstand\b/.test(tk[1].className) && /\blow\b/.test(tk[0].className) && /\bmine\b/.test(tk[0].className),
+    'the bar shows it'
+  );
+  assert.equal(tk[1].kids[0].kids[1].textContent, 'LAST STAND');
+  assert.equal(tk[0].kids[1].kids[0].style.width, '15.0%');
+  sh.tickets[0] = 0;
+  sh.flow.tickets();
+  assert.deepEqual(banners, ['LAST STAND'], 'our own last stand gets the banner');
+  assert.equal(said.at(-1)[1], 'bad');
+  world.points = [];
+  sh.tickets = null;
+  sh.ticketEl = null;
+}
+
+console.log(
+  'PASS: shooter hud - owner-tagged grenades and rockets, settings keys and pad, aim look speed, ticket starts per side, drain and last stand'
+);
 process.exit(0);

@@ -352,7 +352,7 @@ export class ShooterNet {
     }
     if (sh?.tickets) {
       msg.T = sh.tickets.slice();
-      msg.TS = sh.ticketStart;
+      msg.TS = sh.ticketStarts || sh.ticketStart;
     }
     if (w.time >= this.rosterAt) {
       this.rosterAt = w.time + ROSTER.every;
@@ -517,7 +517,8 @@ export class ShooterNet {
     const sh = this.game.shooter;
     if (sh && Array.isArray(m.T)) {
       sh.tickets = m.T.map(v => +v || 0);
-      if (+m.TS > 0) sh.ticketStart = +m.TS;
+      if (Array.isArray(m.TS)) sh.ticketStarts = m.TS.map(v => +v || 0);
+      else if (+m.TS > 0) sh.ticketStart = +m.TS;
     }
     if (m.cl && typeof m.cl === 'object') this.netClasses = m.cl;
     if (m.fv && typeof m.fv === 'object') {

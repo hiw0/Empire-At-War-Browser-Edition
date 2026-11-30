@@ -22,6 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
+import { MatchHud, HUD_CSS } from './shooterhud.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -598,6 +599,7 @@ export class Shooter {
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
     this.sky = new SkyFleet(this);
+    this.flow = new MatchHud(this, PAL);
     this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
@@ -1024,11 +1026,21 @@ export class Shooter {
     return out;
   }
 
+  // A side's own starting tickets: in conquest each side starts from its own companies, else all from ticketStart.
+  startOf(side) {
+    const S = this.ticketStarts;
+    return S && S[side] > 0 ? S[side] : this.ticketStart;
+  }
+
+  lowMark(side) {
+    return this.startOf(side) * LOW_TICKETS;
+  }
+
   warnLow() {
     const w = this.world;
     for (const e of this.teamTickets()) {
       const key = 't' + e.team;
-      if (this.lowWarned[key] || e.t > this.ticketStart * LOW_TICKETS) continue;
+      if (this.lowWarned[key] || e.t > this.lowMark(e.side)) continue;
       this.lowWarned[key] = true;
       const ours = w.ally(e.side, this.me) || e.mine;
       this.announce(ours ? 'Our reinforcements are running low' : 'Enemy reinforcements are running low', ours ? 'bad' : 'good');
@@ -1083,6 +1095,7 @@ export class Shooter {
     this.conquestTally();
     for (let s = 0; s < this.tickets.length; s++) C.start.set(s, this.tickets[s]);
     this.ticketStart = Math.max(1, ...this.tickets);
+    this.ticketStarts = this.tickets.slice();
     this.crewVehicles();
   }
 
@@ -1317,22 +1330,7 @@ export class Shooter {
   }
 
   drawTickets() {
-    if (!this.ticketEl) return;
-    const T = this.teamTickets(),
-      key = T.map(e => `${e.mine ? 1 : 0}${e.label}:${e.t}`).join('|');
-    if (this.ticketKey === key) return;
-    this.ticketKey = key;
-    this.ticketEl.replaceChildren(
-      ...T.map(e => {
-        const sp = document.createElement('span'),
-          b = document.createElement('b');
-        if (e.mine) sp.className = 'mine';
-        sp.textContent = e.label;
-        b.textContent = String(e.t);
-        sp.appendChild(b);
-        return sp;
-      })
-    );
+    this.flow.tickets();
   }
 
   skill(side) {
@@ -8019,7 +8017,7 @@ export class Shooter {
     if (!document.getElementById('shooter-css')) {
       const st = document.createElement('style');
       st.id = 'shooter-css';
-      st.textContent = SHOOTER_CSS;
+      st.textContent = SHOOTER_CSS + HUD_CSS;
       document.head.appendChild(st);
     }
     this.hud = el('div', 'position:fixed;inset:0;pointer-events:none;z-index:40;display:none');
