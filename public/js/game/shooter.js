@@ -25,6 +25,7 @@ import { SkyFleet } from './skyfleet.js';
 import { SpawnFront } from './spawnfront.js';
 import { MatchHud, HUD_CSS } from './shooterhud.js';
 import { camClear, shoulderNow, swapShoulder, rayRock, gunFrom, gunBlock, lockHold, nadeReach, nadeShort, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
+import { SquadOrders } from './squadorders.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -607,6 +608,7 @@ export class Shooter {
     this.sky = new SkyFleet(this);
     this.front = new SpawnFront(this);
     this.flow = new MatchHud(this, PAL);
+    this.orders = new SquadOrders(this);
     this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
@@ -1915,6 +1917,20 @@ export class Shooter {
       x.lineTo(-r * 0.8, -r * 0.25);
       x.closePath();
       x.fill();
+    } else if (role === 'follow') {
+      x.moveTo(-r * 0.8, r * 0.1);
+      x.lineTo(0, -r * 0.7);
+      x.lineTo(r * 0.8, r * 0.1);
+      x.moveTo(-r * 0.8, r * 0.8);
+      x.lineTo(0, 0);
+      x.lineTo(r * 0.8, r * 0.8);
+      x.stroke();
+    } else if (role === 'hold') {
+      x.rect(-r * 0.7, -r * 0.7, r * 1.4, r * 1.4);
+      x.stroke();
+      x.beginPath();
+      x.arc(0, 0, r * 0.25, 0, Math.PI * 2);
+      x.fill();
     } else {
       x.arc(0, 0, r * 0.45, 0, Math.PI * 2);
       x.fill();
@@ -1923,7 +1939,7 @@ export class Shooter {
   }
 
   squadBadge(x, cx, cy, T, r, dpr) {
-    const col = `rgb(${PAL.friendRGB})`;
+    const col = this.orders?.mine(T) ? '#ffd76a' : `rgb(${PAL.friendRGB})`;
     x.fillStyle = 'rgba(8,10,14,0.72)';
     x.strokeStyle = col;
     x.lineWidth = 1.5 * dpr;
@@ -2160,7 +2176,8 @@ export class Shooter {
       this.teamOf.set(u, T);
     }
     for (const T of this.teams) {
-      if (T.mates.length !== 1) continue;
+      // a player's squad down to one man stays his
+      if (T.mates.length !== 1 || T.cmd != null) continue;
       const u = T.mates[0],
         O = join(u);
       if (!O || O.mates.length === 1) continue;
@@ -2169,12 +2186,15 @@ export class Shooter {
       T.mates.length = 0;
     }
     this.teams = this.teams.filter(T => T.mates.length > 0);
+    this.orders?.step();
     for (let s = 0; s < this.game.factions.length; s++) this.directSide(s);
   }
 
   directSide(side) {
     const w = this.world,
-      teams = this.teams.filter(T => T.side === side);
+      all = this.teams.filter(T => T.side === side),
+      // a squad on a player's order is left to it until the order is done or cancelled
+      teams = all.filter(T => !T.pin);
     if (!teams.length) return;
     const foes = w.units.filter(e => !e.dead && !e.inside && e.side >= 0 && e.side !== w.wild && !e.structure && e.speed > 0 && !w.ally(e.side, side)),
       bases = this.points(side),
@@ -2182,7 +2202,7 @@ export class Shooter {
       G = TEAM.guard,
       now = w.time,
       alarm = (this.alarm ||= new Map()),
-      strength = teams.reduce((n, T) => n + T.mates.length, 0),
+      strength = all.reduce((n, T) => n + T.mates.length, 0),
       asks = [];
     for (const p of w.points) {
       if (p.locked) continue;
@@ -2201,10 +2221,11 @@ export class Shooter {
       } else {
         // the more foes guard a point for the side's own bots, the lower it ranks, so teams try a softer one first
         const odds = Math.min(1, threat / Math.max(1, strength));
-        asks.push({ p, role: 'attack', want, score: value - fromBase(p) / 1500 - odds * OBJECTIVE.threat });
+        asks.push({ p, role: 'attack', want, threat, score: value - fromBase(p) / 1500 - odds * OBJECTIVE.threat });
       }
     }
     asks.sort((a, b) => b.score - a.score);
+    this.orders?.claim(side, asks);
     const free = new Set(teams),
       armor = foes.filter(e => (e.kind === 'VEHICLE' || e.kind === 'AIR') && !e.foot && !(e.squad?.crew && !e.squad.crew.in));
     if (armor.length && teams.length >= 3) {
@@ -2268,6 +2289,7 @@ export class Shooter {
         else this.task(T, 'push', null, null);
       }
     }
+    this.orders?.gather(side, asks);
   }
 
   // The nearest armour the team can shoot and walk to. Prey it gave up on, or found no way to, is left alone for a
@@ -2297,7 +2319,9 @@ export class Shooter {
   }
 
   goalOf(T) {
-    const w = this.world;
+    const w = this.world,
+      pinned = this.orders?.goal(T);
+    if (pinned !== undefined) return pinned;
     if (T.role === 'hunt') return T.prey && !T.prey.dead ? T.prey : null;
     if (T.role === 'push') return T.pushFoe > this.world.time ? this.nearestFoe(T.lead) : this.objective(T.lead);
     const p = T.post;
@@ -2437,7 +2461,7 @@ export class Shooter {
       }
       if (!modeOf(L) && now >= T.moveAt) {
         T.moveAt = now + (there ? 2 : 1.5);
-        if (!there && (!dest || T.role === 'hunt' || Math.hypot(dest.x - goal.x, dest.y - goal.y) > TEAM.bound * 1.5 + 10)) {
+        if (!there && (!dest || T.role === 'hunt' || T.role === 'follow' || Math.hypot(dest.x - goal.x, dest.y - goal.y) > TEAM.bound * 1.5 + 10)) {
           const b = this.boundTo(L, goal.x, goal.y, T);
           if (b && this.send(L.squad, b.x, b.y, null, 0.5)) T.fails = 0;
           else if (++T.fails >= STALL.fails) {
@@ -3256,6 +3280,7 @@ export class Shooter {
       ['Reload', K('SHOOTER_RELOAD'), 'automatic when empty'],
       ['Enter or leave', K('SHOOTER_ENTER'), 'X'],
       ['Abilities', `${K('SHOOTER_ABILITY_1')} ${K('SHOOTER_ABILITY_2')} ${K('SHOOTER_ABILITY_3')}`, 'D-pad'],
+      ['Squad: follow, hold, post, release', `${K('SHOOTER_SQUAD_FOLLOW')}, ${K('SHOOTER_SQUAD_HOLD')}, ${K('SHOOTER_SQUAD_POST')}, ${K('SHOOTER_SQUAD_FREE')}`, '-'],
       ['View, map, scores', `${K('DIRECT_VIEW')}, ${K('SHOOTER_MAP')}, ${K('SHOOTER_SCORES')}`, 'Y, D-pad down, View'],
       ['Swap shoulder', K('SHOOTER_SHOULDER'), 'R3'],
       ['Settings', K('SHOOTER_SETTINGS'), 'Menu'],
@@ -6392,6 +6417,7 @@ export class Shooter {
     this.kickDebt = 0;
     this.pain = 0;
     this.state = 'alive';
+    if (!this.netClient) this.orders?.possessed();
     _box.setFromObject(u.holder);
     const h = Math.max(6, Math.min(40, _box.max.z - _box.min.z || u.aimZ * 1.6 || 10));
     this.eye = h * 0.9;
@@ -7568,6 +7594,7 @@ export class Shooter {
       if (pressed(e, 'SHOOTER_SCORES')) this.scoreEl.style.display = 'block';
       if (pressed(e, 'SHOOTER_CONTROLS')) this.toggleControls();
       for (let n = 1; n <= 3; n++) if (pressed(e, 'SHOOTER_ABILITY_' + n) || (!rl && pressed(e, 'ABILITY_' + n))) this.ability(n - 1);
+      this.orders?.key(e);
     });
     on('keyup', e => {
       this.keys.delete(e.code);
@@ -8446,6 +8473,7 @@ export class Shooter {
       }
     }
     this.front?.drawContested(x, F, mine, t);
+    if (big) this.orders?.drawMap(x, F);
     if (big && this.body) {
       const b = this.body,
         px = F.X(b.x),
@@ -8721,6 +8749,7 @@ export class Shooter {
     this.drawCapture(u);
     // The radar turns with the view, so it redraws every frame; the open scoreboard (a JSON compare) ten times a second.
     this.drawRadar(u);
+    this.orders?.drawHud();
     if (now >= this.radarAt) {
       this.radarAt = now + 100;
       if (this.scoreEl.style.display === 'block') this.drawBoard();
@@ -8795,6 +8824,7 @@ export class Shooter {
         x.fillStyle = `rgba(${PAL.friendRGB},0.95)`;
       }
     }
+    this.orders?.drawTags(x, cam, at, W, H, dpr);
     if (players && players.size) this.drawPlayerTags(x, cam, at, players, W, H, dpr);
   }
 
@@ -9258,6 +9288,7 @@ export class Shooter {
   dispose() {
     this.waves?.dispose();
     this.sky?.dispose();
+    this.orders?.dispose();
     if (this.game.audio) this.game.audio.falloff = 1;
     setParticleDepth(false);
     if (this.world?.terrain) this.world.terrain.padTop = null;

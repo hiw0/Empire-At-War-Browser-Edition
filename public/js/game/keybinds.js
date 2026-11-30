@@ -67,7 +67,13 @@ export const ACTIONS = [
   { id: 'SHOOTER_OVERLORD', page: 5, extra: { col: 0, row: 15 }, label: 'Battlefront: Tactical View', keys: ['KeyL'] },
   { id: 'SHOOTER_RELOAD', page: 5, extra: { col: 1, row: 15 }, label: 'Battlefront: Reload', keys: ['KeyR'] },
   { id: 'SHOOTER_CONTROLS', page: 5, extra: { col: 1, row: 16 }, label: 'Battlefront: Show Controls', keys: ['KeyI'] },
-  { id: 'SHOOTER_SHOULDER', page: 5, extra: { col: 0, row: 18 }, label: 'Battlefront: Swap Shoulder', keys: ['KeyX'] },
+  // J: X is a squad order, and X, Z, H and N are RTS keys the shooter takes while a soldier is on the field
+  { id: 'SHOOTER_SHOULDER', page: 5, extra: { col: 0, row: 18 }, label: 'Battlefront: Swap Shoulder', keys: ['KeyJ'] },
+  // Battlefront squad orders to the fireteam the player leads
+  { id: 'SHOOTER_SQUAD_FOLLOW', page: 5, extra: { col: 1, row: 18 }, label: 'Battlefront: Squad Follow', keys: ['KeyZ'] },
+  { id: 'SHOOTER_SQUAD_HOLD', page: 5, extra: { col: 0, row: 19 }, label: 'Battlefront: Squad Hold', keys: ['KeyX'] },
+  { id: 'SHOOTER_SQUAD_POST', page: 5, extra: { col: 1, row: 19 }, label: 'Battlefront: Squad To Post', keys: ['KeyH'] },
+  { id: 'SHOOTER_SQUAD_FREE', page: 5, extra: { col: 0, row: 20 }, label: 'Battlefront: Squad Release', keys: ['KeyN'] },
   // galactic map: step the selection through the player's own planets
   { id: 'NEXT_PLANET', page: 5, extra: { col: 0, row: 17 }, label: 'Next Own Planet', keys: ['Period'] },
   { id: 'PREV_PLANET', page: 5, extra: { col: 1, row: 17 }, label: 'Previous Own Planet', keys: ['Comma'] },
