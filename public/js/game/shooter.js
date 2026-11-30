@@ -23,6 +23,7 @@ import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
 import { SpawnFront } from './spawnfront.js';
+import { MatchHud, HUD_CSS } from './shooterhud.js';
 import { isSpawner, sideTech } from './landgarrison.js';
 import { eawSkin } from './eawskin.js';
 import { TERRAIN } from './landtables.js';
@@ -59,6 +60,7 @@ const REACH = 1600,
   AIR = { slow: 0.35, cruise: 0.7, accel: 0.8, floor: 12, ceil: 380, climb: 0.9, lift: 0.6, roll: 0.9, look: 60 },
   RADAR = { size: 170, range: 900 },
   ADS_SPEED = 0.65,
+  ADS_LOOK = 0.45,
   HOME = { reach: 420, out: 70, tries: 12 },
   FIELD_CAP = 50,
   HEAT = { burst: 3.5, cool: 0.55, delay: 0.3, unlock: 0.25, minShots: 6 },
@@ -602,6 +604,7 @@ export class Shooter {
     this.waves = new ShuttleWaves(this);
     this.sky = new SkyFleet(this);
     this.front = new SpawnFront(this);
+    this.flow = new MatchHud(this, PAL);
     this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
@@ -827,7 +830,11 @@ export class Shooter {
     // a peer's ability, or his soldier's other bolts. A peer's ride firing on its own is a bot on its guns: his,
     // as if he were the host, unless the host mans them.
     const by = this.firing ?? (this.castBy?.remote ? this.castBy.remote.peer : u?.remote && (!u.remote.car || !this.gunQ || u.squad !== this.gunQ) ? u.remote.peer : null);
-    if (by !== null) s.peer = by;
+    // Whose shot it is is settled now: a grenade or rocket still in the air when the player dies, respawns or a peer
+    // leaves his vehicle still scores for them (the hurt wrapper reads shotNow).
+    s.peer = by;
+    s.own = !!u && by === null && this.mine(u);
+    this.flow?.heard(s);
     if (!u || u.dead || s.w !== u.weapon || !this.antiArmor(u) || !this.aiShooter(u)) return;
     const left = Math.max(0, this.rocketsLeft(u) - 1);
     this.ammoOf.set(u, left);
@@ -1030,11 +1037,21 @@ export class Shooter {
     return out;
   }
 
+  // A side's own starting tickets: in conquest each side starts from its own companies, else all from ticketStart.
+  startOf(side) {
+    const S = this.ticketStarts;
+    return S && S[side] > 0 ? S[side] : this.ticketStart;
+  }
+
+  lowMark(side) {
+    return this.startOf(side) * LOW_TICKETS;
+  }
+
   warnLow() {
     const w = this.world;
     for (const e of this.teamTickets()) {
       const key = 't' + e.team;
-      if (this.lowWarned[key] || e.t > this.ticketStart * LOW_TICKETS) continue;
+      if (this.lowWarned[key] || e.t > this.lowMark(e.side)) continue;
       this.lowWarned[key] = true;
       const ours = w.ally(e.side, this.me) || e.mine;
       this.announce(ours ? 'Our reinforcements are running low' : 'Enemy reinforcements are running low', ours ? 'bad' : 'good');
@@ -1089,6 +1106,7 @@ export class Shooter {
     this.conquestTally();
     for (let s = 0; s < this.tickets.length; s++) C.start.set(s, this.tickets[s]);
     this.ticketStart = Math.max(1, ...this.tickets);
+    this.ticketStarts = this.tickets.slice();
     this.crewVehicles();
   }
 
@@ -1338,22 +1356,7 @@ export class Shooter {
   }
 
   drawTickets() {
-    if (!this.ticketEl) return;
-    const T = this.teamTickets(),
-      key = T.map(e => `${e.mine ? 1 : 0}${e.label}:${e.t}`).join('|');
-    if (this.ticketKey === key) return;
-    this.ticketKey = key;
-    this.ticketEl.replaceChildren(
-      ...T.map(e => {
-        const sp = document.createElement('span'),
-          b = document.createElement('b');
-        if (e.mine) sp.className = 'mine';
-        sp.textContent = e.label;
-        b.textContent = String(e.t);
-        sp.appendChild(b);
-        return sp;
-      })
-    );
+    this.flow.tickets();
   }
 
   skill(side) {
@@ -2982,6 +2985,11 @@ export class Shooter {
     this.setEl.style.display = 'flex';
     if (document.pointerLockElement) document.exitPointerLock?.();
     this.fire = this.zoom = false;
+    this.keys?.clear();
+  }
+
+  settingsOpen() {
+    return !!this.setEl && this.setEl.style.display !== 'none';
   }
 
   closeSettings() {
@@ -3120,7 +3128,12 @@ export class Shooter {
       this.padOn = true;
       this.note('Gamepad connected - left stick moves, right stick looks, triggers aim and fire');
     }
-    if (this.state !== 'alive') {
+    if (this.settingsOpen()) {
+      // The settings overlay owns the pad: nothing walks, fires or deploys under it, and Menu or B closes it.
+      M.f = M.s = 0;
+      M.run = false;
+      if (down(9) || down(1)) this.closeSettings();
+    } else if (this.state !== 'alive') {
       M.f = M.s = 0;
       if (down(0)) {
         if (this.introUntil > performance.now()) this.introUntil = 0;
@@ -3144,13 +3157,13 @@ export class Shooter {
         }
       }
       if (down(9)) this.openSettings();
-    } else if (!this.setEl || this.setEl.style.display === 'none') {
+    } else {
       M.f = -ly;
       M.s = lx;
       if (down(10)) M.run = !M.run;
       if (Math.hypot(lx, ly) < 0.3) M.run = false;
       const C = this.cfg;
-      let rate = PAD.look * C.sens * real * (this.zoom ? PAD.adsLook * C.ads : 1);
+      let rate = PAD.look * C.sens * real * this.aimSens(true);
       if (C.assist && (rx || ry) && this.assistTarget()) rate *= PAD.assist;
       this.yaw = wrap(this.yaw - rx * rate);
       this.lookPitch(-ry * rate * (C.invert ? -1 : 1));
@@ -3320,7 +3333,7 @@ export class Shooter {
     u.contrast.value = GRADE.contrast;
     u.vignette.value = GRADE.vignette;
     const focus = typeof globalThis.shooterFocus === 'number' ? globalThis.shooterFocus : globalThis.shooterFocus === false ? 0 : 1,
-      aim = this.state === 'alive' && this.zoom && focus > 0 && !(this.role === 'scout' && !this.seatOf());
+      aim = this.state === 'alive' && this.aiming() && focus > 0 && !(this.role === 'scout' && !this.seatOf());
     this.focusK += ((aim ? focus : 0) - this.focusK) * Math.min(1, real * GRADE.focus);
     u.focus.value = this.focusK < 0.01 ? 0 : this.focusK;
     const L = this.lastLook || (this.lastLook = { yaw: this.yaw, pitch: this.pitch });
@@ -4098,22 +4111,24 @@ export class Shooter {
         if (shotWas) shotWas(s);
         this.shotFired(s);
       };
-      // The hurt wrapper reads the shot being resolved, to credit whoever fired it (shotFired tags it).
-      const fly = w.flyShot;
-      if (fly)
-        w.flyShot = (s, dt) => {
-          this.shotNow = s;
-          try {
-            return fly.call(w, s, dt);
-          } finally {
-            this.shotNow = null;
-          }
-        };
       const cap = w.onCapture;
       w.onCapture = (pt, was) => {
         if (cap) cap(pt, was);
         this.captured(pt, was);
       };
+      // Damage a shot deals while it flies or lands is tagged with that shot, so the hurt wrapper can credit whoever
+      // fired it. flyShot covers a thrown saber's stun cuts in flight, shotEnds a blast or hit on landing.
+      const tag = f => (s, a) => {
+        const was = this.shotNow;
+        this.shotNow = s;
+        try {
+          return f.call(w, s, a);
+        } finally {
+          this.shotNow = was;
+        }
+      };
+      w.shotEnds = tag(w.shotEnds);
+      w.flyShot = tag(w.flyShot);
       const hurt = w.hurt;
       w.hurt = (u, amount, from, how, shot) => {
         // hitScale flags the unit a head hit is about to land on; only this one call may use it.
@@ -4124,16 +4139,19 @@ export class Shooter {
           if (!u.dead && from) this.react(u, from.inside && from.inside.x !== undefined && !from.gunner ? from.inside : from);
         }
         // by: who dealt it for scoring and feedback; most Force abilities pass no source, castAs knows the caster.
-        // A bolt says which peer fired it: a vehicle's bolts may be its driver's or its gunner's.
+        // A shot landing now was tagged with its owner when fired (shotFired): the peer who fired it (a vehicle's bolts
+        // may be its driver's or its gunner's), or the host. That tag wins over whoever sits in the vehicle now, so a
+        // rocket fired before a seat changes hands is credited once, to the one who fired it. A shot made without onShot
+        // has no tag and goes by the shooter as he is now.
         const by = from || this.castBy,
-          S = from && this.shotNow && this.shotNow.from === from ? this.shotNow : null,
-          byPeer = S ? (S.peer ?? null) : by?.remote ? by.remote.peer : null,
-          mineBy = !!by && !(S && S.peer != null) && this.mine(by),
+          S = this.shotNow && this.shotNow.from === from && this.shotNow.own !== undefined ? this.shotNow : null,
+          own = S ? !!S.own : !!by && this.mine(by),
+          peer = S ? S.peer ?? null : by?.remote ? by.remote.peer : null,
           hp0 = u.health,
           sh0 = u.shield || 0,
-          foe = amount > 0 && mineBy && u.side >= 0 && !w.ally(u.side, this.me),
+          foe = amount > 0 && own && u.side >= 0 && !w.ally(u.side, this.me),
           mineHit = foe && !u.structure,
-          peerFoe = amount > 0 && byPeer !== null && u.side >= 0 && !w.ally(u.side, by.side) ? byPeer : null,
+          peerFoe = amount > 0 && peer !== null && u.side >= 0 && !w.ally(u.side, by.side) ? peer : null,
           peerHit = u.structure ? null : peerFoe;
         const r = hurt.call(w, u, amount, from, how, shot),
           lost = Math.max(0, hp0 + sh0 - Math.max(0, u.health) - (u.shield || 0));
@@ -4160,17 +4178,17 @@ export class Shooter {
         if (u.dead && !this.counted.has(u)) {
           this.counted.add(u);
           if (u.side >= 0 && !w.ally(u.side, this.me)) {
-            if (mineBy) this.creditKill(u, head);
+            if (own) this.creditKill(u, head);
             else if (!u.structure && (this.dealt.get(u) || 0) > 0) this.creditAssist(u, this.dealt.get(u));
           }
-          this.peerCredit(u, by, head, byPeer);
+          this.peerCredit(u, by, head, peer);
           if (u.side >= 0) this.losses[u.side] = (this.losses[u.side] || 0) + 1;
           if (this.tickets && u.side >= 0 && u.side < this.tickets.length && !u.structure)
             this.spend(u.side, u.foot ? TICKETS.foot : TICKETS.vehicle, this.conquest?.ready ? u : null);
-          if (mineBy && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
+          if (own && u.side >= 0 && !w.ally(u.side, this.me) && !soldier(u) && !u.structure) this.stats.vehicles++;
           // A peer's bolt from guns he mans in someone else's vehicle: the feed names him, not the vehicle or its driver.
           if (u.side >= 0 && !u.structure && u.side !== w.wild && !u.squad?.native)
-            this.logKill(byPeer !== null && by && by.remote?.peer !== byPeer ? this.remotes?.get(byPeer) || by : by, u);
+            this.logKill(peer !== null && by && by.remote?.peer !== peer ? this.remotes?.get(peer) || by : by, u, own);
           this.wrecked(u);
           if (u.structure && !u.squad?.craft) this.rocksDirty = true;
         }
@@ -5589,27 +5607,27 @@ export class Shooter {
     return n;
   }
 
-  record(u) {
-    const key = u === this.body || (this.rideQ && u.squad === this.rideQ) ? 'me' : u;
+  record(u, me = u === this.body || (this.rideQ && u.squad === this.rideQ)) {
+    const key = me ? 'me' : u;
     let r = this.ledger.get(key);
     if (!r) this.ledger.set(key, (r = { name: key === 'me' ? 'You' : this.nameFor(u), side: u.side, kills: 0, vkills: 0, caps: 0, me: key === 'me' }));
     return r;
   }
 
-  logKill(killer, victim) {
+  logKill(killer, victim, own = !!killer && this.mine(killer)) {
     const w = this.world,
       b = this.body,
-      mine = killer && this.mine(killer),
+      mine = own,
       me = victim === b;
     if (killer && killer.side >= 0 && killer.x !== undefined) {
-      const r = this.record(killer);
+      const r = this.record(killer, mine || undefined);
       if (soldier(victim)) r.kills++;
       else r.vkills++;
     }
     const at = b || this.fellAt;
     if (!mine && !me && at && Math.hypot(victim.x - at.x, victim.y - at.y) > MARKERS.feedNear) return;
     this.feed.push({
-      a: killer && killer.x !== undefined ? this.nameFor(killer) : '',
+      a: mine ? 'You' : killer && killer.x !== undefined ? this.nameFor(killer) : '',
       as: killer ? killer.side : -1,
       v: me ? 'You' : this.nameFor(victim),
       vs: victim.side,
@@ -6575,6 +6593,17 @@ export class Shooter {
     P.zoom = this.zoom;
   }
 
+  // Aiming down sights. A lightsaber guard (aim on a melee hero) is no aim: full look speed and no focus blur.
+  aiming() {
+    return this.zoom && !(this.melee && !this.seatOf());
+  }
+
+  // Look speed while aiming; the scout scope slows a pad by the same share it slows a mouse.
+  aimSens(pad = false) {
+    if (!this.aiming()) return 1;
+    return (pad ? PAD.adsLook : ADS_LOOK) * (this.role === 'scout' && !this.seatOf() ? SCOPE.sens / ADS_LOOK : 1) * this.cfg.ads;
+  }
+
   // The player's own pitch input. Pulling down while recoil is still owed pays that much of it,
   // so the recovery only returns what the player has not already compensated and never overshoots.
   lookPitch(dp) {
@@ -7454,14 +7483,19 @@ export class Shooter {
     const g = this.game,
       on = (ev, fn) => g.listen(ev, fn, { capture: true });
     on('keydown', e => {
-      if (e.code === 'Escape' && document.pointerLockElement === this.canvas()) document.exitPointerLock?.();
-      if (!this.owns(e)) return;
-      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-      if (this.setEl && this.setEl.style.display !== 'none') {
-        if (e.code === 'Escape' || pressed(e, 'SHOOTER_SETTINGS')) this.closeSettings();
+      // The settings overlay takes the keyboard first, even from a focused slider: Escape or the settings key closes
+      // it, and no key reaches the game menu or the soldier underneath.
+      if (this.settingsOpen() && !this.game.menus?.open) {
+        if (e.code === 'Escape' || (!e.repeat && pressed(e, 'SHOOTER_SETTINGS'))) {
+          e.preventDefault();
+          this.closeSettings();
+        }
         e.stopImmediatePropagation();
         return;
       }
+      if (e.code === 'Escape' && document.pointerLockElement === this.canvas()) document.exitPointerLock?.();
+      if (!this.owns(e)) return;
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       if (this.ov?.on && pressed(e, 'SHOOTER_OVERLORD')) {
         e.stopImmediatePropagation();
         e.preventDefault();
@@ -7535,7 +7569,7 @@ export class Shooter {
       if ((this.state !== 'alive' && !this.waves?.inRoom()) || document.pointerLockElement !== this.canvas()) return;
       e.stopImmediatePropagation();
       const C = this.cfg,
-        k = (this.zoom ? (this.role === 'scout' && !this.seatOf() ? SCOPE.sens : 0.45) * C.ads : 1) * C.sens;
+        k = this.aimSens() * C.sens;
       this.yaw = wrap(this.yaw - e.movementX * SENS * k);
       this.lookPitch(-e.movementY * SENS * k * (C.invert ? -1 : 1));
     });
@@ -8098,7 +8132,7 @@ export class Shooter {
     if (!document.getElementById('shooter-css')) {
       const st = document.createElement('style');
       st.id = 'shooter-css';
-      st.textContent = SHOOTER_CSS;
+      st.textContent = SHOOTER_CSS + HUD_CSS;
       document.head.appendChild(st);
     }
     this.hud = el('div', 'position:fixed;inset:0;pointer-events:none;z-index:40;display:none');
@@ -8327,6 +8361,7 @@ export class Shooter {
     for (const u of w.units) {
       if (u.dead || u.inside || u.side < 0 || u.side === w.wild) continue;
       const ally = w.ally(u.side, this.me);
+      if (!ally && !this.flow.shows(u)) continue;
       x.fillStyle = ally ? `rgba(${PAL.allyRGB},0.9)` : `rgba(${PAL.enemyRGB},0.9)`;
       const px = F.X(u.x),
         py = F.Y(u.y);
@@ -8417,7 +8452,7 @@ export class Shooter {
     const players = this.game.shooterNet?.playerUnits();
     if (players)
       for (const [u, p] of players) {
-        if (u.dead) continue;
+        if (u.dead || !this.flow.shows(u)) continue;
         const px = F.X(u.x),
           py = F.Y(u.y),
           ally = w.ally(u.side, this.me);
@@ -8653,9 +8688,10 @@ export class Shooter {
       this.drawMap(this.bigCv);
     }
     this.drawCapture(u);
+    // The radar turns with the view, so it redraws every frame; the open scoreboard (a JSON compare) ten times a second.
+    this.drawRadar(u);
     if (now >= this.radarAt) {
-      this.radarAt = now;
-      this.drawRadar(u);
+      this.radarAt = now + 100;
       if (this.scoreEl.style.display === 'block') this.drawBoard();
     }
     const locked = document.pointerLockElement === this.canvas();
@@ -8687,43 +8723,7 @@ export class Shooter {
       R = ALLY_TAGS.range;
     cam.updateMatrixWorld();
     this.drawAimAids(x, cam, dpr);
-    for (const p of w.points) {
-      if (!p.reinforce) continue;
-      const d = Math.hypot(p.x - at.x, p.y - at.y),
-        fade = Math.min(1, Math.max(0, (d - MARKERS.fade * 0.5) / MARKERS.fade));
-      if (fade <= 0.02) continue;
-      _ndc.set(p.x, p.y, (p.z || heightAt(w.terrain, p.x, p.y)) + 70).project(cam);
-      if (_ndc.z > 1 || _ndc.z < -1 || Math.abs(_ndc.x) > 1 || Math.abs(_ndc.y) > 1) continue;
-      const px = (_ndc.x * 0.5 + 0.5) * W,
-        py = (-_ndc.y * 0.5 + 0.5) * H,
-        r = 12 * dpr,
-        own = p.side >= 0 && w.ally(p.side, this.me),
-        col = p.side < 0 ? '190,190,190' : own ? PAL.allyRGB : PAL.enemyRGB,
-        busy = p.taker !== -1,
-        pulse = busy ? 0.55 + 0.45 * Math.sin(performance.now() / 160) : 1;
-      x.globalAlpha = fade * 0.95;
-      x.fillStyle = `rgba(8,10,14,0.75)`;
-      x.beginPath();
-      x.arc(px, py, r, 0, Math.PI * 2);
-      x.fill();
-      x.lineWidth = 2.5 * dpr;
-      x.strokeStyle = `rgba(${col},${pulse})`;
-      x.stroke();
-      if (busy) {
-        x.strokeStyle = p.taker >= 0 && w.ally(p.taker, this.me) ? `rgba(${PAL.allyRGB},1)` : `rgba(${PAL.enemyRGB},1)`;
-        x.beginPath();
-        x.arc(px, py, r + 3 * dpr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, p.progress));
-        x.stroke();
-      }
-      x.fillStyle = `rgb(${col})`;
-      x.font = `bold ${13 * dpr}px Arial,sans-serif`;
-      x.textAlign = 'center';
-      x.textBaseline = 'middle';
-      x.fillText(this.letterOf(p), px, py + dpr);
-      x.font = `${10 * dpr}px Arial,sans-serif`;
-      x.fillStyle = 'rgba(232,220,184,0.85)';
-      x.fillText(`${Math.round(d / 8)} m`, px, py + r + 9 * dpr);
-    }
+    this.flow.posts(x, cam, W, H, dpr);
     x.globalAlpha = 1;
     for (const T of this.teams) {
       const L = T.lead;
@@ -8995,9 +8995,11 @@ export class Shooter {
     }
     if (!pt) {
       if (this.cap.style.display !== 'none') this.cap.style.display = 'none';
+      this.flow.tipBelow(false);
       return;
     }
     this.cap.style.display = 'block';
+    this.flow.tipBelow(true);
     const name = s => (s >= 0 ? String(g.factions[s] || 'Side ' + s) : 'Neutral'),
       kind = pt.reinforce ? 'Reinforcement point' : 'Capture point',
       mine = pt.side >= 0 && w.ally(pt.side, this.me);
@@ -9093,8 +9095,9 @@ export class Shooter {
       const dx = u.x - at.x,
         dy = u.y - at.y;
       if (dx * dx + dy * dy > R * R) continue;
-      const [px, py] = put(u.x, u.y),
-        ally = w.ally(u.side, this.me);
+      const ally = w.ally(u.side, this.me);
+      if (!ally && !this.flow.shows(u)) continue;
+      const [px, py] = put(u.x, u.y);
       x.fillStyle = u.side === w.wild ? '#c8b070' : ally ? PAL.ally : PAL.enemy;
       const r = u.structure ? 3.5 : soldier(u) ? 1.6 : 2.6;
       if (u.structure) x.fillRect(px - r, py - r, r * 2, r * 2);
@@ -9116,7 +9119,7 @@ export class Shooter {
     const players = this.game.shooterNet?.playerUnits();
     if (players)
       for (const [u] of players) {
-        if (u.dead) continue;
+        if (u.dead || !this.flow.shows(u)) continue;
         const dx = u.x - at.x,
           dy = u.y - at.y;
         if (dx * dx + dy * dy > R * R) continue;

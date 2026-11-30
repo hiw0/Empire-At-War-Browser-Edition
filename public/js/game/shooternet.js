@@ -121,8 +121,8 @@ export class ShooterNet {
     const sh = this.game.shooter;
     if (sh) {
       const log = sh.logKill.bind(sh);
-      sh.logKill = (killer, victim) => {
-        log(killer, victim);
+      sh.logKill = (killer, victim, ...rest) => {
+        log(killer, victim, ...rest);
         if (this.peers.size && victim) this.events.push(['kf', killer && killer.x !== undefined ? this.idOf(killer) : 0, this.idOf(victim)]);
       };
     }
@@ -353,11 +353,13 @@ export class ShooterNet {
     this.snapAt = w.time + SNAP.every;
     const full = w.time >= (this.keyAt || 0),
       out = [],
-      hid = [];
+      hid = [],
+      cloaked = [];
     if (full) this.keyAt = w.time + KEY.every;
     for (const u of w.units) {
       if (u.dead || u.gone || !this.ids.has(u)) continue;
       if (u.inside || (u.holder && u.holder.visible === false && u !== this.game.shooter?.body)) hid.push(this.ids.get(u));
+      if (u.cloaked) cloaked.push(this.ids.get(u));
       const id = this.ids.get(u),
         kind = u.animKind === '~' ? '~' + (u.onceKind || '') + '|' + (u.once || '') : u.animKind || '',
         e = [id, Math.round(u.x * Q), Math.round(u.y * Q), Math.round(u.z * Q), Math.round(u.heading * 100), Math.round((u.health / (u.maxHealth || 1)) * 100)],
@@ -395,15 +397,21 @@ export class ShooterNet {
       msg.h = hid;
     }
     const cw = this.crewRec(),
-      ck = cw.join();
-    if (ck !== this.crewSent || w.time >= (this.crewAt || 0)) {
-      this.crewSent = ck;
+      cwk = cw.join();
+    if (cwk !== this.crewSent || w.time >= (this.crewAt || 0)) {
+      this.crewSent = cwk;
       this.crewAt = w.time + ROSTER.every;
       msg.cw = cw;
     }
+    // Who is cloaked, so a client's radar, maps and fog leave them out as the host's do.
+    const ck = cloaked.join();
+    if (ck !== this.ckSent || msg.h) {
+      this.ckSent = ck;
+      msg.ck = cloaked;
+    }
     if (sh?.tickets) {
       msg.T = sh.tickets.slice();
-      msg.TS = sh.ticketStart;
+      msg.TS = sh.ticketStarts || sh.ticketStart;
     }
     if (w.time >= this.rosterAt) {
       this.rosterAt = w.time + ROSTER.every;
@@ -439,6 +447,7 @@ export class ShooterNet {
         b = sh?.body,
         f = s.from,
         car = !!(f && ((sh?.rideQ && f.squad === sh.rideQ) || (sh?.gunQ && f.squad === sh.gunQ)));
+      sh?.flow?.heard(s);
       if (!b || (f !== b && !car) || !this.session) return;
       const wi = s.w === f.weapon ? 0 : s.w === sh.nadeW ? -2 : f.guns ? f.guns.indexOf(s.w) + 1 : -1;
       if (wi === -1) return;
@@ -584,7 +593,8 @@ export class ShooterNet {
     const sh = this.game.shooter;
     if (sh && Array.isArray(m.T)) {
       sh.tickets = m.T.map(v => +v || 0);
-      if (+m.TS > 0) sh.ticketStart = +m.TS;
+      if (Array.isArray(m.TS)) sh.ticketStarts = m.TS.map(v => +v || 0);
+      else if (+m.TS > 0) sh.ticketStart = +m.TS;
     }
     if (m.cl && typeof m.cl === 'object') this.netClasses = m.cl;
     if (m.fv && typeof m.fv === 'object') {
@@ -601,6 +611,10 @@ export class ShooterNet {
     for (const ev of m.e || []) this.event(ev, m.t);
     if (Array.isArray(m.h)) this.hidden(m.h);
     if (Array.isArray(m.cw)) this.crews = m.cw.filter(Array.isArray);
+    if (Array.isArray(m.ck)) {
+      const on = new Set(m.ck);
+      for (const [id, u] of this.byId) u.cloaked = on.has(id);
+    }
     for (const [id, r, p] of Array.isArray(m.o) ? m.o : []) {
       const T = this.track.get(id);
       if (T) T.o = [r / 100, p / 100, m.t];
