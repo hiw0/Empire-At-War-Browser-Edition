@@ -108,6 +108,26 @@ export class Pilots {
       }
       return apply.call(this, target, amount, opts);
     };
+    // The takeover makes the side's Is_Human() false, so unit scripts (an Interdictor's missile shield, a hero's
+    // plan) would switch abilities on the flown craft by themselves. The pilot alone does that while it flies.
+    const sc = w.scripts?.cmd;
+    if (sc?.ability) {
+      const use = sc.ability;
+      sc.ability = (e, ...a) => (piloted(craftOf(e) || {}) ? 'Flown by a player' : use(e, ...a));
+    }
+  }
+
+  // Autofire stays off on the flown craft (the sim's auto loop reads no noAI): its abilities fire from the pilot's
+  // keys. Run every step, so a wingman taking the lead or a script turning autofire back on is caught too; `r.auto`
+  // keeps what each ability had, for the AI that gets the craft back.
+  quiet(r) {
+    const e = r.e;
+    for (const u of e.isSquad ? e.fighters : [e])
+      for (const st of u.abilities || [])
+        if (st.auto) {
+          r.auto.set(st, true);
+          st.auto = false;
+        } else if (!r.auto.has(st)) r.auto.set(st, false);
   }
 
   craftOf(player) {
@@ -136,7 +156,10 @@ export class Pilots {
     // hidden from the commander AI, which runs the rest of the side; a script's own noAI comes back on leaving
     if (!this.by.has(player.id)) e.bfNoAI = e.noAI;
     e.noAI = true;
-    this.by.set(player.id, { e, hurtBy: null });
+    const r = this.by.get(player.id);
+    if (r && r.e === e) r.hurtBy = null;
+    else this.by.set(player.id, { e, hurtBy: null, auto: new Map() });
+    this.quiet(this.by.get(player.id));
     this.say('took', player.id, e);
     return {};
   }
@@ -203,6 +226,7 @@ export class Pilots {
     if (e.direct && e.direct.pilot === pid) e.direct = null;
     e.noAI = e.bfNoAI;
     e.bfNoAI = undefined;
+    for (const [st, on] of r.auto) if (on) st.auto = true;
     this.say('released', pid, e, why);
   }
 
@@ -217,6 +241,7 @@ export class Pilots {
       }
       // taken from the pilot by something else: a script, another owner, a jump out
       if (!e.direct || e.direct.pilot !== pid || e.player.id !== pid || jumping(e)) this.release(pid, 'lost');
+      else this.quiet(r);
     }
   }
 }
