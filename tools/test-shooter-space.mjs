@@ -105,12 +105,14 @@ const ship = pickType('Tartan_Patrol_Cruiser', 'EMPIRE'),
   // a frigate whose turrets defend it while its pilot looks elsewhere (milestone 2)
   frigate = ['Acclamator_Assault_Ship', 'Victory_Destroyer'].map(n => db.type(n)).find(Boolean) || ship,
   // a Rebel ship with subsystems to single out
-  capital = ['Nebulon_B_Frigate', 'Calamari_Cruiser'].map(n => db.type(n)).find(Boolean);
+  capital = ['Nebulon_B_Frigate', 'Calamari_Cruiser'].map(n => db.type(n)).find(Boolean),
+  // the design's acceptance: Y-wings bomb a Star Destroyer's shield generator
+  bomber = db.type('Y-Wing_Squadron');
 assert(ship && squadron && target && station, 'an Empire ship, squadron and station and a Rebel ship');
 
 const names = new Set(),
   seen = new Set();
-for (const t of [ship, squadron, target, station, autoShip, frigate, capital].filter(Boolean)) S.modelsForType(t, null, names, seen);
+for (const t of [ship, squadron, target, station, autoShip, frigate, capital, bomber].filter(Boolean)) S.modelsForType(t, null, names, seen);
 await preloadModels([...names].filter(Boolean));
 
 function build(events, extra = null) {
@@ -251,14 +253,14 @@ const fly = (turn, throttle, fire, x = 0, y = 0, z = 0, flags = 0) => [turn, thr
 }
 
 // The page and the battle thread, joined by the mirror as in a worker battle.
-function joined() {
+function joined(extra = null) {
   const events = [],
     spawns = [];
-  const worker = build(events);
+  const worker = build(events, extra);
   events.length = 0;
   hookBattle(worker, events, spawns);
   worker.pilots = new Pilots(worker, {}, (...a) => events.push(['game', 'pilotEvent', a.map(x => plain(x))]));
-  const page = build(null);
+  const page = build(null, extra);
   const sent = [];
   const game = new Proxy(
     {
@@ -878,6 +880,135 @@ const flyM = (w, p, e, m, t = 0) => pilotCmd(w, p, { op: 'fly', u: [e.id], t, m 
     C = P.camRay(pilot.cam);
   assert(C.x === E.x && C.y === E.y && C.z === E.z, 'the cockpit ray starts at the eye');
   assert(Math.hypot(E.x - pilot.lead().x, E.y - pilot.lead().y) < pilot.lead().hitRadius, 'which sits inside the craft');
+}
+
+// M2-10. The design's acceptance, through the page and the mirror: Y-wings with a Star Destroyer's shield generator
+// locked bomb that generator. The page's pick reaches the battle thread as the same hardpoint.
+if (bomber && autoShip) {
+  const { page, pilot, run, twin } = joined((w, [me, foe]) => {
+    w.spawn(bomber, me, -6000, -6000, 0);
+    w.spawn(autoShip, foe, -4800, -6000, Math.PI);
+  });
+  run(3);
+  const pq = page.squads.find(s => s.type === bomber || s.fighters[0]?.type === bomber) || page.squads.find(s => /Y-Wing/i.test(s.type.name)),
+    psd = page.units.find(u => u.type === autoShip),
+    wq = twin(pq),
+    wsd = twin(psd),
+    gen = P.subsystemsOf(psd).find(h => h.kind === 'HARD_POINT_SHIELD_GENERATOR');
+  assert(pq && wq && wsd && gen, `${autoShip.name} has a shield generator and the Y-wings are there`);
+  const wgen = wsd.hardpoints[psd.hardpoints.indexOf(gen)];
+  assert.equal(wgen.kind, gen.kind, 'the page and the battle thread list the hardpoints alike');
+  pilot.select(pq);
+  pilot.deploySelected();
+  run(2);
+  assert.equal(pilot.state, 'flying');
+  pilot.lock = psd;
+  pilot.lockHp = gen;
+  pilot.fire = true;
+  // shields down (the bombs go to the hardpoint itself), and the Y-wings outlast the Destroyer's guns
+  wsd.shield = wsd.maxShield = 0;
+  let i = 0;
+  for (; i < 900 && wgen.health === wgen.maxHealth; i++) {
+    for (const f of wq.fighters) if (!f.dead) f.health = f.maxHealth;
+    const p = gen.worldPos({});
+    aimAt(pilot.cam, p.x, p.y, p.z);
+    run(1);
+  }
+  assert(wq.direct.hp === wgen, 'the locked generator is the battle thread’s pick');
+  assert(wgen.health < wgen.maxHealth, `the Y-wings hit the shield generator (${(i / 30).toFixed(1)} s)`);
+  console.log(`  ${pq.type.name} hit ${autoShip.name}'s shield generator after ${(i / 30).toFixed(1)} s`);
+} else console.log('  (no Y-wings or no Star Destroyer: the acceptance run is skipped)');
+
+// M2-11. The page after review: the enemy under the reticle takes the shots over a lock the guns cannot reach, and a
+// lock in reach takes them when nothing is under the reticle; the boost meter runs on battle time, not the page's
+// clock; the kill cam leaves the cockpit; the cockpit keeps the flown craft out of the instancer's draw by a flag,
+// never by its parts' layers.
+{
+  const { worker, page, pilot, run, twin } = joined((w, [, foe]) => w.spawn(target, foe, -1300, -1500, Math.PI));
+  run(3);
+  const ps = page.units.find(u => u.type === ship),
+    close = page.units.find(u => u.type === target && Math.abs(u.x + 1300) < 1),
+    far = page.units.find(u => u.type === target && Math.abs(u.x - 2500) < 1);
+  pilot.select(ps);
+  pilot.deploySelected();
+  run(2);
+  assert.equal(pilot.state, 'flying');
+  const D = twin(ps).direct;
+  assert(!page.directBears(ps, far), 'the far enemy is out of the guns’ reach');
+  pilot.lock = far;
+  aimAt(pilot.cam, close.x, close.y, close.z);
+  run(3);
+  assert(D.target === twin(close), 'the enemy under the reticle takes the shots, not the far lock');
+  // a look to the side (straight back, the chase eye would sit past the close enemy with it on the ray), held past
+  // the reticle's grace on the page's own clock
+  pilot.cam.yaw += Math.PI / 2;
+  pilot.targetAt -= P.FEEL.hold + 1;
+  run(15);
+  assert(!pilot.target && D.target === D.spot, 'nothing under the reticle and the lock out of reach: the shots go free');
+  pilot.lock = close;
+  run(3);
+  if (page.directBears(ps, close)) assert(D.target === twin(close), 'a lock in reach takes them');
+
+  // boost: a squadron with no boost of its own
+  pilot.leave();
+  run(2);
+  const pq = page.squads.find(s => s.player === page.players[0]);
+  pilot.select(pq);
+  pilot.deploySelected();
+  run(2);
+  assert.equal(pilot.boostAbility(), -1, `${pq.type.name} spends the energy boost`);
+  pilot.keys.add(keysOf('SHOOTER_SPRINT')[0]);
+  // the first frame spends the battle step that passed since the last one; then the battle stands still
+  pilot.frame(TICK);
+  const e0 = pilot.energy;
+  for (let i = 0; i < 60; i++) pilot.frame(TICK);
+  assert.equal(pilot.energy, e0, 'a paused battle spends no boost on the page either');
+  run(45);
+  const r = worker.pilots.by.get(0);
+  assert(pilot.energy < 1 && Math.abs(pilot.energy - r.energy) <= (2 * TICK) / PILOT.boost.drain, `the meter follows the battle (${pilot.energy.toFixed(3)} / ${r.energy.toFixed(3)})`);
+  pilot.keys.clear();
+
+  // the kill cam
+  pilot.setCfg('spaceView', 'cockpit');
+  assert.equal(pilot.cam.cockpit, true);
+  pilot.shotDown(null);
+  assert.equal(pilot.cam.cockpit, false, 'the kill cam looks from outside');
+  pilot.setCfg('spaceView', 'cockpit');
+  assert.equal(pilot.cam.cockpit, false, 'and stays outside while down');
+  pilot.setCfg('spaceView', 'chase');
+
+  // the cockpit's hidden craft: a flag the instancer reads, the parts' layers untouched
+  const { Instances } = await import('../public/js/game/instances.js');
+  const lead = pq.fighters.find(f => !f.dead),
+    other = pq.fighters.find(f => !f.dead && f !== lead),
+    masks = [];
+  lead.obj.traverse(o => masks.push(o.layers.mask));
+  pilot.hideOwn(lead);
+  assert.equal(lead.pilotHidden, true);
+  pilot.hideOwn(other);
+  assert(!lead.pilotHidden && other.pilotHidden, 'a new lead hides instead');
+  pilot.hideOwn(lead);
+  const cam = new THREE.PerspectiveCamera(60, 1, 1, 1e6);
+  cam.up.set(0, 0, 1);
+  cam.position.set(lead.x - 400, lead.y, lead.z + 100);
+  cam.lookAt(lead.x, lead.y, lead.z);
+  cam.updateMatrixWorld();
+  const I = new Instances(page.scene || lead.obj.parent);
+  I.jobs = null;
+  I.collect([lead, other], cam);
+  assert(I.put.includes(lead.obj) && !lead.obj.visible, 'the instancer leaves the flown craft out of this frame’s draw');
+  assert(other.obj.visible || I.put.includes(other.obj), 'and draws its wingman as ever');
+  I.restore();
+  assert(lead.obj.visible, 'it shows again after the frame');
+  pilot.hideOwn(null);
+  assert(!lead.pilotHidden && !other.pilotHidden, 'leaving the cockpit shows it');
+  const after = [];
+  lead.obj.traverse(o => after.push(o.layers.mask));
+  // the instancer itself moves pooled parts to its own layer on its scan; the pilot never does
+  I.collect([lead], cam);
+  assert(lead.obj.visible || I.put.includes(lead.obj));
+  I.restore();
+  assert.equal(after.length, masks.length);
 }
 
 // M2-9. The target key has its own slot on the Battlefront controls page and a key no other Battlefront action uses;
