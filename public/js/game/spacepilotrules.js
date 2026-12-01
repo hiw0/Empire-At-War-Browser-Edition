@@ -2,7 +2,7 @@
 // Runs on the battle thread and in lockstep on every peer, so it reads only the battle and the commands it is given:
 // relative imports, no DOM, no Math.random or clock. The page only sends intent (a 'pilot' command); the battle moves
 // and damages the craft through the direct control branches the sim already has.
-import { directState } from './sim.js';
+import { directState, spacePop, isSquadronType } from './sim.js';
 
 export const PILOT = {
   // how far below and above the plane a free aim point may lie
@@ -17,7 +17,18 @@ export const PILOT = {
   // the bits of a fly command's flags
   flag: { spot: 1, face: 2, goal: 4, pace: 8, loops: 16, auto: 32 },
   // the classes the deploy screen lists, in its order
-  kinds: ['fighter', 'bomber', 'corvette', 'frigate', 'capital', 'hero']
+  kinds: ['fighter', 'bomber', 'corvette', 'frigate', 'capital', 'hero'],
+  // Battlefront rules (milestone 3). A loss costs its side its population value times this many tickets (at one a
+  // population point the land option's 150 would outlast any space skirmish), a fighter its squadron's share, a
+  // destroyed subsystem one ticket. A new craft launched from a hangar costs the same as losing it.
+  ticketsPerPop: 5,
+  subsystemTickets: 1,
+  // the land Battlefront's SCORE and HERO.points (shooter.js, which the battle thread cannot import): a fighter scores
+  // as a soldier, a corvette or frigate as a vehicle, a capital ship or a hero twice that
+  score: { fighter: 100, ship: 250, capital: 500, subsystem: 50, assistMin: 10, assistMax: 90, assistStep: 5 },
+  heroPoints: 1500,
+  // the pages hear the tickets and the scores this often (battle steps), when they changed
+  boardEvery: 6
 };
 
 const query = k => typeof location !== 'undefined' && new URLSearchParams(location.search).has(k);
@@ -92,6 +103,51 @@ export function craftChoices(world, player) {
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
+// What losing `e` costs its side: its population value in tickets, a fighter its squadron's share of it.
+export function ticketCost(e) {
+  if (!e || !e.type) return 0;
+  const t = e.isFighter && e.squad ? e.squad.type : e.type,
+    n = e.isFighter && e.squad ? t.list('Squadron_Units').length || 1 : 1;
+  return (spacePop(t) * PILOT.ticketsPerPop) / n;
+}
+
+export const typeTickets = t => spacePop(t) * PILOT.ticketsPerPop;
+
+// The points a kill of `u` is worth.
+export function killPoints(u) {
+  const S = PILOT.score,
+    k = u.isFighter ? (hero(u.squad?.type) || hero(u.type) ? 'hero' : 'fighter') : craftKind(u);
+  return k === 'fighter' || k === 'bomber' ? S.fighter : k === 'capital' || k === 'hero' ? S.capital : S.ship;
+}
+
+// An assist: the share of the kill's points the damage dealt earns, in steps, between the land Battlefront's bounds.
+export function assistPoints(u, dealt) {
+  const S = PILOT.score,
+    full = killPoints(u),
+    pool = Math.max(1, (u.maxHealth || 0) + (u.maxShield || 0)),
+    raw = (Math.min(1, dealt / pool) * full) / S.assistStep;
+  return Math.max(S.assistMin, Math.min(Math.round((full * S.assistMax) / 100), Math.round(raw) * S.assistStep));
+}
+
+const bayOf = u => u.hardpoints?.find(h => h.kind === 'HARD_POINT_FIGHTER_BAY' && h.alive) || null;
+
+// The hangars `player` can launch a new craft from: a station or carrier of theirs with a working fighter bay, one
+// entry per squadron type it carries. Skirmish only: a galactic battle fights with the fleet it brought, and an
+// Instant Battle with its armies. Destroying a hangar (or its bays) takes it off the list.
+export function hangarsOf(world, player) {
+  const out = [];
+  if (!world.skirmish || world.campaign) return out;
+  for (const u of world.units) {
+    if (u.player !== player || u.dead || !u.garrison?.length || u.noGarrison || jumping(u) || u.suspended) continue;
+    const bay = bayOf(u);
+    if (!bay) continue;
+    for (const g of u.garrison)
+      if (g.type && g.remaining !== 0 && isSquadronType(g.type) && !out.some(o => o.b === u && o.type === g.type))
+        out.push({ b: u, g, type: g.type, cost: typeTickets(g.type) });
+  }
+  return out;
+}
+
 export class Pilots {
   // `say(kind, pid, ...)` hands an event to the pages (['game','pilotEvent',…]); every peer gets every event.
   constructor(world, opts, say) {
@@ -99,23 +155,82 @@ export class Pilots {
     this.opts = opts || {};
     this.say = say || (() => {});
     this.by = new Map();
+    // per player who ever flew: kills, assists, deaths, points and when the next hero opens
+    this.score = new Map();
+    // per side: its tickets (null without the ticket rule) and what it lost
+    this.sides = new Map();
+    const T = +this.opts.tickets;
+    for (const team of world.teams)
+      if (!team.mapSide && team.players.some(p => p.id >= 0))
+        this.sides.set(team, { t: T > 0 ? T : null, start: T > 0 ? T : 0, ships: 0, fighters: 0, out: false });
+    // hits, kills and hurt gathered over a step, told once per pilot at its end
+    this.marks = new Map();
+    // the attacker of the applyDamage now running: a kill inside it is credited to it
+    this.hit = null;
+    this.spawnAt = new Map();
+    this.boardIn = 0;
+    this.boardKey = '';
     this.install();
   }
 
-  // Remembers who last hit a flown craft, for the kill cam. A wrapper on this battle's applyDamage, not a chain on
-  // onUnitHit (AIPlans replaces that one, and area damage reaches it without `from`). It only reads.
+  // Credit and losses through wrappers on this battle's applyDamage, kill and destroyHardpoint, not a chain on
+  // onUnitHit (AIPlans replaces that one, and area damage reaches it without `from`). They only read: the battle
+  // takes the same damage, and only the ticket rule ends it.
   install() {
     const w = this.world,
       apply = w.applyDamage,
-      by = this.by;
+      kill = w.kill,
+      lose = w.destroyHardpoint,
+      self = this;
     w.applyDamage = function (target, amount, opts) {
-      const D = target.direct || target.squad?.direct,
-        from = opts && opts.from;
-      if (D && D.pilot !== undefined && from && from.player) {
-        const r = by.get(D.pilot);
-        if (r) r.hurtBy = from;
+      const from = (opts && opts.from) || null,
+        pid = from ? from.bfPid : undefined,
+        D = target.direct || target.squad?.direct,
+        flown = !!D && D.pilot !== undefined,
+        was = self.hit;
+      self.hit = from;
+      if (pid === undefined && !flown) {
+        const out = apply.call(this, target, amount, opts);
+        self.hit = was;
+        return out;
       }
-      return apply.call(this, target, amount, opts);
+      // a craft shot down names its last attacker for the kill cam
+      const r = flown && from && from.player ? self.by.get(D.pilot) : null;
+      if (r) r.hurtBy = from;
+      const before = Math.max(0, target.health) + (target.shield || 0);
+      apply.call(this, target, amount, opts);
+      self.hit = was;
+      const loss = before - Math.max(0, target.health) - (target.shield || 0);
+      if (!(loss > 0)) return;
+      if (pid !== undefined && from.player && target.player && from.player.team !== target.player.team) {
+        const m = (target.bfDealt ||= new Map());
+        m.set(pid, (m.get(pid) || 0) + loss);
+        self.mark(pid).hits++;
+      }
+      if (r) {
+        // the pain arcs: the real share of the hit craft's hull and shield lost, from where the hardest hit came
+        const M = self.mark(D.pilot),
+          pool = (target.maxHealth || 0) + (target.maxShield || 0),
+          f = pool > 0 ? loss / pool : 0;
+        M.hurt += f;
+        if (f >= M.top) {
+          M.top = f;
+          M.hx = from.x;
+          M.hy = from.y;
+        }
+      }
+    };
+    w.kill = function (u, attacker) {
+      if (u.dead) return kill.call(this, u, attacker);
+      const cost = ticketCost(u),
+        from = self.hit;
+      kill.call(this, u, attacker);
+      if (u.dead) self.died(u, from, cost);
+    };
+    w.destroyHardpoint = function (unit, hp, attacker) {
+      const was = hp.alive;
+      lose.call(this, unit, hp, attacker);
+      if (was && !hp.alive) self.subsystem(unit, hp, self.hit);
     };
     // The takeover makes the side's Is_Human() false, so unit scripts (an Interdictor's missile shield, a hero's
     // plan) would switch abilities on the flown craft by themselves. The pilot alone does that while it flies.
@@ -131,12 +246,94 @@ export class Pilots {
   // keeps what each ability had, for the AI that gets the craft back.
   quiet(r) {
     const e = r.e;
-    for (const u of e.isSquad ? e.fighters : [e])
+    for (const u of e.isSquad ? e.fighters : [e]) {
+      // its shots are the pilot's (a wingman, and one a carrier sends to fill the squadron, too)
+      u.bfPid = r.pid;
       for (const st of u.abilities || [])
         if (st.auto) {
           r.auto.set(st, true);
           st.auto = false;
         } else if (!r.auto.has(st)) r.auto.set(st, false);
+    }
+  }
+
+  mark(pid) {
+    let M = this.marks.get(pid);
+    if (!M) this.marks.set(pid, (M = { hits: 0, hurt: 0, top: 0, hx: 0, hy: 0 }));
+    return M;
+  }
+
+  ledger(pid) {
+    let L = this.score.get(pid);
+    if (!L) this.score.set(pid, (L = { kills: 0, assists: 0, deaths: 0, points: 0, heroAt: PILOT.heroPoints, hero: null }));
+    return L;
+  }
+
+  // A hero opens with points, as on land: each one taken spends them, and the same hero taken again costs nothing.
+  // In a galactic battle (milestone 4) the hero was paid for on the galaxy map.
+  heroOpen(player, e) {
+    const L = this.ledger(player.id);
+    return !!this.world.campaign || L.hero === e || L.points >= L.heroAt;
+  }
+
+  side(team) {
+    return team ? this.sides.get(team) : null;
+  }
+
+  // A unit died: its side loses its tickets, the pilot whose shot killed it gets the kill, and every other pilot who
+  // hurt it an assist. The feed hears of ships, and of fighters a pilot shot down or flew.
+  died(u, from, cost) {
+    if (!(u.player?.id >= 0) || u.underConstruction) return;
+    const S = this.side(u.player.team);
+    if (S) {
+      if (S.t !== null) S.t -= cost;
+      if (u.isFighter) S.fighters++;
+      else if (!u.isPad) S.ships++;
+    }
+    const pid = from ? from.bfPid : undefined,
+      foe = pid !== undefined && !!from.player && from.player.team !== u.player.team;
+    if (foe) {
+      const L = this.ledger(pid),
+        pts = killPoints(u);
+      L.kills++;
+      L.points += pts;
+      this.say('kill', pid, (u.squad || u).type.name, pts, 'kill');
+    }
+    if (u.bfDealt)
+      for (const [p, dealt] of u.bfDealt)
+        if (p !== pid || !foe) {
+          const L = this.ledger(p),
+            pts = assistPoints(u, dealt);
+          L.assists++;
+          L.points += pts;
+          this.say('kill', p, (u.squad || u).type.name, pts, 'assist');
+        }
+    const D = u.direct || u.squad?.direct,
+      lost = D ? D.pilot : undefined;
+    if (!u.isFighter || pid !== undefined || lost !== undefined)
+      this.say(
+        'feed',
+        -1,
+        from && from.type ? (from.squad || from).type.name : '',
+        from?.player ? from.player.id : -1,
+        foe ? pid : -1,
+        (u.squad || u).type.name,
+        u.player.id,
+        lost === undefined ? -1 : lost
+      );
+  }
+
+  // A subsystem destroyed: one ticket, and points for the pilot who shot it out.
+  subsystem(unit, hp, from) {
+    if (!(unit.player?.id >= 0)) return;
+    const S = this.side(unit.player.team);
+    if (S && S.t !== null) S.t -= PILOT.subsystemTickets;
+    const pid = from ? from.bfPid : undefined;
+    if (pid !== undefined && from.player && from.player.team !== unit.player.team) {
+      const L = this.ledger(pid);
+      L.points += PILOT.score.subsystem;
+      this.say('kill', pid, hp.kind, PILOT.score.subsystem, 'subsystem');
+    }
   }
 
   craftOf(player) {
@@ -147,15 +344,29 @@ export class Pilots {
     const first = Array.isArray(cmd.u) ? cmd.u[0] : 0;
     if (cmd.op === 'take') return this.take(player, craftOf(find(first)));
     if (cmd.op === 'fly') return this.fly(player, craftOf(find(first)), cmd, find);
+    if (cmd.op === 'spawn') return this.spawn(player, cmd, find);
     if (cmd.op === 'leave') this.release(player);
     return {};
   }
 
+  refuse(player, why) {
+    this.say('refused', player.id, why);
+    return { why };
+  }
+
   take(player, e) {
-    const why = refusal(player, e);
-    if (why) {
-      this.say('refused', player.id, why);
-      return { why };
+    let why = refusal(player, e);
+    if (!why && craftKind(e) === 'hero' && !this.heroOpen(player, e)) {
+      const L = this.ledger(player.id);
+      why = `${L.heroAt - L.points} more points to fly a hero`;
+    }
+    if (why) return this.refuse(player, why);
+    if (craftKind(e) === 'hero' && !this.world.campaign) {
+      const L = this.ledger(player.id);
+      if (L.hero !== e) {
+        L.heroAt = L.points + PILOT.heroPoints;
+        L.hero = e;
+      }
     }
     if (this.by.get(player.id)?.e !== e) this.release(player);
     e.setOrder({ kind: 'idle' });
@@ -167,10 +378,43 @@ export class Pilots {
     e.noAI = true;
     const r = this.by.get(player.id);
     if (r && r.e === e) r.hurtBy = null;
-    else this.by.set(player.id, { e, hurtBy: null, auto: new Map(), boost: false, energy: 1, boosting: false });
+    else this.by.set(player.id, { e, pid: player.id, hurtBy: null, auto: new Map(), boost: false, energy: 1, boosting: false });
     this.quiet(this.by.get(player.id));
     this.say('took', player.id, e);
     return {};
+  }
+
+  // A craft from one of the player's hangars (skirmish only): a squadron of that type already out of it and not
+  // flown by anyone first, else a new one from the bay for its tickets. One launch a step, so a page sending twice
+  // never gets two craft.
+  spawn(player, cmd, find) {
+    const w = this.world,
+      b = cmd.b ? find(cmd.b) : null,
+      name = String(cmd.type || '');
+    if (!w.skirmish || w.campaign) return this.refuse(player, 'Craft are launched from hangars only in a skirmish');
+    if (this.spawnAt.get(player.id) === w.time) return this.refuse(player, 'One launch at a time');
+    const H = hangarsOf(w, player).find(h => h.b === b && h.type.name === name);
+    if (!H) return this.refuse(player, 'That hangar cannot launch it');
+    this.spawnAt.set(player.id, w.time);
+    const ready = H.g.live.find(s => s.player === player && !refusal(player, s) && !piloted(s));
+    if (ready) return this.take(player, ready);
+    const S = this.side(player.team);
+    if (S && S.t !== null && S.t < H.cost) return this.refuse(player, 'Not enough reinforcement tickets to launch it');
+    const p = bayOf(b).worldPos({}),
+      s = w.spawn(H.type, player, p.x, p.y, b.heading);
+    if (!s) return this.refuse(player, 'The hangar cannot launch it now');
+    if (S && S.t !== null) S.t -= H.cost;
+    s.carrier = b;
+    H.g.live.push(s);
+    if (H.g.remaining > 0) H.g.remaining--;
+    H.g.spawned = (H.g.spawned || 0) + 1;
+    if (s.isSquad)
+      for (const f of s.fighters) {
+        f.z = b.z;
+        f.launchZ = 1;
+      }
+    w.recountPop();
+    return this.take(player, s);
   }
 
   // m = [turn, throttle, fire, boost, face, gx, gy, gz, flags, hp]; the classic form stops after gz (flags 0, no
@@ -260,6 +504,7 @@ export class Pilots {
       e.direct = null;
       if (!e.isSquad) e.targetHp = null;
     }
+    for (const u of e.isSquad ? e.fighters : [e]) if (u.bfPid === pid) u.bfPid = undefined;
     e.noAI = e.bfNoAI;
     e.bfNoAI = undefined;
     for (const [st, on] of r.auto) if (on) st.auto = true;
@@ -271,6 +516,7 @@ export class Pilots {
       const e = r.e;
       if (gone(e)) {
         this.by.delete(pid);
+        this.ledger(pid).deaths++;
         const k = r.hurtBy;
         this.say('down', pid, e, k && k.player ? k : null);
         continue;
@@ -282,6 +528,42 @@ export class Pilots {
         this.boost(r, e.direct, dt);
       }
     }
+    for (const [pid, M] of this.marks) {
+      if (M.hits) this.say('hit', pid, M.hits);
+      if (M.hurt > 0) this.say('hurt', pid, Math.round(M.hx), Math.round(M.hy), Math.min(1, M.hurt));
+    }
+    this.marks.clear();
+    this.tickets();
+    if (--this.boardIn <= 0) {
+      this.boardIn = PILOT.boardEvery;
+      this.board();
+    }
+  }
+
+  // A side out of tickets: every page is told, and in a skirmish it is beaten as if its station fell. An Instant Battle
+  // keeps its own rules (instantrules.js) and a galactic battle its normal victory, so there the bar only shows.
+  tickets() {
+    const w = this.world;
+    for (const [team, S] of this.sides) {
+      if (S.t === null || S.out || S.t > 1e-6) continue;
+      S.out = true;
+      this.say('out', -1, team.id);
+      if (w.skirmish && !w.campaign && !team.defeated && !w.winner) w.checkVictory(team);
+    }
+  }
+
+  // The tickets and the scoreboard, as flat rows: [team, tickets, start, ships lost, fighters lost] and
+  // [player, kills, assists, deaths, points, next hero at]; -1 tickets when the rule is off.
+  board() {
+    const T = [],
+      P = [];
+    for (const [team, S] of this.sides)
+      T.push(team.id, S.t === null ? -1 : Math.max(0, Math.ceil(S.t - 1e-6)), S.t === null ? -1 : S.start, S.ships, S.fighters);
+    for (const [pid, L] of this.score) P.push(pid, L.kills, L.assists, L.deaths, L.points, L.heroAt);
+    const key = T.join() + '|' + P.join();
+    if (key === this.boardKey) return;
+    this.boardKey = key;
+    this.say('board', -1, T, P);
   }
 
   // The energy boost: spent while the pilot holds it, refilled while not; once empty it needs a share back first.
