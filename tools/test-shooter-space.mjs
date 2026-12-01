@@ -4,6 +4,8 @@
 // Milestone 2 ("feels like a starfighter"): the classic command keeps milestone 1's battle, the sim intents (goal and
 // height band, heading goal under input delay, turrets on their own, loops, boost, subsystems), the page's lock and
 // cycle, barrel roll, flight schemes and settings, and the target key's slot.
+// Milestone 3 ("Battlefront rules"): tickets and the skirmish ticket victory, kill, assist, hit and hurt credit through
+// the damage wrappers, hero unlock, launches from hangars, and the page's board, feed, markers and pain arcs.
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
@@ -39,10 +41,12 @@ const { stateHash } = await import('../public/js/game/netgame.js');
 const { SkirmishAI } = await import('../public/js/game/ai.js');
 const { aiUseAbilities } = await import('../public/js/game/abilities.js');
 const { loadSpaceBrain } = await import('../public/js/game/spacebrain.js');
-const { Pilots, craftChoices, craftKind, pilotWanted, PILOT } = await import('../public/js/game/spacepilotrules.js');
+const { Pilots, craftChoices, craftKind, pilotWanted, PILOT, ticketCost, typeTickets, killPoints, hangarsOf } = await import(
+  '../public/js/game/spacepilotrules.js'
+);
 const P = await import('../public/js/game/spacepilot.js');
 const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
-const { CFG_KEY } = await import('../public/js/game/shooter.js');
+const { CFG_KEY, SCORE, HERO } = await import('../public/js/game/shooter.js');
 
 const TICK = 1 / 30;
 const nothing = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => 0 : nothing), apply: () => undefined });
@@ -107,12 +111,14 @@ const ship = pickType('Tartan_Patrol_Cruiser', 'EMPIRE'),
   // a Rebel ship with subsystems to single out
   capital = ['Nebulon_B_Frigate', 'Calamari_Cruiser'].map(n => db.type(n)).find(Boolean),
   // the design's acceptance: Y-wings bomb a Star Destroyer's shield generator
-  bomber = db.type('Y-Wing_Squadron');
+  bomber = db.type('Y-Wing_Squadron'),
+  // a hero to unlock with points (milestone 3)
+  heroType = ['Millennium_Falcon', 'Slave_I', 'Darth_Vader_TIE_Advanced'].map(n => db.type(n)).find(Boolean);
 assert(ship && squadron && target && station, 'an Empire ship, squadron and station and a Rebel ship');
 
 const names = new Set(),
   seen = new Set();
-for (const t of [ship, squadron, target, station, autoShip, frigate, capital, bomber].filter(Boolean)) S.modelsForType(t, null, names, seen);
+for (const t of [ship, squadron, target, station, autoShip, frigate, capital, bomber, heroType].filter(Boolean)) S.modelsForType(t, null, names, seen);
 await preloadModels([...names].filter(Boolean));
 
 function build(events, extra = null) {
@@ -253,13 +259,13 @@ const fly = (turn, throttle, fire, x = 0, y = 0, z = 0, flags = 0) => [turn, thr
 }
 
 // The page and the battle thread, joined by the mirror as in a worker battle.
-function joined(extra = null) {
+function joined(extra = null, opts = {}) {
   const events = [],
     spawns = [];
   const worker = build(events, extra);
   events.length = 0;
   hookBattle(worker, events, spawns);
-  worker.pilots = new Pilots(worker, {}, (...a) => events.push(['game', 'pilotEvent', a.map(x => plain(x))]));
+  worker.pilots = new Pilots(worker, opts, (...a) => events.push(['game', 'pilotEvent', a.map(x => plain(x))]));
   const page = build(null, extra);
   const sent = [];
   const game = new Proxy(
@@ -1034,6 +1040,360 @@ if (bomber && autoShip) {
     );
 }
 
+// ---- Milestone 3: "Battlefront rules" ----
+const told = list => (...a) => list.push(a);
+const runRules = (w, n) => {
+  for (let i = 0; i < n; i++) {
+    step(w);
+    w.pilots.step(TICK);
+  }
+};
+
+// M3-0. The battle thread's numbers are the land Battlefront's (shooter.js, which it cannot import).
+{
+  assert.equal(PILOT.score.fighter, SCORE.foot, 'a fighter scores as a soldier');
+  assert.equal(PILOT.score.ship, SCORE.car, 'a ship as a vehicle');
+  for (const k of ['assistMin', 'assistMax', 'assistStep']) assert.equal(PILOT.score[k], SCORE[k], k);
+  assert.equal(PILOT.heroPoints, HERO.points, 'a hero opens at the land points');
+}
+
+// M3-1. Tickets drop by ticketCost: a ship its population value (times the space scale), a fighter its squadron's
+// share, a destroyed subsystem one; a unit already dead costs nothing more.
+{
+  let big = null;
+  const w = build(null, (w, [, foe]) => {
+    if (capital) big = w.spawn(capital, foe, 6000, -6000, Math.PI);
+  });
+  const [me, foe] = w.players;
+  const ev = [];
+  const pilots = (w.pilots = new Pilots(w, { tickets: 150 }, told(ev)));
+  const T = p => pilots.sides.get(p.team).t;
+  const [near] = w.units.filter(u => u.player === foe),
+    far = big || near;
+  assert.equal(ticketCost(near), S.spacePop(target) * PILOT.ticketsPerPop, 'a ship costs its population value');
+  assert.equal(typeTickets(target), ticketCost(near));
+  w.kill(near, me);
+  assert.equal(T(foe), 150 - ticketCost(near), 'losing a ship costs its tickets');
+  w.kill(near, me);
+  assert.equal(T(foe), 150 - ticketCost(near), 'a dead ship costs nothing more');
+  const sq = w.squads.find(s => s.player === me),
+    f = sq.fighters[0],
+    n = squadron.list('Squadron_Units').length;
+  assert(Math.abs(ticketCost(f) - (S.spacePop(squadron) * PILOT.ticketsPerPop) / n) < 1e-9, 'a fighter costs its share of the squadron');
+  const c = ticketCost(f);
+  w.kill(f, foe);
+  assert(Math.abs(T(me) - (150 - c)) < 1e-9, 'losing a fighter costs its share');
+  const hp = far.hardpoints.find(h => h.destroyable && h.alive);
+  if (hp) {
+    const before = T(foe);
+    w.destroyHardpoint(far, hp, me);
+    assert.equal(T(foe), before - PILOT.subsystemTickets, 'a destroyed subsystem costs one');
+  } else console.log('  (no subsystem on the target: the subsystem ticket is not checked)');
+  assert.equal(pilots.sides.get(foe.team).ships, 1, 'the side counts the ship it lost');
+  assert.equal(pilots.sides.get(me.team).fighters, 1, 'and the fighter');
+  runRules(w, 1);
+  const board = ev.filter(e => e[0] === 'board').at(-1);
+  assert(board && board[1] === -1, 'every page hears the board');
+  const rows = board[2];
+  assert.deepEqual(rows.slice(0, 3), [me.team.id, Math.ceil(T(me) - 1e-6), 150], 'with each side’s tickets (rounded up) and start');
+  assert.equal(rows[5 + 1], Math.ceil(T(foe) - 1e-6));
+  // nobody's flight, no rule: the stock battle without tickets keeps its old numbers
+  const off = build(null);
+  const op = (off.pilots = new Pilots(off, {}, () => {}));
+  off.kill(off.units.find(u => u.player === off.players[1]), off.players[0]);
+  assert.equal(op.sides.get(off.players[1].team).t, null, 'without setup tickets there is no ticket rule');
+}
+
+// M3-2. Out of tickets: a skirmish ends (gameover), an Instant Battle and a galactic battle do not.
+for (const [what, set, ends] of [
+  ['a skirmish', w => (w.skirmish = true), true],
+  ['an Instant Battle', w => (w.skirmish = false), false],
+  ['a galactic battle', w => (w.campaign = true), false]
+]) {
+  const w = build(null);
+  set(w);
+  const [me, foe] = w.players;
+  const world = [],
+    ev = [];
+  w.onEvent = (k, d) => world.push([k, d]);
+  const pilots = (w.pilots = new Pilots(w, { tickets: ticketCost(w.units.find(u => u.player === foe)) }, told(ev)));
+  runRules(w, 3);
+  assert(!world.some(e => e[0] === 'gameover'), `${what}: no end while both sides have tickets`);
+  w.kill(
+    w.units.find(u => u.player === foe),
+    me
+  );
+  runRules(w, 2);
+  assert.equal(pilots.sides.get(foe.team).t, 0, `${what}: the side is out of tickets`);
+  assert(ev.some(e => e[0] === 'out' && e[1] === -1 && e[2] === foe.team.id), `${what}: every page hears it`);
+  const over = world.filter(e => e[0] === 'gameover');
+  if (ends) {
+    assert.equal(over.length, 1, `${what}: gameover`);
+    assert.equal(over[0][1].winner, me.team, `${what}: the other side wins`);
+  } else assert.equal(over.length, 0, `${what}: no gameover, the bar only shows`);
+  runRules(w, 3);
+  assert(world.filter(e => e[0] === 'gameover').length === (ends ? 1 : 0), `${what}: told once`);
+}
+
+// M3-3. Credit through the damage wrappers: hit, kill and assist events reach the pilot who earned them (and not
+// another), a hit on the flown craft is a hurt with where it came from, AIPlans' onUnitHit still fires, the feed
+// hears it all, and the scoreboard's kills match the kills told.
+{
+  const w = build(null, (w, [me, foe]) => {
+    w.spawn(target, foe, 2500, 600, Math.PI);
+    w.spawn(target, foe, 2500, -600, Math.PI);
+  });
+  const [me, foe] = w.players;
+  const ev = [],
+    hits = [];
+  const pilots = (w.pilots = new Pilots(w, { tickets: 150 }, told(ev)));
+  w.onUnitHit = (t, from, loss) => hits.push([t, from, loss]);
+  const sq = w.squads.find(s => s.player === me),
+    shipA = w.units.find(u => u.type === ship),
+    [t1, t2, t3, foeCraft] = w.units.filter(u => u.player === foe);
+  pilotCmd(w, me, { op: 'take', u: [sq.id] });
+  const fighter = sq.fighters[0];
+  assert(sq.fighters.every(f => f.bfPid === me.id), 'the flown squadron’s fighters shoot for the pilot');
+  w.damage(t1, 10, { from: fighter, attacker: me });
+  assert.equal(hits.length, 1, 'AIPlans’ onUnitHit still fires through the wrapper');
+  assert(hits[0][0] === t1 && hits[0][1] === fighter && hits[0][2] > 0, 'with the real loss');
+  runRules(w, 1);
+  assert(ev.some(e => e[0] === 'hit' && e[1] === me.id && e[2] === 1), 'a hit marker for the pilot');
+  ev.length = 0;
+  w.damage(t1, 1e7, { from: fighter, attacker: me });
+  assert(t1.dead);
+  const kill = ev.find(e => e[0] === 'kill');
+  assert(kill && kill[1] === me.id && kill[2] === target.name && kill[4] === 'kill', 'a kill for the pilot');
+  assert.equal(kill[3], killPoints(t1), 'worth its points');
+  assert.equal(killPoints(t1), PILOT.score.ship, 'a corvette scores as a vehicle');
+  assert.equal(killPoints(sq.fighters[1]), PILOT.score.fighter, 'a fighter as a soldier');
+  const feed = ev.find(e => e[0] === 'feed');
+  assert.deepEqual(feed, ['feed', -1, squadron.name, me.id, me.id, target.name, foe.id, -1], 'the feed names the pilot and the kill');
+  // an assist: the pilot hurts, the AI's ship finishes
+  ev.length = 0;
+  w.damage(t2, 60, { from: fighter, attacker: me });
+  w.damage(t2, 1e7, { from: shipA, attacker: me });
+  assert(t2.dead);
+  const assist = ev.find(e => e[0] === 'kill' && e[4] === 'assist');
+  assert(assist && assist[1] === me.id, 'an assist for the pilot');
+  assert(assist[3] >= PILOT.score.assistMin && assist[3] <= (PILOT.score.ship * PILOT.score.assistMax) / 100, 'worth part of the kill');
+  assert(!ev.some(e => e[0] === 'kill' && e[4] === 'kill'), 'the AI’s kill is nobody’s');
+  assert.equal(ev.find(e => e[0] === 'feed')[4], -1, 'and the feed names no pilot for it');
+  // a second pilot: its kill is its own
+  pilotCmd(w, foe, { op: 'take', u: [foeCraft.id] });
+  ev.length = 0;
+  w.damage(shipA, 1e7, { from: foeCraft, attacker: foe });
+  assert(shipA.dead);
+  assert(ev.some(e => e[0] === 'kill' && e[1] === foe.id && e[4] === 'kill'), 'the other pilot’s kill goes to it');
+  assert(!ev.some(e => e[0] === 'kill' && e[1] === me.id), 'and not to the first');
+  // hurt: the flown squadron is hit, from where the shot came
+  ev.length = 0;
+  w.damage(fighter, 1, { from: t3, attacker: foe });
+  runRules(w, 1);
+  const hurt = ev.find(e => e[0] === 'hurt');
+  assert(hurt && hurt[1] === me.id, 'the pilot hears it was hit');
+  assert.deepEqual(hurt.slice(2, 4), [Math.round(t3.x), Math.round(t3.y)], 'from the attacker’s place');
+  assert(hurt[4] > 0 && hurt[4] <= 1, 'with the share lost');
+  assert(!ev.some(e => e[0] === 'hurt' && e[1] === foe.id), 'only the pilot who was hit');
+  // a fighter of the flown squadron shot down is in the feed with the pilot's own id
+  ev.length = 0;
+  w.damage(sq.fighters.at(-1), 1e7, { from: t3, attacker: foe });
+  assert(ev.some(e => e[0] === 'feed' && e[7] === me.id), 'the pilot’s own loss is in the feed');
+  // the scoreboard
+  runRules(w, PILOT.boardEvery);
+  const board = ev.filter(e => e[0] === 'board').at(-1),
+    P = board[3],
+    row = pid => P.slice(P.indexOf(pid), P.indexOf(pid) + 6);
+  assert.equal(row(me.id)[1], 1, 'the scoreboard has the pilot’s kill');
+  assert.equal(row(me.id)[2], 1, 'and assist');
+  assert.equal(row(me.id)[4], killPoints(t1) + assist[3], 'and points');
+  assert.equal(row(foe.id)[1], 1, 'and the other pilot’s kill');
+  // a released craft shoots for nobody
+  pilotCmd(w, me, { op: 'leave' });
+  assert(sq.fighters.every(f => f.bfPid === undefined), 'leaving takes the pilot’s tag off');
+}
+
+// M3-4. Hero unlock: a hero is refused until the points are there, taking it spends them, the same hero can be taken
+// again, another needs new points; a galactic battle's heroes are paid for already.
+if (heroType) {
+  let hero, other;
+  const w = build(null, (w, [me]) => {
+    hero = w.spawn(heroType, me, -2600, 0, 0);
+    other = w.spawn(heroType, me, -2600, 600, 0);
+  });
+  const [me] = w.players;
+  const ev = [];
+  const pilots = (w.pilots = new Pilots(w, {}, told(ev)));
+  const e = hero.isSquad || !hero.squad ? hero : hero.squad;
+  assert.equal(craftKind(e), 'hero', `${heroType.name} is a hero`);
+  assert(pilotCmd(w, me, { op: 'take', u: [e.id] }).why, 'a hero is refused without points');
+  assert(ev.at(-1)[0] === 'refused' && /points/.test(ev.at(-1)[2]), 'and the page is told how many');
+  pilots.ledger(me.id).points = HERO.points;
+  assert.deepEqual(pilotCmd(w, me, { op: 'take', u: [e.id] }), {}, 'with the points it is taken');
+  assert.equal(pilots.ledger(me.id).heroAt, HERO.points * 2, 'which spends them');
+  pilotCmd(w, me, { op: 'leave' });
+  assert.deepEqual(pilotCmd(w, me, { op: 'take', u: [e.id] }), {}, 'the same hero again costs nothing');
+  pilotCmd(w, me, { op: 'leave' });
+  assert(pilotCmd(w, me, { op: 'take', u: [other.id] }).why, 'another hero needs new points');
+  w.campaign = true;
+  assert.deepEqual(pilotCmd(w, me, { op: 'take', u: [other.id] }), {}, 'a galactic battle’s hero is paid for');
+} else console.log('  (no space hero in the data: hero unlock is not checked)');
+
+// M3-5. Launching from a hangar (skirmish only): a squadron already out of a carrier first, else a new one for its
+// tickets (a skirmish station, which launches none by itself, always so); one launch a step; destroying the hangar's
+// bays takes it off.
+{
+  let st, sd;
+  const w = build(null, (w, [me]) => {
+    st = w.spawn(station, me, -4000, 0, 0);
+    if (autoShip) sd = w.spawn(autoShip, me, -4000, 3000, 0);
+  });
+  const [me, foe] = w.players;
+  const ev = [];
+  const pilots = (w.pilots = new Pilots(w, { tickets: 150 }, told(ev)));
+  const H = () => hangarsOf(w, me),
+    T = () => pilots.sides.get(me.team).t;
+  const h = H().find(h => h.b === st);
+  assert(h, `the station is a hangar (${H().map(h => h.b.type.name + ' ' + h.type.name).join(', ')})`);
+  assert.equal(h.cost, typeTickets(h.type));
+  // the station: a new squadron for its tickets
+  const t0 = T(),
+    before = new Set(w.squads);
+  assert.deepEqual(pilotCmd(w, me, { op: 'spawn', b: st.id, type: h.type.name }), {}, 'a launch');
+  const fresh = pilots.craftOf(me);
+  assert(fresh && !before.has(fresh) && fresh.type === h.type, 'is a new squadron of that type');
+  assert(h.g.live.includes(fresh) && fresh.carrier === st, 'from the hangar');
+  assert(fresh.direct && fresh.direct.pilot === me.id, 'flown by the pilot');
+  assert.equal(T(), t0 - typeTickets(h.type), 'for its tickets');
+  assert(/One launch/.test(pilotCmd(w, me, { op: 'spawn', b: st.id, type: h.type.name }).why || ''), 'a second launch in the same step is refused');
+  assert.equal(pilots.craftOf(me), fresh, 'and changes nothing');
+  assert(pilotCmd(w, foe, { op: 'spawn', b: st.id, type: h.type.name }).why, 'not from another player’s hangar');
+  assert(pilotCmd(w, me, { op: 'spawn', b: st.id, type: target.name }).why, 'nor a type it does not carry');
+  runRules(w, 1);
+  // a carrier: the squadron it already launched, for no tickets
+  const c = sd && H().find(h => h.b === sd);
+  if (c) {
+    for (let i = 0; i < 1800 && !c.g.live.some(s => !s.dead && !s.direct); i++) runRules(w, 1);
+    if (!c.g.live.some(s => !s.dead)) w.deploySquad(sd);
+    const out = c.g.live.find(s => !s.dead && !s.direct);
+    assert(out, `${autoShip.name} launched a squadron`);
+    const t1 = T();
+    assert.deepEqual(pilotCmd(w, me, { op: 'spawn', b: sd.id, type: c.type.name }), {}, 'a launch from a carrier');
+    assert.equal(pilots.craftOf(me), out, 'takes the squadron already out of it');
+    assert.equal(T(), t1, 'for no tickets');
+    runRules(w, 1);
+  } else console.log('  (no carrier with fighters: the launch of a waiting squadron is not checked)');
+  // the station's squadron, given back to the AI, is the one waiting there now
+  assert(h.g.live.includes(fresh) && !fresh.direct, 'the first squadron waits at the station');
+  for (const f of [...fresh.fighters]) w.kill(f, foe);
+  runRules(w, 1);
+  // out of tickets: no new craft
+  pilots.sides.get(me.team).t = typeTickets(h.type) / 2;
+  assert(/tickets/.test(pilotCmd(w, me, { op: 'spawn', b: st.id, type: h.type.name }).why || ''), 'no launch without the tickets');
+  pilots.sides.get(me.team).t = 150;
+  runRules(w, 1);
+  // an Instant Battle (and a galactic one) has no launches
+  w.skirmish = false;
+  assert.equal(H().length, 0, 'no hangar outside a skirmish');
+  assert(pilotCmd(w, me, { op: 'spawn', b: st.id, type: h.type.name }).why, 'and no launch');
+  w.skirmish = true;
+  // the hangar's bays destroyed: its spawn is gone
+  for (const b of st.hardpoints) if (b.kind === 'HARD_POINT_FIGHTER_BAY' && b.alive) w.destroyHardpoint(st, b, foe);
+  runRules(w, 1);
+  assert(!H().some(h => h.b === st), 'a hangar without bays launches nothing');
+  assert(pilotCmd(w, me, { op: 'spawn', b: st.id, type: h.type.name }).why, 'and a launch from it is refused');
+}
+
+// M3-6. Nobody flying, the ticket rule and its wrappers leave the battle exactly as it was.
+{
+  const hashOf = pilots => {
+    const w = build(null);
+    if (pilots) w.pilots = new Pilots(w, { tickets: 150 }, () => {});
+    const ais = w.players.map(p => new SkirmishAI(w, p, 'medium', null));
+    for (let i = 0; i < 600; i++) {
+      step(w);
+      w.pilots?.step(TICK);
+      for (const ai of ais) ai.update(TICK);
+    }
+    return stateHash(w);
+  };
+  assert.equal(hashOf(true), hashOf(false), 'the ticket rule alone leaves the battle as it was');
+}
+
+// M3-7. The page: the board's tickets and scores, the feed, the hit and kill markers, the pain arcs, the low-ticket
+// call, the scoreboard rows and a launch from a hangar on the deploy screen, through the mirror.
+{
+  const { worker, page, pilot, run, twin, mirror } = joined(
+    (w, [me]) => {
+      w.spawn(station, me, -4000, 0, 0);
+    },
+    { tickets: 150 }
+  );
+  const said = [];
+  pilot.game.message = (text, tone) => said.push([text, tone]);
+  run(3);
+  const [me, foe] = worker.players;
+  assert.deepEqual(
+    pilot.board.teams.map(r => r.tickets),
+    [150, 150],
+    'the page has both sides’ tickets'
+  );
+  assert(pilot.ticketRows().some(r => r.mine && r.t === 150 && r.frac === 1), 'its own side marked');
+  // the deploy screen lists a launch from the station
+  const pst = page.units.find(u => u.type === station),
+    wst = twin(pst);
+  const launch = pilot.choices().find(c => c.kind === 'launch');
+  assert(launch && launch.e.b === pst, 'the deploy screen lists a launch from the station');
+  assert.equal(pilot.choices().find(c => c.kind === 'launch').e, launch.e, 'as the same choice each time (the selection holds)');
+  pilot.select(launch.e);
+  pilot.deploySelected();
+  assert.equal(pilot.state, 'taking');
+  run(3);
+  assert.equal(pilot.state, 'flying', 'the page flies the launched craft');
+  const we = worker.pilots.craftOf(me);
+  assert(we && we.carrier === wst && twin(pilot.craft) === we, 'the squadron from the station');
+  // a kill: the marker, the popup's points, the feed
+  const foeShip = worker.units.find(u => u.player === foe && !u.dead);
+  worker.damage(foeShip, 1e7, { from: we.fighters[0], attacker: me });
+  run(2);
+  assert(pilot.now() < pilot.killUntil, 'the kill marker shows');
+  assert(pilot.marks(pilot.lead()).kill, 'and the HUD draws it');
+  assert.equal(pilot.feed.at(-1).a, 'You', 'the feed names you');
+  assert.equal(pilot.feed.at(-1).ally, true);
+  assert.equal(pilot.feed.at(-1).vAlly, false);
+  run(PILOT.boardEvery);
+  assert.equal(pilot.myScore().kills, 1, 'the scoreboard has the kill');
+  assert.equal(pilot.boardRows().pilots.find(r => r.mine).cells[0], 1, 'and its rows');
+  assert.equal(pilot.myScore().points, killPoints(foeShip));
+  assert(pilot.board.teams.find(r => r.team === foe.team.id).tickets < 150, 'the enemy lost tickets');
+  // hurt: an arc toward the attacker and the red edge
+  const shooter = worker.units.find(u => u.player === foe && !u.dead),
+    lead = pilot.lead();
+  worker.damage(we.fighters[0], 2, { from: shooter, attacker: foe });
+  run(1);
+  const M = pilot.marks(lead);
+  assert.equal(M.arcs.length, 1, 'a pain arc');
+  const want = -(Math.atan2(shooter.y - lead.y, shooter.x - lead.x) - pilot.cam.yaw);
+  assert(Math.abs(angle(M.arcs[0].angle - want)) < 0.05, 'turned toward the attacker');
+  assert(pilot.pain > 0 && M.edge > 0, 'and the red edge');
+  // low tickets: called once a side
+  worker.pilots.sides.get(foe.team).t = 150 * 0.15;
+  run(PILOT.boardEvery);
+  run(PILOT.boardEvery * 2);
+  assert.equal(said.filter(s => /running low/.test(s[0])).length, 1, 'the low-ticket call, once');
+  assert(pilot.ticketRows().find(r => !r.mine).low, 'and the bar shows it');
+  // out of tickets: the skirmish ends for the enemy
+  const ended = [];
+  worker.onEvent = (k, d) => ended.push(k);
+  worker.pilots.sides.get(foe.team).t = 0;
+  run(2);
+  assert(ended.includes('gameover'), 'the enemy out of tickets loses the skirmish');
+  assert(said.some(s => /out of reinforcement tickets/.test(s[0]) && s[1] === 'good'), 'and the page says so');
+}
+
+// No key of its own in milestone 3: the scoreboard is the land Battlefront's.
+assert(keysOf('SHOOTER_SCORES').length, 'the scoreboard key is bound');
+
 // 10. The battle thread itself (spacebattleworker.js), started as the page starts it: with setup.pilot it readies the
 // commander AI's brain, hands the human side to it once, adds no second one when the player leaves, and passes the
 // page's 'pilot' commands to the pilot rules. Last: the worker module takes over the global message handlers.
@@ -1095,6 +1455,8 @@ if (bomber && autoShip) {
     me = ours()[0].player;
   assert.equal(me.human, false, 'the pilot’s side is no longer human to the battle');
   assert(w.pilots instanceof Pilots, 'the battle has the pilot rules');
+  const board = out.flatMap(m => (m?.k === 'step' ? m.events : [])).find(e => e[1] === 'pilotEvent' && e[2][0] === 'board');
+  assert(board && board[2][2][1] === 150 && board[2][2][2] === 150, 'the pages hear the tickets setup.pilot asked for');
   const craft = craftChoices(w, me)[0]?.e;
   assert(craft, 'a craft to fly');
   toWorker({ k: 'cmd', cmd: { c: 'pilot', op: 'take', u: [craft.id] } });
