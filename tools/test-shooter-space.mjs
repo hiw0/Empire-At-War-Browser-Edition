@@ -1213,6 +1213,63 @@ for (const [what, set, ends] of [
   assert(sq.fighters.every(f => f.bfPid === undefined), 'leaving takes the pilot’s tag off');
 }
 
+// M3-3b. A ship whose subsystems carry its health (hpDriven): with its shields down a shot routed to a subsystem takes
+// only the subsystem (the hull follows later, in pullPools), and that is still a hit, damage toward an assist and, on a
+// flown one, a hurt. A throw inside applyDamage leaves no attacker behind for later kills.
+if (capital && autoShip) {
+  let neb, sd;
+  const w = build(null, (w, [me, foe]) => {
+    neb = w.spawn(capital, foe, 2500, 2500, Math.PI);
+    sd = w.spawn(autoShip, me, -2500, 2500, 0);
+  });
+  const [me, foe] = w.players;
+  const ev = [];
+  const pilots = (w.pilots = new Pilots(w, { tickets: 150 }, told(ev)));
+  const routed = u => u.hardpoints.find(h => h.destroyable && h.alive && h.route === h);
+  assert(neb.hpDriven && sd.hpDriven, `${capital.name} and ${autoShip.name} carry their health in subsystems`);
+  const sq = w.squads.find(s => s.player === me);
+  pilotCmd(w, me, { op: 'take', u: [sq.id] });
+  const fighter = sq.fighters[0];
+  neb.shield = 0;
+  const part = routed(neb),
+    hull = neb.health,
+    ph = part.health;
+  w.damage(neb, 50, { from: fighter, attacker: me, hp: part });
+  assert(part.health < ph && neb.health === hull, 'the shot takes the subsystem, not the hull');
+  runRules(w, 1);
+  assert(
+    ev.some(e => e[0] === 'hit' && e[1] === me.id),
+    'a hit marker for a subsystem hit with the shields down'
+  );
+  assert(Math.abs(neb.bfDealt?.get(me.id) - (ph - part.health)) < 1e-6, 'counted toward an assist at what the subsystem lost');
+  // shot out entirely: the whole part counts, once
+  w.damage(neb, 1e6, { from: fighter, attacker: me, hp: part });
+  assert(!part.alive && Math.abs(neb.bfDealt.get(me.id) - ph) < 1e-6, 'a subsystem shot out counts what it had');
+  assert(
+    ev.some(e => e[0] === 'kill' && e[4] === 'subsystem' && e[1] === me.id),
+    'and scores the subsystem'
+  );
+  // the pilot flies the capital ship: subsystem hits with its shields down hurt
+  pilotCmd(w, me, { op: 'take', u: [sd.id] });
+  sd.shield = 0;
+  ev.length = 0;
+  const own = routed(sd),
+    foeShip = w.units.find(u => u.player === foe && u !== neb);
+  for (let i = 0; i < 5; i++) w.damage(sd, 40, { from: foeShip, attacker: foe, hp: own });
+  runRules(w, 1);
+  const hurt = ev.find(e => e[0] === 'hurt' && e[1] === me.id);
+  assert(hurt && hurt[4] > 0 && hurt[4] < 0.5, 'a flown capital ship hurt through its subsystems');
+  // a throw inside the battle's applyDamage: the attacker is not kept for kills outside it
+  const P0 = pilotCmd(w, me, { op: 'take', u: [sq.id] });
+  assert.deepEqual(P0, {});
+  assert.throws(() => w.applyDamage({ player: foe, mods: null }, 1, { from: fighter }), 'a broken target throws');
+  assert.equal(pilots.hit, null, 'and leaves no attacker behind');
+  const kills = ev.filter(e => e[0] === 'kill').length,
+    other = w.units.find(u => u.player === foe && !u.dead && u !== neb);
+  w.kill(other, null);
+  assert.equal(ev.filter(e => e[0] === 'kill').length, kills, 'so a kill outside applyDamage is nobody’s');
+} else console.log('  (no capital ship with subsystems in the data: subsystem hits are not checked)');
+
 // M3-4. Hero unlock: a hero is refused until the points are there, taking it spends them, the same hero can be taken
 // again, another needs new points; a galactic battle's heroes are paid for already.
 if (heroType) {
@@ -1345,7 +1402,17 @@ if (heroType) {
   const launch = pilot.choices().find(c => c.kind === 'launch');
   assert(launch && launch.e.b === pst, 'the deploy screen lists a launch from the station');
   assert.equal(pilot.choices().find(c => c.kind === 'launch').e, launch.e, 'as the same choice each time (the selection holds)');
-  pilot.select(launch.e);
+  // the launches are the battle thread's: a reserve run out there (the mirror never sees it) takes the card off
+  const g = wst.garrison.find(g => g.type === launch.e.type),
+    left = g.remaining;
+  g.remaining = 0;
+  run(PILOT.boardEvery);
+  assert(!pilot.choices().some(c => c.kind === 'launch' && c.e.type === g.type), 'a hangar whose reserve ran out offers no launch');
+  g.remaining = left;
+  run(PILOT.boardEvery);
+  const again = pilot.choices().find(c => c.kind === 'launch');
+  assert(again && again.e.b === pst && again.e.type === g.type, 'and offers it again once there is a reserve');
+  pilot.select(again.e);
   pilot.deploySelected();
   assert.equal(pilot.state, 'taking');
   run(3);
@@ -1389,6 +1456,20 @@ if (heroType) {
   run(2);
   assert(ended.includes('gameover'), 'the enemy out of tickets loses the skirmish');
   assert(said.some(s => /out of reinforcement tickets/.test(s[0]) && s[1] === 'good'), 'and the page says so');
+  // the end screens take over, the battle is watched on: the page hears nothing more of the rules
+  pilot.end();
+  const n = said.length,
+    kept = pilot.board;
+  worker.pilots.sides.get(me.team).t = 150 * 0.1;
+  run(PILOT.boardEvery * 2);
+  worker.damage(
+    worker.units.find(u => u.player === foe && !u.dead),
+    1e7,
+    { from: we.fighters[0], attacker: me }
+  );
+  run(2);
+  assert.equal(said.length, n, 'no low-ticket call after the end');
+  assert.equal(pilot.board, kept, 'nor a new board');
 }
 
 // No key of its own in milestone 3: the scoreboard is the land Battlefront's.
