@@ -55,8 +55,6 @@ export const FEEL = {
 // ChaseView's look rate and its camera eye's lift (chaseview.js LOOK, LIFT).
 const LOOK = 0.0025,
   LIFT = 0.2;
-// The layer the flown craft's model moves to in the cockpit, which the camera does not draw.
-const HIDDEN_LAYER = 30;
 const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const gone = e => !e || e.dead || (e.isSquad && !e.fighters.some(f => !f.dead));
@@ -375,7 +373,7 @@ export class SpacePilot {
   // Shared with the land Battlefront's settings (one storage key): only the keys changed here are written over.
   setCfg(key, value) {
     this.cfg[key] = value;
-    if (key === 'spaceView') this.cam.cockpit = value === 'cockpit';
+    if (key === 'spaceView') this.cam.cockpit = value === 'cockpit' && this.state === 'flying';
     try {
       localStorage.setItem(CFG_KEY, JSON.stringify({ ...loadCfg(), [key]: value }));
     } catch {}
@@ -441,6 +439,7 @@ export class SpacePilot {
       this.target = null;
       this.lock = this.lockHp = null;
       this.energy = 1;
+      this.energyAt = null;
       this.boosting = false;
       this.sentKey = '';
       this.game.setSpeed?.(1);
@@ -502,6 +501,8 @@ export class SpacePilot {
     this.target = null;
     this.lock = this.lockHp = null;
     this.cam.roll = 0;
+    // the kill cam looks at the killer from outside; the cockpit eye stays where the craft died ('took' sets it again)
+    this.cam.cockpit = false;
     this.hideOwn(null);
     this.game.setSpeed?.(1);
     this.hud?.flying(false);
@@ -592,10 +593,14 @@ export class SpacePilot {
     const R = camRay(C, this.ray);
     this.pickTarget(R);
     this.keepLock(lead);
-    const t = this.lock || this.target,
-      hp = t && t === this.lock && this.lockHp?.alive ? this.lockHp : null,
+    // the guns go at the enemy under the reticle; the lock (with its subsystem) only when nothing is, and only while
+    // the craft's weapons bear on it, so a far lock never keeps them quiet in a dogfight
+    const L = this.lock,
+      t = this.target || (L && w.directBears(craft, L) ? L : null),
+      hpOf = u => (u && u === L && this.lockHp?.alive ? this.lockHp : null),
+      hp = hpOf(t),
       roll = this.rollNow(air),
-      boost = this.boost(real, held(k, 'SHOOTER_SPRINT') || P.boost),
+      boost = this.boost(held(k, 'SHOOTER_SPRINT') || P.boost),
       fire = this.fire || P.fire ? 1 : 0,
       F = PILOT.flag;
     C.roll = roll.angle;
@@ -646,7 +651,7 @@ export class SpacePilot {
     C.aim(w.directBears(craft, t || this.spot) ? 'in' : 'out');
     this.send(craft, t, m);
     if (this.hud) {
-      this.hud.update(this.hudInfo(craft, lead, t, hp));
+      this.hud.update(this.hudInfo(craft, lead, t || L, hpOf(t || L)));
       if ((this.radarAt -= real) <= 0) {
         this.radarAt = FEEL.radarEvery;
         this.hud.radar(lead, C.yaw, this.lock, FEEL.radar);
@@ -665,19 +670,15 @@ export class SpacePilot {
     return E;
   }
 
-  // The flown craft's own model is not drawn while the eye sits inside it.
+  // The flown craft's own model is not drawn while the eye sits inside it. The instancer draws a ship's hull from
+  // its pools, whatever its parts' layers say, so it is the instancer that leaves the craft out of the camera's draw
+  // (instances.js collect, as for a craft off screen); its shadow, beams and effects stay. With ?instancing=0 the
+  // model shows.
   hideOwn(u) {
-    const H = this.hidden;
-    if ((H ? H.u : null) === (u || null)) return;
-    if (H) for (const [o, mask] of H.masks) o.layers.mask = mask;
-    this.hidden = null;
-    if (!u || !u.obj) return;
-    const masks = new Map();
-    u.obj.traverse(o => {
-      masks.set(o, o.layers.mask);
-      o.layers.set(HIDDEN_LAYER);
-    });
-    this.hidden = { u, masks };
+    if (this.hidden === (u || null)) return;
+    if (this.hidden) this.hidden.pilotHidden = false;
+    this.hidden = u || null;
+    if (u) u.pilotHidden = true;
   }
 
   // The barrel roll now: the camera's roll and the goal's sideways push, both easing in and out over the roll.
@@ -704,7 +705,12 @@ export class SpacePilot {
     return list.findIndex(st => PILOT.boostKinds.includes(st.def.kind));
   }
 
-  boost(real, want) {
+  // The meter runs on battle time (world.time), as the battle thread's energy does, so a pause or a slow battle
+  // does not drain it on the page alone.
+  boost(want) {
+    const now = this.world.time,
+      dt = Math.max(0, now - (this.energyAt ?? now));
+    this.energyAt = now;
     if (this.boostAbility() >= 0) {
       if (want && !this.boostWas) {
         const st = this.craft.abilities[this.boostAbility()];
@@ -718,7 +724,7 @@ export class SpacePilot {
     const B = PILOT.boost,
       on = want && this.energy > 0 && (this.boosting || this.energy >= B.restart);
     this.boosting = on;
-    this.energy = on ? Math.max(0, this.energy - real / B.drain) : Math.min(1, this.energy + real / B.refill);
+    this.energy = on ? Math.max(0, this.energy - dt / B.drain) : Math.min(1, this.energy + dt / B.refill);
     return want ? 1 : 0;
   }
 
@@ -940,8 +946,9 @@ export class SpacePilot {
   }
 
   toggleCockpit() {
-    this.setCfg('spaceView', this.cam.cockpit ? 'chase' : 'cockpit');
-    this.hud?.flash(this.cam.cockpit ? 'Cockpit view' : 'Chase view');
+    const on = this.cfg.spaceView !== 'cockpit';
+    this.setCfg('spaceView', on ? 'cockpit' : 'chase');
+    this.hud?.flash(on ? 'Cockpit view' : 'Chase view');
   }
 
   // A standard gamepad: right stick looks (and so steers), left stick throttle (and turns in classic), right trigger
@@ -1016,7 +1023,9 @@ export class SpacePilot {
           e.stopImmediatePropagation();
           e.preventDefault();
           this.closeSettings();
-        }
+        } else if (this.state === 'flying' && this.owns(e) && !pressed(e, 'PAUSE') && !/INPUT|TEXTAREA|SELECT/.test(e.target?.tagName))
+          // the battle ui would act on its own selection (B would take the flown craft into its direct control)
+          e.stopImmediatePropagation();
         return;
       }
       if (!this.owns(e) || (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))) return;
