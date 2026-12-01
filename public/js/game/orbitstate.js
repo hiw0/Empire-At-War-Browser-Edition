@@ -93,6 +93,51 @@ export function orbitFromCampaign(cb) {
   };
 }
 
+// A Combined battle: what is left of a skirmish space battle when it ends (live entities on the page, which with the
+// space worker is the battle's mirror). Space team i is land team i (both follow teamFactions); team 0 invades.
+// Bombers count their live craft as orbitBombingRun counts a fleet's, by Ship_Class, and bring its Land_Bomber_Type.
+export function orbitFromSpace(units, squads, factions) {
+  if (!Array.isArray(factions) || !factions.length) return null;
+  const live = e => !!e && !e.dead,
+    teamOf = e => e.player?.team?.id ?? -1,
+    bomber = t => !!t && key(t.str('Ship_Class')) === 'BOMBER';
+  const teams = factions.map((faction, t) => {
+    const F = key(faction),
+      mine = (units || []).filter(u => live(u) && !u.isSquad && !u.squad && teamOf(u) === t),
+      count = new Map();
+    // a station is a CAPITAL too: it goes in its own slot, not among the hulls
+    for (const u of mine) if (bigShip(u.type) && !u.isStation) count.set(u.type, (count.get(u.type) || 0) + 1);
+    const ships = [...count].sort((a, b) => tierOf(a[0]) - tierOf(b[0]) || b[1] - a[1]).flatMap(([T, n]) => Array(n).fill(T.name)),
+      listed = bombardShips(db.faction(faction)),
+      station = mine.find(u => u.isStation)?.type?.name || null;
+    let craft = 0,
+      last = null;
+    for (const q of squads || []) {
+      if (!live(q) || teamOf(q) !== t || !q.type) continue;
+      // the craft still flying; a bare record (no fighter list) brings its full complement
+      const members = Array.isArray(q.fighters)
+        ? q.fighters.filter(live).map(f => f.type)
+        : q.type.has('Squadron_Units')
+          ? q.type.list('Squadron_Units').map(n => db.type(n))
+          : [q.type];
+      for (const m of members)
+        if (bomber(m)) {
+          craft++;
+          last = m;
+        }
+    }
+    const run = last && last.str('Land_Bomber_Type').trim();
+    return {
+      faction: F,
+      ships,
+      bombard: ships.find(n => listed.includes(key(n))) || null,
+      bombers: run && db.type(run) ? { type: db.type(run).name, count: craft } : null,
+      station
+    };
+  });
+  return { v: 1, src: 'combined', raid: false, fresh: true, defender: 1, teams };
+}
+
 const armed = T => !!T && (T.ships?.length > 0 || !!T.station);
 
 // What the orbit is to one team: hold (ours alone), contest (both), lost (theirs alone; home when we defend our own

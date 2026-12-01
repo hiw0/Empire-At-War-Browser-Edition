@@ -1103,7 +1103,71 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   assert.equal(new Set(cells).size, cells.length, 'each control has its own cell');
 }
 
+// Combined battle (skirmish, single player): the space battle's survivors become the ground battle's orbit.
+const { orbitFromSpace } = await import('../public/js/game/orbitstate.js');
+// entities as the page sees them at game over (the space worker's mirror): a type, a player on a team, dead or not;
+// fighters are units of their squadron as well
+const teamP = id => ({ team: { id } });
+const ship = (name, team, more = {}) => ({ type: db.type(name), player: teamP(team), ...more });
+const squadron = (name, team, alive = null, more = {}) => {
+  const T = db.type(name),
+    q = { isSquad: true, type: T, player: teamP(team), ...more };
+  q.fighters = T.list('Squadron_Units')
+    .slice(0, alive ?? Infinity)
+    .map(n => ({ type: db.type(n), player: q.player, squad: q }));
+  return q;
+};
+const spaceEnd = list => {
+  const squads = list.filter(e => e.isSquad);
+  return { units: [...list.filter(e => !e.isSquad), ...squads.flatMap(q => q.fighters)], squads };
+};
+{
+  // the Empire won in space: a Star Destroyer and bombers left, the Rebels' cruiser dead
+  const { units, squads } = spaceEnd([
+    ship('Victory_Destroyer', 0),
+    ship('Star_Destroyer', 0),
+    ship('Victory_Destroyer', 0, { dead: true }),
+    squadron('TIE_Bomber_Squadron', 0, 3),
+    squadron('TIE_Fighter_Squadron', 0),
+    squadron('TIE_Bomber_Squadron', 0, null, { dead: true }),
+    ship('Calamari_Cruiser', 1, { dead: true }),
+    squadron('Y-Wing_Squadron', 1, 0),
+    ship('Corellian_Corvette', 7)
+  ]);
+  const R = orbitFromSpace(units, squads, ['Empire', 'Rebel']);
+  assert.equal(R.src, 'combined');
+  assert.equal(R.fresh, true, 'the space battle was just fought: the opening barrage');
+  assert.equal(R.defender, 1);
+  assert.deepEqual(R.teams[0].ships, ['Star_Destroyer', 'Victory_Destroyer'], 'live hulls only, capital ships first, no fighters');
+  assert.equal(R.teams[0].bombard, 'Star_Destroyer', 'a hull the Empire data lists for bombardment');
+  assert.deepEqual(R.teams[0].bombers, { type: 'TIE_Bomber_Bombing_Run', count: 3 }, 'the bombers still flying, with their land run');
+  assert.deepEqual(R.teams[1], { faction: 'REBEL', ships: [], bombard: null, bombers: null, station: null }, 'nothing left');
+  assert.equal(roleOf(R, 0, false), 'hold');
+  assert.equal(roleOf(R, 1, true), 'home', 'the defender walks in under the enemy orbit');
+  assert.deepEqual(JSON.parse(JSON.stringify(R)), R, 'the record goes through the page transit as JSON');
+  // a station counts as the team's station, not as a hull; bomber squadrons without a fighter list bring their complement
+  const S = orbitFromSpace(
+    [ship('Rebel_Star_Base_3', 1, { isStation: true })],
+    [{ isSquad: true, type: db.type('Y-Wing_Squadron'), player: teamP(1) }],
+    ['Empire', 'Rebel']
+  );
+  assert.deepEqual(S.teams[1].ships, []);
+  assert.equal(S.teams[1].station, 'Rebel_Star_Base_3');
+  assert.deepEqual(S.teams[1].bombers, { type: 'Y-Wing_Bombing_Run', count: 3 });
+  assert.equal(roleOf(S, 1, true), 'hold');
+  assert.equal(orbitFromSpace([], [], []), null);
+}
+{
+  // team 0 wiped out in space: the invader still lands, under an enemy orbit
+  const { units, squads } = spaceEnd([ship('Star_Destroyer', 0, { dead: true }), ship('Calamari_Cruiser', 1)]);
+  const R = orbitFromSpace(units, squads, ['Empire', 'Rebel']);
+  assert.equal(roleOf(R, 0, false), 'lost');
+  assert.equal(roleOf(R, 1, true), 'hold');
+  // both sides with hulls left: contested; nobody: open
+  assert.equal(roleOf(orbitFromSpace([ship('Star_Destroyer', 0), ship('Nebulon_B_Frigate', 1)], [], ['Empire', 'Rebel']), 0), 'contest');
+  assert.equal(roleOf(orbitFromSpace([], [], ['Empire', 'Rebel']), 0), 'open');
+}
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire'
 );
 process.exit(0);
