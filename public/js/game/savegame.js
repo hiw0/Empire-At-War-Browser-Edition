@@ -282,6 +282,7 @@ function spaceSnapshot(game, name) {
       popCap: setup.popCap,
       fog: setup.fog,
       ...(setup.spectate ? { spectate: true } : {}),
+      ...(setup.combined ? { combined: { land: setup.combined.land } } : {}),
       teamFactions: setup.teamFactions.slice(),
       players: setup.players.map(p => ({ human: !!p.human, team: p.team, color: p.color, difficulty: p.difficulty }))
     },

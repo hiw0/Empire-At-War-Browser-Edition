@@ -538,6 +538,25 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
   assert(src.indexOf('world.onReady =') > hook);
 }
 
+// A Combined battle's ground half (combined.js): its orbit record lives only in the setup, so the save keeps it and the
+// load reads it back; a plain skirmish's save has none, as before.
+{
+  const { orbitFromSpace, orbitOf } = await import('../public/js/game/orbitstate.js');
+  const { OrbitFront } = await import('../public/js/game/orbitfront.js');
+  const rec = json(orbitFromSpace([{ type: T('Calamari_Cruiser'), player: { team: { id: 1 } } }], [], ['Empire', 'Rebel']));
+  const w = makeWorld(),
+    sh = makeShooter(w, { mode: 'land', shooter: true, orbit: rec }),
+    snap = json(gameOf(w, sh).landSnapshot('', { version: 1, build: 'test' }));
+  assert.deepEqual(snap.setup.orbit, rec, 'the record goes with the save');
+  // the load the way main.js launches it
+  const setup = { ...snap.setup, mode: 'land', players: snap.setup.players.map(p => ({ ...p })), restore: snap };
+  assert.deepEqual(orbitOf(setup), rec);
+  const F = new OrbitFront({ game: { setup, teams: [0, 1], factions: ['EMPIRE', 'REBEL'] }, cfg: {} });
+  assert.deepEqual([F.role(0), F.role(1)], ['lost', 'hold'], 'the orbit rules come back with it');
+  const plain = json(gameOf(makeWorld(), makeShooter(makeWorld())).landSnapshot('', { version: 1, build: 'test' }));
+  assert(!('orbit' in plain.setup), 'a plain skirmish saves no record');
+}
+
 // Which battles load as Battlefront ones, and which can be saved.
 {
   const save = shooter => ({ mode: 'land', battle: { kind: 'land', ...(shooter ? { shooter: {} } : {}) } });
@@ -557,6 +576,6 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
 }
 
 console.log(
-  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, sky fleet, waves sent (orbit rules), field cap, dropships in the air, load and save gating'
+  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, sky fleet, waves sent (orbit rules), field cap, dropships in the air, the orbit record of a Combined battle, load and save gating'
 );
 process.exit(0);

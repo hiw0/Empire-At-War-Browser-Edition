@@ -1371,6 +1371,7 @@ export class LandGame {
         fog: s.fog,
         ...(s.spectate ? { spectate: true } : {}),
         ...(this.shooter ? { shooter: true, overlord: !!s.overlord } : {}),
+        ...(s.orbit ? { orbit: s.orbit } : {}),
         teamFactions: s.teamFactions.slice(),
         players: s.players.map(p => ({ human: !!p.human, team: p.team, color: p.color, difficulty: p.difficulty }))
       },
