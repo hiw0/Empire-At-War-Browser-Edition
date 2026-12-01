@@ -11,9 +11,9 @@ import { db } from '../gamedata.js';
 import { ChaseView } from './chaseview.js';
 import { directState } from './sim.js';
 import { pressed, held, keysOf, keyName } from './keybinds.js';
-import { RESPAWN, DEATH_CAM, PAD, CFG_KEY, loadCfg } from './shooter.js';
+import { RESPAWN, DEATH_CAM, PAD, CFG_KEY, loadCfg, LOW_TICKETS, MARKERS, FEEL_SFX } from './shooter.js';
 import { activeLoadScreen } from './loadscreen.js';
-import { craftChoices, pilotWanted, PILOT } from './spacepilotrules.js';
+import { craftChoices, craftKind, hangarsOf, pilotWanted, PILOT } from './spacepilotrules.js';
 import { PilotHud } from './spacepilothud.js';
 
 export { pilotWanted };
@@ -49,7 +49,12 @@ export const FEEL = {
   cockpitNear: 2,
   // the radar's reach and how often it redraws
   radar: 5000,
-  radarEvery: 0.1
+  radarEvery: 0.1,
+  // hit marker and kill marker times (s), how long a pain arc shows (s) and how fast the red edge fades (per s)
+  hitShow: 0.12,
+  killShow: 0.9,
+  arcLife: 1.2,
+  painFade: 0.9
 };
 
 // ChaseView's look rate and its camera eye's lift (chaseview.js LOOK, LIFT).
@@ -176,7 +181,11 @@ export function nextLock(world, me, R, lock, hp, cone = FEEL.assist * 2, reach =
 const q = (v, k) => Math.round(v * k) / k;
 
 function nameOf(e) {
-  const t = e.type;
+  return typeName(e.type);
+}
+
+function typeName(t) {
+  if (!t) return 'Unknown';
   let id = t.str('Text_ID');
   if (!id || !db.text.has(id.toUpperCase())) {
     const f = db.type(t.list('Squadron_Units')[0]);
@@ -188,6 +197,12 @@ function nameOf(e) {
 function iconOf(e) {
   const n = e.type.str('Icon_Name') || (e.isSquad && e.fighters[0]?.type.str('Icon_Name')) || '';
   return n.trim();
+}
+
+// A squadron type's icon, from the squadron or its first fighter.
+function typeIcon(t) {
+  const f = db.type(t.list('Squadron_Units')[0]);
+  return (t.str('Icon_Name') || f?.str('Icon_Name') || '').trim();
 }
 
 function lifeOf(e) {
@@ -339,6 +354,16 @@ export class SpacePilot {
     this.listTimer = 0;
     this.radarAt = 0;
     this.hidden = null;
+    // Battlefront rules (the battle thread's board, feed, marks): the tickets and scores as last told, the feed,
+    // the hit and kill marker times, the pain arcs and the red edge
+    this.board = { teams: [], pilots: [] };
+    this.feed = [];
+    this.hitUntil = this.killUntil = 0;
+    this.hurtMarks = [];
+    this.pain = 0;
+    this.lowSaid = new Set();
+    this.scores = false;
+    this.launches = new Map();
     game.pilotEvent = (kind, pid, ...a) => this.event(kind, pid, a);
     if (this.headless) {
       this.cam = quietCam();
@@ -380,14 +405,62 @@ export class SpacePilot {
   }
 
   choices() {
-    return craftChoices(this.world, this.me).map(({ e, kind }) => ({
+    const out = craftChoices(this.world, this.me).map(({ e, kind }) => ({
       e,
       kind,
       name: nameOf(e),
       icon: iconOf(e),
       members: e.isSquad ? e.fighters.filter(f => !f.dead).length : 1,
+      locked: kind === 'hero' && !this.heroOpen(e),
       ...lifeOf(e)
     }));
+    // a new craft from a working hangar (skirmish): one card per hangar and squadron type, kept as the same object
+    // while the hangar can launch it so the selection holds
+    const seen = new Set();
+    for (const h of hangarsOf(this.world, this.me)) {
+      const key = h.b.id + ':' + h.type.name;
+      seen.add(key);
+      let e = this.launches.get(key);
+      if (!e) this.launches.set(key, (e = { id: 'launch:' + key, isLaunch: true, b: h.b, type: h.type }));
+      e.cost = h.cost;
+      out.push({
+        e,
+        kind: 'launch',
+        name: typeName(h.type),
+        from: nameOf(h.b),
+        icon: typeIcon(h.type),
+        members: 0,
+        cost: h.cost,
+        hull: 1,
+        shield: null
+      });
+    }
+    for (const k of this.launches.keys()) if (!seen.has(k)) this.launches.delete(k);
+    return out;
+  }
+
+  // My row of the battle thread's scoreboard.
+  myScore() {
+    return (
+      this.board.pilots.find(r => r.pid === this.me?.id) || {
+        pid: this.me?.id,
+        kills: 0,
+        assists: 0,
+        deaths: 0,
+        points: 0,
+        heroAt: PILOT.heroPoints
+      }
+    );
+  }
+
+  myTickets() {
+    return this.board.teams.find(r => r.team === this.me?.team.id) || null;
+  }
+
+  // The battle thread decides (spacepilotrules.js heroOpen); the page only shows it from the last scoreboard.
+  heroOpen(e) {
+    const S = this.myScore();
+    return !!this.world.campaign || this.heroFlown === e || S.points >= S.heroAt;
   }
 
   select(e) {
@@ -410,7 +483,26 @@ export class SpacePilot {
 
   deploySelected() {
     const e = this.selected;
-    if (!e || gone(e) || this.state !== 'deploy') return;
+    if (!e || this.state !== 'deploy') return;
+    if (e.isLaunch) {
+      if (e.b.dead) return;
+      const T = this.myTickets();
+      if (T && T.tickets >= 0 && T.tickets < e.cost) {
+        this.game.message?.('Not enough reinforcement tickets to launch it', 'bad');
+        return;
+      }
+      this.state = 'taking';
+      this.takingSince = this.now();
+      this.game.command({ c: 'pilot', op: 'spawn', b: e.b.id, type: e.type.name });
+      if (!this.headless) this.grabPointer();
+      return;
+    }
+    if (gone(e)) return;
+    if (craftKind(e) === 'hero' && !this.heroOpen(e)) {
+      const S = this.myScore();
+      this.game.message?.(`${S.heroAt - S.points} more points to fly a hero`, 'bad');
+      return;
+    }
     this.take(e);
   }
 
@@ -428,10 +520,19 @@ export class SpacePilot {
   }
 
   event(kind, pid, a) {
-    if (!this.me || pid !== this.me.id) return;
-    if (kind === 'took') {
+    if (!this.me) return;
+    // told to every page: the tickets and scores, the kill feed, a side out of tickets
+    if (kind === 'board') return this.onBoard(a[0] || [], a[1] || []);
+    if (kind === 'feed') return this.onFeed(a);
+    if (kind === 'out') return this.onOut(a[0]);
+    if (pid !== this.me.id) return;
+    if (kind === 'hit') this.hitMark(false);
+    else if (kind === 'kill') this.onKill(a[0], a[1], a[2]);
+    else if (kind === 'hurt') this.onHurt(a[0], a[1], a[2]);
+    else if (kind === 'took') {
       const e = a[0];
       if (!e || gone(e)) return;
+      if (craftKind(e) === 'hero') this.heroFlown = e;
       this.craft = e;
       this.state = 'flying';
       this.lostAt = 0;
@@ -472,6 +573,123 @@ export class SpacePilot {
     } else if (kind === 'down') {
       if (a[0] === this.craft && this.state === 'flying') this.shotDown(a[1] || null);
     }
+  }
+
+  onBoard(T, P) {
+    const teams = [],
+      pilots = [];
+    for (let i = 0; i + 4 < T.length; i += 5)
+      teams.push({ team: T[i], tickets: T[i + 1], start: T[i + 2], ships: T[i + 3], fighters: T[i + 4] });
+    for (let i = 0; i + 5 < P.length; i += 6)
+      pilots.push({ pid: P[i], kills: P[i + 1], assists: P[i + 2], deaths: P[i + 3], points: P[i + 4], heroAt: P[i + 5] });
+    this.board = { teams, pilots };
+    // the low-ticket call, once a side, as the land Battlefront's warnLow
+    for (const r of teams) {
+      if (r.tickets < 0 || r.tickets === 0 || r.tickets > r.start * LOW_TICKETS || this.lowSaid.has(r.team)) continue;
+      this.lowSaid.add(r.team);
+      const ours = r.team === this.me.team.id;
+      if (ours) this.hud?.banner('REINFORCEMENTS LOW');
+      this.game.message?.(
+        ours ? 'Our reinforcements are running low' : `${this.sideName(r.team)} reinforcements are running low`,
+        ours ? 'bad' : 'good'
+      );
+    }
+    this.hud?.tickets(this.ticketRows());
+  }
+
+  ticketRows() {
+    return this.board.teams
+      .filter(r => r.tickets >= 0)
+      .map(r => ({
+        label: this.sideName(r.team),
+        t: r.tickets,
+        mine: r.team === this.me.team.id,
+        frac: r.start > 0 ? Math.min(1, r.tickets / r.start) : 0,
+        low: r.tickets > 0 && r.tickets <= r.start * LOW_TICKETS,
+        stand: r.tickets <= 0
+      }));
+  }
+
+  sideName(teamId) {
+    const p = this.world.players.find(p => p.team.id === teamId && p.id >= 0);
+    return p ? p.factionName || 'Side ' + teamId : 'Side ' + teamId;
+  }
+
+  onOut(teamId) {
+    const ours = teamId === this.me.team.id;
+    if (ours) this.hud?.banner('NO REINFORCEMENTS LEFT');
+    this.game.message?.(
+      ours ? 'Our side is out of reinforcement tickets' : `${this.sideName(teamId)} is out of reinforcement tickets`,
+      ours ? 'bad' : 'good'
+    );
+  }
+
+  // [killer type, killer player, killer pilot, victim type, victim player, victim pilot]; pilots are -1 for the AI.
+  onFeed(a) {
+    const me = this.me.id,
+      [kt, kp, kpid, vt, vp, vpid] = a,
+      team = id => this.world.players.find(p => p.id === id)?.team,
+      ally = id => team(id) === this.me.team;
+    this.feed.push({
+      a: kpid === me ? 'You' : kt ? typeName(db.type(kt)) : '',
+      ally: kp >= 0 ? ally(kp) : null,
+      v: vpid === me ? 'You' : typeName(db.type(vt)),
+      vAlly: ally(vp),
+      mine: kpid === me || vpid === me,
+      at: this.now()
+    });
+    if (this.feed.length > MARKERS.maxFeed) this.feed.shift();
+    this.feedDirty = true;
+  }
+
+  onKill(what, pts, how) {
+    if (how === 'subsystem') this.hud?.popup(`SUBSYSTEM +${pts}`, 'kill');
+    else if (how === 'assist') this.hud?.popup(`ASSIST +${pts}`, 'assist');
+    else {
+      this.hud?.popup(`KILL +${pts}`, 'kill');
+      this.hitMark(true);
+    }
+    const S = this.myScore();
+    // the scoreboard catches up within a fifth of a second; the hero call comes as soon as the points do
+    const next = S.points + pts;
+    if (S.points < S.heroAt && next >= S.heroAt && !this.world.campaign) this.hud?.flash('Hero unlocked: pick one on the deploy screen');
+    S.points = next;
+  }
+
+  // The hit marker (white) or the kill marker (red), with the land Battlefront's sounds.
+  hitMark(kill) {
+    const t = this.now();
+    if (kill) this.killUntil = t + FEEL.killShow;
+    else this.hitUntil = t + FEEL.hitShow;
+    this.sound(kill ? 'kill' : 'hit');
+  }
+
+  sound(kind) {
+    const A = this.game.audio;
+    if (this.headless || !A || !A.ctx || !db.sfx) return;
+    const ev = (this.feelEv ||= {}),
+      t = this.now();
+    if (t < (this.soundAt || 0) && kind === 'hit') return;
+    this.soundAt = t + FEEL_SFX.beat / 1000;
+    ev[kind] ??= FEEL_SFX[kind].find(n => db.sfx.has(n)) || '';
+    if (!ev[kind]) return;
+    A.boostNext = FEEL_SFX.boost[kind];
+    A.play(ev[kind]);
+    A.boostNext = 0;
+  }
+
+  // A hit on the flown craft: an arc toward where it came from and the red edge, by the real share of hull and shield
+  // lost (the battle thread measures it), as the land Battlefront's pain.
+  onHurt(x, y, frac) {
+    const t = this.now(),
+      list = this.hurtMarks,
+      old = list.find(m => Math.hypot(m.x - x, m.y - y) < 50);
+    if (old) old.at = t;
+    else {
+      list.push({ x, y, at: t });
+      if (list.length > 4) list.shift();
+    }
+    this.pain = Math.min(1, this.pain + Math.min(0.15, frac * 4) + frac * 0.8);
   }
 
   toDeploy() {
@@ -517,6 +735,8 @@ export class SpacePilot {
       return;
     }
     if (!this.headless) this.gamepad(real);
+    this.pain = Math.max(0, this.pain - real * FEEL.painFade);
+    this.rulesHud();
     if (this.state === 'deploy') {
       if (!this.waiting()) this.deployFrame(real);
       else if (this.hud?.deployShown()) this.hud.showDeploy(false);
@@ -524,6 +744,52 @@ export class SpacePilot {
       if (this.now() - this.takingSince > FEEL.takeWait) this.toDeploy();
     } else if (this.state === 'flying') this.fly(real);
     else if (this.state === 'down') this.downFrame();
+  }
+
+  // The tickets, the feed and the scoreboard (held key) show in every state; the marks only while flying.
+  rulesHud() {
+    const H = this.hud;
+    if (!H) return;
+    const t = this.now(),
+      live = this.feed.filter(f => t - f.at < MARKERS.feedLife);
+    if (live.length !== this.feed.length || this.feedDirty) {
+      this.feed = live;
+      this.feedDirty = false;
+      H.drawFeed(live);
+    }
+    const on = this.scores || this.pad.scores;
+    H.showBoard(on);
+    if (on) H.drawBoard(this.boardRows());
+  }
+
+  // The scoreboard: one row a side (craft in the field from the battle, losses and tickets from the battle thread),
+  // and one a pilot.
+  boardRows() {
+    const w = this.world,
+      sides = this.board.teams.map(r => {
+        let ships = 0,
+          fighters = 0;
+        for (const u of w.units)
+          if (!u.dead && !u.hyper && !u.isPad && u.player?.team.id === r.team && !u.isStation)
+            if (u.isFighter) fighters++;
+            else if (u.isMobile) ships++;
+        return {
+          name: this.sideName(r.team),
+          mine: r.team === this.me.team.id,
+          cells: [ships, fighters, r.ships, r.fighters, r.tickets < 0 ? '-' : r.tickets]
+        };
+      }),
+      pilots = this.board.pilots.map(r => ({
+        name: r.pid === this.me.id ? 'You' : w.players.find(p => p.id === r.pid)?.name || 'Player ' + (r.pid + 1),
+        mine: r.pid === this.me.id,
+        cells: [r.kills, r.assists, r.deaths, r.points]
+      })),
+      S = this.myScore();
+    return {
+      sides,
+      pilots,
+      line: w.campaign ? '' : S.points >= S.heroAt ? 'A hero is unlocked' : `Hero unlocks in ${S.heroAt - S.points} points`
+    };
   }
 
   // The skirmish load screen still waits for its Begin, or a cinematic (the Instant Battle fleet intro) owns the
@@ -544,7 +810,7 @@ export class SpacePilot {
       list,
       this.selected,
       list.length
-        ? `${keyName('Enter')} or double click to fly - ${keyName(keysOf('SHOOTER_SETTINGS')[0] || null)} settings`
+        ? `${keyName('Enter')} or double click to fly - ${keyName(keysOf('SHOOTER_SETTINGS')[0] || null)} settings - ${keyName(keysOf('SHOOTER_SCORES')[0] || null)} scores`
         : 'Waiting for your side to field a craft'
     );
   }
@@ -820,6 +1086,8 @@ export class SpacePilot {
       nose: this.nose(lead),
       abilities: this.abilityRow(craft, lead),
       locked: document.pointerLockElement === this.dom(),
+      score: this.scoreLine(),
+      marks: this.marks(lead),
       hint: classic
         ? `${K('SCROLL_UP')} ${K('SCROLL_DOWN')} throttle - ${K('SCROLL_LEFT')} ${K('SCROLL_RIGHT')} turn - mouse looks - ${K('SHOOTER_TARGET')} lock - ${K('DIRECT_VIEW')} cockpit - ${K('SHOOTER_SETTINGS')} settings - ${K('SHOOTER_ENTER')} leave`
         : `Mouse steers - ${K('SCROLL_UP')} ${K('SCROLL_DOWN')} throttle - ${K('SHOOTER_SPRINT')} boost - ${K('SHOOTER_TARGET')} lock and subsystems (hold to let go) - ${K('SHOOTER_DODGE')} roll - ${K('DIRECT_VIEW')} cockpit - ${K('SHOOTER_SETTINGS')} settings - ${K('SHOOTER_ENTER')} leave`
@@ -844,6 +1112,33 @@ export class SpacePilot {
       };
     }
     return info;
+  }
+
+  scoreLine() {
+    const S = this.myScore();
+    return (
+      `${S.points} points - ${S.kills} kills` +
+      (this.world.campaign ? '' : S.points >= S.heroAt ? ' - hero unlocked' : ` - hero in ${S.heroAt - S.points}`)
+    );
+  }
+
+  // The hit and kill marker, the pain arcs (turned with the camera: straight up is ahead) and the red edge.
+  marks(lead) {
+    const t = this.now(),
+      yaw = this.cam.yaw,
+      arcs = [];
+    for (const m of this.hurtMarks) {
+      const age = t - m.at;
+      if (age > FEEL.arcLife) continue;
+      arcs.push({ angle: -(Math.atan2(m.y - lead.y, m.x - lead.x) - yaw), alpha: Math.max(0, 1 - age / FEEL.arcLife) });
+    }
+    const low = 1 - lifeOf(this.craft).hull;
+    return {
+      hit: t < this.hitUntil || t < this.killUntil,
+      kill: t < this.killUntil,
+      arcs,
+      edge: Math.min(1, this.pain + Math.max(0, low - 0.6) * 1.2)
+    };
   }
 
   nose(lead) {
@@ -952,14 +1247,15 @@ export class SpacePilot {
   }
 
   // A standard gamepad: right stick looks (and so steers), left stick throttle (and turns in classic), right trigger
-  // fires, left trigger or L3 boosts, LB locks (hold to let go), RB rolls, Y cockpit, X leaves, the d-pad abilities.
+  // fires, left trigger or L3 boosts, LB locks (hold to let go), RB rolls, Y cockpit, X leaves, the d-pad abilities,
+  // View the scoreboard.
   gamepad(real) {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [],
       gp = [...pads].find(p => p && p.connected && p.mapping === 'standard') || [...pads].find(p => p && p.connected),
       P = this.pad;
     if (!gp) {
       P.lx = P.ly = 0;
-      P.fire = P.boost = false;
+      P.fire = P.boost = P.scores = false;
       P.lockAt = 0;
       return;
     }
@@ -978,6 +1274,8 @@ export class SpacePilot {
     }
     P.lx = P.ly = 0;
     P.fire = P.boost = false;
+    // View holds the scoreboard, as on land
+    P.scores = B(8);
     if (this.settingsOpen()) {
       if (down(9) || down(1)) this.closeSettings();
     } else if (this.state === 'deploy') {
@@ -1018,6 +1316,13 @@ export class SpacePilot {
   input() {
     const on = (ev, fn, opts = {}) => addEventListener(ev, fn, { capture: true, signal: this.life.signal, ...opts });
     on('keydown', e => {
+      // the scoreboard, held, in every state (Tab is also the battle ui's holocron, which a pilot has no use for)
+      if (pressed(e, 'SHOOTER_SCORES') && this.owns(e) && !this.settingsOpen() && !/INPUT|TEXTAREA|SELECT/.test(e.target?.tagName)) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        this.scores = true;
+        return;
+      }
       if (this.settingsOpen()) {
         if (e.code === 'Escape' || pressed(e, 'SHOOTER_SETTINGS')) {
           e.stopImmediatePropagation();
@@ -1056,7 +1361,10 @@ export class SpacePilot {
       if (pressed(e, 'SHOOTER_SETTINGS')) this.openSettings();
     });
     // a key let go reaches the battle ui too, so nothing it saw pressed before the flight stays held there
-    on('keyup', e => this.keys.delete(e.code));
+    on('keyup', e => {
+      this.keys.delete(e.code);
+      if (pressed(e, 'SHOOTER_SCORES')) this.scores = false;
+    });
     on('mousemove', e => {
       if (this.state !== 'flying' || !this.owns(e) || this.settingsOpen()) return;
       e.stopImmediatePropagation();
@@ -1094,6 +1402,7 @@ export class SpacePilot {
     on('blur', () => {
       this.keys.clear();
       this.fire = false;
+      this.scores = false;
     });
     document.addEventListener(
       'pointerlockchange',
@@ -1118,6 +1427,7 @@ export class SpacePilot {
     this.hud?.showDeploy(false);
     this.hud?.showSettings(false);
     this.hud?.shotDown(null);
+    this.hud?.rulesOff();
     if (!this.headless) document.body.classList.remove('shooter-on');
   }
 

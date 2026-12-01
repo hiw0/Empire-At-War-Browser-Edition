@@ -1,8 +1,10 @@
 // Space Battlefront HUD: the reticle, the craft's own bars and boost, the target box with its locked subsystem, the
-// ability row, the radar, hints, the settings, the deploy screen and the shot-down banner. It only draws what
-// SpacePilot hands it; the frame, the deploy panel and the settings reuse the land Battlefront's classes (SHOOTER_CSS)
-// so both modes look alike.
+// ability row, the radar, hints, the settings, the deploy screen and the shot-down banner, and the Battlefront rules'
+// tickets, kill feed, hit and kill markers, points, scoreboard, low-ticket banner and pain arcs. It only draws what
+// SpacePilot hands it; the frame, the deploy panel, the settings and the rules' pieces reuse the land Battlefront's
+// classes (SHOOTER_CSS, HUD_CSS) so both modes look alike.
 import { SHOOTER_CSS, PALETTES } from './shooter.js';
+import { HUD_CSS } from './shooterhud.js';
 import { eawSkin } from './eawskin.js';
 import { iconUrl } from '../icons.js';
 
@@ -41,9 +43,21 @@ body.space-pilot.shooter-on #hud > #messages { display: block !important; }
 .sp-kind { font: 400 calc(10px * var(--eaw-k, 1)) var(--eaw-font); letter-spacing: .06em; color: var(--eaw-dim); }
 .sp-card-bars { width: 100%; }
 .sp-card-bars .eaw-bar { height: 5px; margin-top: 2px; }
+.sh-card.sp-locked { opacity: .55; }
+.sp-feed { position: fixed; left: 18px; right: auto; top: 46px; z-index: 44; align-items: flex-start; pointer-events: none; }
+.sp-arc { position: absolute; left: 50%; top: 50%; width: 180px; height: 180px; margin: -90px 0 0 -90px; border-radius: 50%; border: 5px solid transparent; border-top-color: rgba(255,40,30,.85); display: none; }
+.sp-score { color: var(--eaw-gold); }
 `;
 
-const KIND_TEXT = { fighter: 'Fighter', bomber: 'Bomber', corvette: 'Corvette', frigate: 'Frigate', capital: 'Capital ship', hero: 'Hero' };
+const KIND_TEXT = {
+  fighter: 'Fighter',
+  bomber: 'Bomber',
+  corvette: 'Corvette',
+  frigate: 'Frigate',
+  capital: 'Capital ship',
+  hero: 'Hero',
+  launch: 'New from a hangar'
+};
 
 const el = (tag, cls, parent, html) => {
   const e = document.createElement(tag);
@@ -62,7 +76,7 @@ export class PilotHud {
     if (!document.getElementById('space-pilot-css')) {
       const st = document.createElement('style');
       st.id = 'space-pilot-css';
-      st.textContent = SHOOTER_CSS + PILOT_CSS;
+      st.textContent = SHOOTER_CSS + HUD_CSS + PILOT_CSS;
       document.head.appendChild(st);
     }
     document.body.classList.add('space-pilot');
@@ -89,6 +103,7 @@ export class PilotHud {
     this.meHull.style.background = '#5fd35f';
     this.meShield.style.background = '#5fb3ff';
     this.meInfo = el('div', 'sh-me-s', this.me);
+    this.meScore = el('div', 'sh-me-s sp-score', this.me);
     this.boostEl = el('div', 'sp-boost', this.me);
     this.boostBar = bar(this.boostEl);
     this.boostBar.style.background = '#ffd76a';
@@ -108,7 +123,129 @@ export class PilotHud {
     this.radarEl = el('canvas', 'sp-radar', root);
     this.radarEl.width = this.radarEl.height = 200;
     this.down = el('div', 'sp-down', document.body, '<b></b><span class="sh-hudtext"></span>');
+    // the rules' pieces: the red edge, the pain arcs and the hit marker while flying; the tickets, the feed, the
+    // scoreboard and the banner in every state
+    this.vig = el('div', 'sh-vig', root);
+    this.arcs = [0, 1, 2, 3].map(() => el('div', 'sp-arc', root));
+    this.mark = el(
+      'div',
+      'sh-hit',
+      root,
+      '<svg viewBox="0 0 40 40" width="40" height="40"><path d="M6 6L15 15M34 6L25 15M6 34L15 25M34 34L25 25" fill="none" stroke-width="3.2" stroke-linecap="round"/></svg>'
+    );
+    this.markPath = this.mark.querySelector('path');
+    this.pops = 0;
+    this.ticketEl = el('div', 'sh-tickets eaw-frame-s', document.body);
+    this.ticketEl.style.display = 'none';
+    this.feedEl = el('div', 'sh-feed sp-feed', document.body);
+    this.boardEl = el('div', 'sh-board eaw-frame', document.body);
+    this.bannerEl = el('div', 'sh-banner', document.body);
     this.buildDeploy();
+  }
+
+  // rows: [{ label, t, mine, frac, low, stand }], as the land Battlefront's ticket bars
+  tickets(rows) {
+    const E = this.ticketEl;
+    E.style.display = rows.length ? 'flex' : 'none';
+    const key = rows.map(r => r.label + (r.mine ? 1 : 0)).join('|');
+    if (key !== this.ticketKey) {
+      this.ticketKey = key;
+      this.ticketRows = rows.map(() => {
+        const sp = el('span', 'sh-tk'),
+          top = el('div', 'sh-tk-r', sp),
+          b = document.createElement('b'),
+          fill = el('i', '', el('div', 'sh-tk-bar', sp));
+        return { sp, top, b, fill };
+      });
+      E.replaceChildren(...this.ticketRows.map(e => e.sp));
+    }
+    rows.forEach((r, i) => {
+      const e = this.ticketRows[i];
+      e.sp.className = 'sh-tk' + (r.mine ? ' mine' : '') + (r.low ? ' low' : '') + (r.stand ? ' stand' : '');
+      e.b.textContent = r.stand ? 'OUT' : String(r.t);
+      e.top.replaceChildren(r.label, e.b);
+      e.fill.style.width = `${(r.frac * 100).toFixed(1)}%`;
+    });
+  }
+
+  // feed: [{ a, ally, v, vAlly, mine }]; ally null is no side (a kill without a shooter)
+  drawFeed(feed) {
+    const tint = a => (a === null ? '#bbb' : a ? PAL.allySoft : PAL.enemySoft);
+    this.feedEl.replaceChildren(
+      ...feed.map(f => {
+        const row = el('div', 'sh-feed-row' + (f.mine ? ' mine' : '')),
+          a = el('span', '', row),
+          k = el('i', '', row),
+          v = el('span', '', row);
+        a.textContent = f.a || 'Unknown';
+        a.style.color = tint(f.ally);
+        k.textContent = '\u2715';
+        v.textContent = f.v;
+        v.style.color = tint(f.vAlly);
+        return row;
+      })
+    );
+  }
+
+  showBoard(on) {
+    this.boardEl.style.display = on ? 'block' : 'none';
+  }
+
+  // rows: { sides: [{ name, mine, cells }], pilots: [{ name, mine, cells }], line }
+  drawBoard(rows) {
+    const key = JSON.stringify(rows);
+    if (key === this.boardKey) return;
+    this.boardKey = key;
+    const table = (head, list) => {
+      const t = el('table', 'sh-tbl'),
+        tr = el('tr', '', t);
+      for (const h of head) el('th', '', tr).textContent = h;
+      for (const r of list) {
+        const row = el('tr', r.mine ? 'me' : '', t);
+        for (const v of [r.name, ...r.cells]) el('td', '', row).textContent = String(v);
+      }
+      return t;
+    };
+    const head = el('div', 'sh-title');
+    head.textContent = 'Scores';
+    const out = [head, table(['Side', 'Ships', 'Fighters', 'Ships lost', 'Fighters lost', 'Tickets'], rows.sides)];
+    if (rows.pilots.length) {
+      const t = table(['Pilot', 'Kills', 'Assists', 'Deaths', 'Points'], rows.pilots);
+      t.style.marginTop = '8px';
+      out.push(t);
+    }
+    if (rows.line) {
+      const d = el('div', 'sh-board-line');
+      d.textContent = rows.line;
+      out.push(d);
+    }
+    this.boardEl.replaceChildren(...out);
+  }
+
+  banner(text) {
+    const e = this.bannerEl;
+    e.textContent = text;
+    e.classList.remove('show');
+    void e.offsetWidth;
+    e.classList.add('show');
+  }
+
+  popup(text, kind = '') {
+    const e = el('div', 'sh-pop' + (kind ? ' ' + kind : ''), this.root);
+    e.textContent = text;
+    e.style.marginTop = `${-54 - (this.pops % 3) * 24}px`;
+    this.pops++;
+    setTimeout(() => {
+      e.remove();
+      this.pops = Math.max(0, this.pops - 1);
+    }, 1100);
+  }
+
+  // The battle is over: the rules' pieces go with the rest.
+  rulesOff() {
+    this.ticketEl.style.display = 'none';
+    this.feedEl.replaceChildren();
+    this.showBoard(false);
   }
 
   showReticle(on) {
@@ -179,6 +316,21 @@ export class PilotHud {
     if (ab !== this.abilKey) this.abil.innerHTML = this.abilKey = ab;
     if (o.hint !== this.hint.textContent) this.hint.textContent = o.hint;
     this.lock.style.display = o.locked ? 'none' : 'block';
+    if (o.score !== undefined && o.score !== this.meScore.textContent) this.meScore.textContent = o.score;
+    const M = o.marks;
+    if (M) {
+      this.mark.style.opacity = M.hit ? '1' : '0';
+      this.markPath.style.stroke = M.kill ? '#ff4a32' : '#ffffff';
+      this.mark.classList.toggle('kill', M.kill);
+      this.arcs.forEach((a, i) => {
+        const m = M.arcs[i];
+        a.style.display = m ? 'block' : 'none';
+        if (!m) return;
+        a.style.opacity = String(m.alpha);
+        a.style.transform = `rotate(${m.angle}rad)`;
+      });
+      this.vig.style.opacity = M.edge.toFixed(3);
+    }
   }
 
   // The radar around the flown craft, the camera's heading up: your side blue, the enemy red (not while cloaked), the
@@ -385,6 +537,7 @@ export class PilotHud {
         b.innerHTML = `<div class="sh-icon"${icon ? ` style="background-image:url('${icon}')"` : ''}></div><div class="sh-cname"></div><div class="sp-kind"></div><div class="sp-card-bars"><div class="eaw-bar"><i style="background:#5fd35f"></i></div><div class="eaw-bar"><i style="background:#5fb3ff"></i></div></div>`;
         b.querySelector('.sh-cname').textContent = c.name;
         b.querySelector('.sp-kind').textContent = KIND_TEXT[c.kind] || '';
+        if (c.kind === 'launch') b.querySelector('.sp-card-bars').style.visibility = 'hidden';
         b.onclick = () => this.pilot.select(c.e);
         b.ondblclick = () => {
           this.pilot.select(c.e);
@@ -397,6 +550,7 @@ export class PilotHud {
       const b = this.cards.get(c.e),
         [h, s] = b.querySelectorAll('.sp-card-bars i');
       b.classList.toggle('on', c.e === sel);
+      b.classList.toggle('sp-locked', !!c.locked);
       h.style.width = pct(c.hull);
       s.parentElement.style.display = c.shield === null ? 'none' : '';
       if (c.shield !== null) s.style.width = pct(c.shield);
@@ -407,19 +561,27 @@ export class PilotHud {
       const icon = c.icon ? iconUrl(c.icon) : '';
       this.dPortrait.style.backgroundImage = icon ? `url('${icon}')` : 'none';
       this.dName.textContent = c.name;
-      this.dKind.textContent = (KIND_TEXT[c.kind] || '') + (c.members > 1 ? ` - ${c.members} fighters` : '');
-      this.dStats.innerHTML = `<div class="sh-stat"><span>Hull</span><div class="sh-bar eaw-bar"><i style="width:${pct(c.hull)};background:#5fd35f"></i></div></div>${
-        c.shield === null
+      this.dKind.textContent =
+        c.kind === 'launch'
+          ? `From ${c.from} - a squadron waiting in it, or a new one for ${Math.ceil(c.cost)} tickets`
+          : (KIND_TEXT[c.kind] || '') +
+            (c.members > 1 ? ` - ${c.members} fighters` : '') +
+            (c.locked ? ' - locked: earn points to fly a hero' : '');
+      this.dStats.innerHTML =
+        c.kind === 'launch'
           ? ''
-          : `<div class="sh-stat"><span>Shield</span><div class="sh-bar eaw-bar"><i style="width:${pct(c.shield)};background:#5fb3ff"></i></div></div>`
-      }`;
+          : `<div class="sh-stat"><span>Hull</span><div class="sh-bar eaw-bar"><i style="width:${pct(c.hull)};background:#5fd35f"></i></div></div>${
+              c.shield === null
+                ? ''
+                : `<div class="sh-stat"><span>Shield</span><div class="sh-bar eaw-bar"><i style="width:${pct(c.shield)};background:#5fb3ff"></i></div></div>`
+            }`;
     } else {
       this.dPortrait.style.backgroundImage = 'none';
       this.dName.textContent = '';
       this.dKind.textContent = '';
       this.dStats.innerHTML = '';
     }
-    this.dGo.disabled = !c;
+    this.dGo.disabled = !c || !!c.locked;
     this.dStatus.textContent = status || '';
     this.drawMap(choices, sel);
   }
@@ -450,7 +612,7 @@ export class PilotHud {
         g.fill();
       }
     }
-    const s = sel && (sel.isSquad ? sel.fighters.find(f => !f.dead) : sel);
+    const s = sel && (sel.isLaunch ? sel.b : sel.isSquad ? sel.fighters.find(f => !f.dead) : sel);
     if (s) {
       const [x, y] = at(s.x, s.y);
       g.strokeStyle = '#ffd76a';
@@ -460,7 +622,7 @@ export class PilotHud {
       g.stroke();
     }
     this.mapChoices = choices.map(c => {
-      const l = c.e.isSquad ? c.e.fighters.find(f => !f.dead) || c.e : c.e;
+      const l = c.e.isLaunch ? c.e.b : c.e.isSquad ? c.e.fighters.find(f => !f.dead) || c.e : c.e;
       return { e: c.e, x: (l.x - w.min.x) / sx, y: 1 - (l.y - w.min.y) / sy };
     });
   }
@@ -471,6 +633,10 @@ export class PilotHud {
     this.down.remove();
     this.panel.remove();
     this.setEl?.remove();
+    this.ticketEl.remove();
+    this.feedEl.remove();
+    this.boardEl.remove();
+    this.bannerEl.remove();
     document.body.classList.remove('space-pilot', 'chase-view');
   }
 }

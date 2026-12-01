@@ -3104,7 +3104,7 @@ async function boot() {
     box.checked = on;
     window.shooterSpace = on;
     box.parentElement.title =
-      'Battlefront mode in space: space skirmishes and Instant Battles are played from one ship or fighter squadron you fly yourself, aiming with the mouse. The computer runs the rest of your side. When you are shot down you pick another craft. No fog of war. Takes effect from the next space battle. Not in multiplayer or the campaign yet.';
+      'Battlefront mode in space: space skirmishes and Instant Battles are played from one ship or fighter squadron you fly yourself, aiming with the mouse. The computer runs the rest of your side. When you are shot down you pick another craft, or launch a new one from a hangar. Each side has the Battlefront tickets (a loss costs its population value five times over), and in a skirmish a side out of tickets loses. Kills earn points, and points unlock a hero. No fog of war. Takes effect from the next space battle. Not in multiplayer or the campaign yet.';
     box.onchange = () => {
       window.shooterSpace = box.checked;
       try {
