@@ -84,6 +84,8 @@ export class FighterDecisions {
   // slots, and it is not dogfighting another squadron (that changes the shared dogfight grid and other fighters).
   fitsKernel(s, group) {
     if (group.length !== s.fighters.length) return false;
+    // a Space Battlefront pilot's goal, throttle, boost and loops (spacepilotrules.js) are flown by World.updateFighter
+    if (s.direct && s.direct.intent) return false;
     for (const f of s.fighters) if (f.dead || !f.slot || !f.fstate) return false;
     const mode = s.mode || 'idle',
       tgt = mode === 'combat' && s.target && !s.target.dead ? s.target : null;

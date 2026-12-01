@@ -85,6 +85,7 @@ import {
   shooterNoSave
 } from './game/savegame.js';
 import { watchForResume, pendingResume, forgetResume } from './game/resume.js';
+import { pilotWanted } from './game/spacepilotrules.js';
 import { restoreBattleScripts, SCRIPTS_LOST_WARNING } from './game/tacticalsave.js';
 import { orderMove } from './game/orders.js';
 import { placeSpecialWeapons, placeCampaignSpecialWeapons, specialWeaponSource } from './game/superweapon.js';
@@ -283,6 +284,12 @@ class Game {
 
   async start() {
     const { mapFile, credits, popCap, teamFactions } = this.setup;
+    // Space Battlefront: set before the world takes its fog and the battle thread its setup. Only the battle thread
+    // runs the pilot, so a page-world battle (?nospaceworker) stays a plain one, fog and saves as before.
+    if (pilotWanted(this.setup) && this.wantsWorker()) {
+      this.setup.pilot ||= { tickets: globalThis.shooterTickets || 150 };
+      this.setup.fog = false;
+    }
     $('lobby').classList.add('hidden');
     if (!this.setup.attract) showSplash();
     progress('Loading map', 0);
@@ -700,6 +707,7 @@ class Game {
       await this.mirror.whenReady;
     }
     if (this.setup.net) await this.prepareLockstep();
+    if (this.setup.pilot && this.mirror && !this.observer) this.pilot = new (await import('./game/spacepilot.js')).SpacePilot(this);
     if (!this.setup.attract) hideSplash();
     if (this.setup.replay) this.message('Replaying a recorded battle. It pauses at the moment the bug report was made.', 'good');
     $('loading').classList.add('hidden');
@@ -754,6 +762,7 @@ class Game {
     if (this.mirror?.worker) this.mirror.stop();
     this.world?.paths?.stop?.();
     this.front?.dispose();
+    this.pilot?.dispose();
     this.cine?.stop();
     if (this.menus) while (this.menus.stack.length) this.menus.stack.pop().close();
     this.ui?.destroy();
@@ -2324,6 +2333,7 @@ class Game {
     }
     this.linkedPresentation?.update(real, !!this.menus?.open);
     this.linkedPresentation?.paint();
+    this.pilot?.frame(real);
     this.ui.update(real);
     this.superweaponHUD?.update(real);
     diag.lap('hud');
@@ -3082,6 +3092,23 @@ async function boot() {
       window.shooterOverlord = box.checked;
       try {
         localStorage.setItem('swr-shooter-overlord', box.checked ? '1' : '0');
+      } catch {}
+    };
+  }
+  {
+    const box = $('optShooterSpace');
+    let on = false;
+    try {
+      on = localStorage.getItem('swr-shooter-space') === '1';
+    } catch {}
+    box.checked = on;
+    window.shooterSpace = on;
+    box.parentElement.title =
+      'Battlefront mode in space: space skirmishes and Instant Battles are played from one ship or fighter squadron you fly yourself, aiming with the mouse. The computer runs the rest of your side. When you are shot down you pick another craft, or launch a new one from a hangar. Each side has the Battlefront tickets (a loss costs its population value five times over), and in a skirmish a side out of tickets loses. Kills earn points, and points unlock a hero. No fog of war. Takes effect from the next space battle. Not in multiplayer or the campaign yet.';
+    box.onchange = () => {
+      window.shooterSpace = box.checked;
+      try {
+        localStorage.setItem('swr-shooter-space', box.checked ? '1' : '0');
       } catch {}
     };
   }

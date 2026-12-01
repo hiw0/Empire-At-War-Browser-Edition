@@ -247,6 +247,7 @@ The page sends a `fly` only when the quantized values change:
 
 **Credit.**
 - The wrapper reads `before = health + shield`, calls the original `applyDamage`, then computes the real loss.
+- On a hardpoint-driven ship (`hpDriven`) a shot routed to a destroyable subsystem takes only that subsystem's health (the hull follows later, in `pullPools`), so the wrapper measures the routed part instead of the hull there, and the hull at the subsystems' scale otherwise.
 - Fast path: if `from?.bfPid === undefined`, do nothing more.
 - It tags the target with damage per pilot, for assists.
 - On a change from alive to dead it emits `kill` with points from `SCORE`.

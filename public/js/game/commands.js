@@ -178,6 +178,8 @@ export function execute(world, player, cmd) {
     case 'retreat':
       world.retreat?.request(player);
       return {};
+    case 'pilot':
+      return world.pilots ? world.pilots.command(player, cmd, find) || {} : {};
     case 'left':
       player.left = true;
       return {};
