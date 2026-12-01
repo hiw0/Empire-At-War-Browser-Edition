@@ -22,6 +22,7 @@ import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
 import { SkyFleet } from './skyfleet.js';
+import { OrbitFront } from './orbitfront.js';
 import { SpawnFront } from './spawnfront.js';
 import { MatchHud, HUD_CSS } from './shooterhud.js';
 import { camClear, shoulderNow, swapShoulder, rayRock, gunFrom, gunBlock, lockHold, nadeReach, nadeShort, footRamp, footFall, drawFootAids, LOCK_HOLD } from './shooteraim.js';
@@ -189,7 +190,7 @@ function usePalette(safe) {
   r.setProperty('--sh-enemy-soft', PAL.enemySoft);
 }
 export const CFG_KEY = 'swr-shooter-settings',
-  CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true, sky: true };
+  CFG_DEFAULT = { fov: 70, sens: 1, ads: 1, invert: false, view: 'third', crosshair: 'ring', bob: true, colorblind: false, assist: true, shuttle: true, sky: true, orbit: true };
 export function loadCfg() {
   let got = {};
   try {
@@ -605,6 +606,7 @@ export class Shooter {
     this.input();
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
+    this.orbit = new OrbitFront(this);
     this.sky = new SkyFleet(this);
     this.front = new SpawnFront(this);
     this.flow = new MatchHud(this, PAL);
@@ -1362,6 +1364,7 @@ export class Shooter {
 
   drawTickets() {
     this.flow.tickets();
+    this.orbit?.chip();
   }
 
   skill(side) {
@@ -3096,6 +3099,7 @@ export class Shooter {
     check('Head bob', () => C.bob, v => this.setCfg('bob', v));
     check('Shuttle deploys', () => C.shuttle !== false, v => this.setCfg('shuttle', v));
     check('Capital ships in the sky', () => C.sky !== false, v => this.setCfg('sky', v));
+    check('Orbit rules', () => C.orbit !== false, v => this.setCfg('orbit', v));
     const level = (label, name, key, id) => {
       const wrapEl = document.createElement('div'),
         i = document.createElement('input'),
@@ -3283,6 +3287,7 @@ export class Shooter {
       ['Squad: follow, hold, post, release', `${K('SHOOTER_SQUAD_FOLLOW')}, ${K('SHOOTER_SQUAD_HOLD')}, ${K('SHOOTER_SQUAD_POST')}, ${K('SHOOTER_SQUAD_FREE')}`, '-'],
       ['View, map, scores', `${K('DIRECT_VIEW')}, ${K('SHOOTER_MAP')}, ${K('SHOOTER_SCORES')}`, 'Y, D-pad down, View'],
       ['Swap shoulder', K('SHOOTER_SHOULDER'), 'R3'],
+      ['Orbital strike at the crosshair', K('SHOOTER_STRIKE'), '-'],
       ['Settings', K('SHOOTER_SETTINGS'), 'Menu'],
       ['Show controls', K('SHOOTER_CONTROLS'), '-'],
       ...(this.ov?.on ? [['Tactical view', `${K('SHOOTER_OVERLORD')}, scroll out`, '-']] : [])
@@ -4298,6 +4303,7 @@ export class Shooter {
     this.sky.plan();
     this.sky.settle();
     this.waves.step();
+    this.orbit?.tick();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
     this.ov?.tickHeld();
@@ -4345,6 +4351,7 @@ export class Shooter {
     this.waves.stepVisuals(dt);
     this.sky.plan();
     this.sky.settle();
+    this.orbit?.clientTick(dt);
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
     this.ov?.tickHeld();
@@ -7595,6 +7602,7 @@ export class Shooter {
         else this.third = !this.third;
       }
       if (pressed(e, 'SHOOTER_SHOULDER')) swapShoulder(this);
+      if (pressed(e, 'SHOOTER_STRIKE')) this.orbit?.call();
       if (pressed(e, 'SHOOTER_SCORES')) this.scoreEl.style.display = 'block';
       if (pressed(e, 'SHOOTER_CONTROLS')) this.toggleControls();
       for (let n = 1; n <= 3; n++) if (pressed(e, 'SHOOTER_ABILITY_' + n) || (!rl && pressed(e, 'ABILITY_' + n))) this.ability(n - 1);
@@ -8627,6 +8635,7 @@ export class Shooter {
       money = Math.floor(w.credits[this.me]);
     const out = this.tickets && this.tickets[this.me] <= 0;
     this.sub.textContent = `${g.factions[this.me]}${this.tickets ? `  -  ${this.tickets[this.me]} tickets` : `  -  ${money} credits`}`;
+    this.orbit?.paint(this.sub, this.me);
     const pc = this.pick,
       locked = !!pc && (pc.hero || pc.heroSpawn) && !heroOk,
       free = !!pc && (pc.hero || pc.vehicle);
@@ -8661,7 +8670,7 @@ export class Shooter {
     const boarding = this.waves.waiting(this.me, 'me') || (this.netClient && this.waves.clientWait > performance.now());
     if (boarding) {
       const left = this.netClient ? Math.max(0, Math.ceil((this.waves.clientWait - performance.now()) / 1000)) : this.waves.launchIn(this.me);
-      this.wait.textContent = left > 0 ? `Boarding - shuttle launches in ${left} s` : 'Boarding - shuttle launching';
+      this.wait.textContent = this.orbit?.waitText(this.me, left) || (left > 0 ? `Boarding - shuttle launches in ${left} s` : 'Boarding - shuttle launching');
       this.go.disabled = true;
       return;
     }
@@ -9292,6 +9301,7 @@ export class Shooter {
   dispose() {
     this.waves?.dispose();
     this.sky?.dispose();
+    this.orbit?.dispose();
     this.orders?.dispose();
     if (this.game.audio) this.game.audio.falloff = 1;
     setParticleDepth(false);

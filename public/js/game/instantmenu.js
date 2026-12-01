@@ -19,6 +19,7 @@ import {
 } from './instantbattle.js';
 import { SPECTATOR_TEAM, listingNote } from './lobby.js';
 import { paintCrest } from './spectator.js';
+import { combinedRow } from './combined.js';
 
 const KEY = 'swr-instant-setup';
 const AI_KINDS = [
@@ -55,7 +56,7 @@ const store = v => {
   } catch {}
 };
 
-export async function openInstantBattle({ maps, factions, audio, cancel, start, mp = null }) {
+export async function openInstantBattle({ maps, factions, audio, cancel, start, mp = null, landMaps = null }) {
   if (!maps.length || !factions.length) return false;
   const net = mp?.session || null,
     host = !mp || mp.host,
@@ -429,6 +430,9 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   dynOpts.append(...sizeBtns);
   const mapList = el('div', 'ib-list ib-maplist');
   mapCol.append(mapHead, preview, mapName, mapOpts, dynOpts, seeds.el, mapList);
+  // Battlefront: then fight for the surface (combined.js), single player only; menu() is read when the row redraws
+  const ground = !net && landMaps?.length ? combinedRow({ landMaps, el, button, select, menu: () => ({ st, filled, teamsUsed, players, watching }) }) : null;
+  if (ground) mapCol.insertBefore(ground.el, mapList);
   const drawOpts = () => {
     fogBtn.textContent = st.fog ? 'Fog of War: On' : 'Fog of War: Off';
     fogBtn.classList.toggle('on', st.fog);
@@ -436,6 +440,7 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
     dynOpts.classList.toggle('hidden', !dyn);
     seeds.update();
     sizeBtns.forEach((b, i) => b.classList.toggle('on', dyn && dynamicSize(st.mapFile).key === DYNAMIC_SIZES[i].key));
+    ground?.update();
   };
 
   const filled = () => players.filter(p => p.kind !== 'open' && !watching(p));
@@ -964,6 +969,7 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
       ...(players.some(p => p.kind === 'you' && watching(p)) ? { spectate: true } : {}),
       ...(watchers.length ? { spectators: watchers.map(p => p.peer), spectatorNames: watchers.map(p => p.name) } : {})
     };
+    if (ground) Object.assign(setup, ground.part());
     if (net) {
       setup.seed = crypto.getRandomValues(new Uint32Array(1))[0];
       setup.spaceWorker = !new URLSearchParams(location.search).has('nospaceworker');

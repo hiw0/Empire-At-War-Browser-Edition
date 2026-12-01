@@ -106,6 +106,7 @@ import { tacticalAnnouncement } from './game/tacticalvictory.js';
 import { loadBlackMarket } from './game/blackmarket.js';
 import { giveFreeUpgrades } from './game/planetabilities.js';
 import { stageStart, unstash, setInPlace, toMainMenu } from './game/transit.js';
+import { noteOrbit } from './game/combined.js';
 import { TacticalCinematics } from './game/tacticalcinematics.js';
 import { stepDualFlash, tutorialFx, tutorialReward } from './game/tutorialrewards.js';
 import { openRetryDialog } from './game/retrydialog.js';
@@ -1735,6 +1736,7 @@ class Game {
 
   gameOver(winner, ready = false) {
     this.over = true;
+    if (this.setup?.combined) noteOrbit(this);
     if (this.observer) {
       const t = this.world.time;
       $('menuTitle').textContent = this.spectatorView ? this.spectatorView.winnerTitle(winner) : 'Battle over';
@@ -3212,6 +3214,7 @@ async function boot() {
   const instant = cancel =>
     openInstantBattle({
       maps: [...maps, ...customMaps.space.filter(m => !maps.includes(m)), ...dynamicMaps()],
+      landMaps: [...landMaps, ...customMaps.land.filter(m => !landMaps.includes(m))],
       factions: FACTIONS,
       audio,
       cancel,

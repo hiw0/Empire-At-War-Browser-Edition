@@ -827,6 +827,8 @@ export class Mind extends Reason {
         case 'CREDITSUNNORMALIZED':
           return w.credits[side];
         case 'ISBOMBINGRUNAVAILABLE':
+          // Battlefront: a run held for the side's player (orbitstrike.js); a bombing ticket ignores bombingRunOff
+          if (w.shooter?.orbit?.held(side, 'bomb')) return 0;
           return ([...this.owned].some(n => /BOMBING_RUN/.test(n)) || (w.bombRuns?.[side]?.present && !w.bombRuns[side].running && w.time >= w.bombRuns[side].readyAt && !w.sidePlayers?.[side]?.bombingRunOff)) &&
             !w.bombing.some(b => b.side === side)
             ? 1

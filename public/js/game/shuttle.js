@@ -16,6 +16,10 @@ export class ShuttleWaves {
     this.sh = sh;
     this.queues = [];
     this.next = [];
+    // per side: waves sent with anyone in them (a client counts the dropships it is shown), for orbit rules
+    this.sent = [];
+    // entries walking in (orbit rules) whose soldier is still being made: they still count as waiting
+    this.walking = new Set();
     this.key = 0;
     this.flights = new Map();
     this.visuals = new Map();
@@ -35,7 +39,7 @@ export class ShuttleWaves {
       n = Math.max(this.sh.game.factions?.length || 0, this.queues.length);
     for (let s = 0; s < n; s++) {
       this.queues[s] ||= [];
-      if (this.next[s] === undefined) this.next[s] = w.time + WAVE.first;
+      if (this.next[s] === undefined) this.next[s] = w.time + (this.sh.orbit?.waveFirst(s) ?? WAVE.first);
     }
   }
 
@@ -47,6 +51,7 @@ export class ShuttleWaves {
 
   waiting(side, who) {
     if ((this.queues[side] || []).some(e => e.who === who)) return true;
+    for (const e of this.walking) if (e.side === side && e.who === who) return true;
     for (const F of this.flights.values()) if (F.side === side && !F.landed && F.load.some(e => e.who === who)) return true;
     return false;
   }
@@ -68,6 +73,11 @@ export class ShuttleWaves {
 
   add(e) {
     this.clock();
+    // no drop for this side (orbit rules): every entry waits in the queue, counted down by launchIn, and walks in
+    if (!this.airborne(e.side)) {
+      this.queues[e.side].push(e);
+      return e;
+    }
     if (!e.car && e.who !== 'bot') return this.board(e);
     if (!e.car) {
       const F = this.openFlight(e.side, null);
@@ -78,6 +88,11 @@ export class ShuttleWaves {
     }
     this.queues[e.side].push(e);
     return e;
+  }
+
+  // Orbit rules (orbitfront.js): whether a side's next wave comes down by dropship. Without them it always does.
+  airborne(side) {
+    return this.sh.orbit?.drops(side, this.sent[side] || 0) ?? true;
   }
 
   openFlight(side, z) {
@@ -144,8 +159,9 @@ export class ShuttleWaves {
     this.clock();
     for (let s = 0; s < this.queues.length; s++) {
       if (now < this.next[s]) continue;
-      this.next[s] += WAVE.every;
-      if (this.next[s] <= now) this.next[s] = now + WAVE.every;
+      const every = this.sh.orbit?.waveEvery(s) ?? WAVE.every;
+      this.next[s] += every;
+      if (this.next[s] <= now) this.next[s] = now + every;
       this.launch(s, this.queues[s].splice(0));
     }
     this.shield();
@@ -277,9 +293,12 @@ export class ShuttleWaves {
 
   launch(side, entries) {
     const w = this.sh.world,
+      air = this.airborne(side),
       zones = this.zones(side),
       open = [...this.flights.values()].filter(F => F.side === side && !F.launched);
+    if (open.length || entries.length) this.sent[side] = (this.sent[side] || 0) + 1;
     for (const F of open) F.launched = true;
+    if (!air) return this.walkIn(side, entries, zones);
     const rest = [];
     for (const e of entries) {
       const F = !e.car && open.find(f => f.load.length < WAVE.cap);
@@ -313,6 +332,23 @@ export class ShuttleWaves {
         for (const e of load) this.seat(F, e);
         this.fly(F, i++ * WAVE.gap);
       }
+    }
+  }
+
+  // Orbit rules: a side that cannot drop walks its wave in, each soldier or vehicle at a spawn point of its own the way
+  // a bot respawns without shuttles (spread by the front, off the point a little), facing the middle of the map. A
+  // player gets the post his side holds now nearest the one he chose, as a dropship would land him: it may have been
+  // lost while he waited, and a peer's point is only what his client sent.
+  walkIn(side, entries, zones) {
+    const w = this.sh.world;
+    for (const e of entries) {
+      const z = e.who !== 'bot' && e.point ? this.near(zones, e.point) || e.point : this.sh.front?.pick(side, zones) || zones[Math.floor(Math.random() * zones.length)];
+      const a = Math.random() * Math.PI * 2,
+        r = e.who === 'bot' ? 30 + Math.random() * 50 : 40,
+        o = z && (w.nearestOpen(z.x + Math.cos(a) * r, z.y + Math.sin(a) * r, e.car ? 3 : 1) || z),
+        face = o ? Math.atan2(w.n * 10 - o.y, w.n * 10 - o.x) : 0;
+      this.walking.add(e);
+      this.direct(side, e, o, face).finally(() => this.walking.delete(e));
     }
   }
 
@@ -364,13 +400,13 @@ export class ShuttleWaves {
     return true;
   }
 
-  async direct(side, e) {
+  async direct(side, e, at = null, face = 0) {
     const sh = this.sh,
       w = sh.world,
-      z = e.point || sh.home(side) || sh.hq(side);
+      z = at || e.point || sh.home(side) || sh.hq(side);
     if (!z) return this.lose(e);
     const o = w.nearestOpen(z.x, z.y) || { x: z.x, y: z.y },
-      u = await this.make(side, e, o, 0);
+      u = await this.make(side, e, o, face);
     if (u) this.out(e, u);
     else this.lose(e);
   }
@@ -954,6 +990,7 @@ export class ShuttleWaves {
       w = this.sh.world,
       V = this.pending(key);
     if (V.ready || V.loading) return;
+    this.sent[side] ||= 1;
     Object.assign(V, { side, x, y, heading: face, hold: +hold || 0, stage: 'land', loading: true, ground: 0, H: +ev[8] || 12, descent: +ev[9] || 0 });
     const L = await w.landingCraft(comp);
     if (!L || V.gone) {

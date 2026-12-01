@@ -5,6 +5,7 @@ import { AnimState } from '../ala.js';
 import { heightAt, CELL } from './terrain.js';
 import { buildsFor } from './land.js';
 import { basisOf } from '../particlesim.js';
+import { tierOf, bigShip } from './orbitstate.js';
 
 // Battlefront: each side's capital ship hangs in the sky past its own map edge, and its reinforcement dropships leave
 // it, fly down to where their LAND animation starts, and fly back up into it after TAKEOFF.
@@ -24,10 +25,10 @@ export const SKY = {
   driftT: 300,
   haze: [0.8, 0.55], // clear part of the ship's colour near and far, the rest is the map's fog tint
   hazeAt: [2500, 9000],
+  gap: 250, // between two hulls of one orbit fleet, side by side along the edge
   guess: { back: 900, up: 1600 } // where a LAND animation starts, before the craft is loaded
 };
-const TIERS = ['CAPITAL', 'FRIGATE', 'CORVETTE'],
-  DOWN = new THREE.Vector3(0, 0, -1),
+const DOWN = new THREE.Vector3(0, 0, -1),
   UP = new THREE.Vector3(0, 0, 1),
   _a = new THREE.Vector3(),
   _b = new THREE.Vector3(),
@@ -35,12 +36,7 @@ const TIERS = ['CAPITAL', 'FRIGATE', 'CORVETTE'],
   _d = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()],
   _m = new THREE.Matrix4();
 
-const tierOf = t => {
-  const c = t.categories();
-  return TIERS.findIndex(k => c.has(k));
-};
 const heroShip = t => [...t.categories()].some(c => c.includes('HERO')) || t.bool('Is_Named_Hero') || t.bool('Is_Generic_Hero');
-const bigShip = t => !!t && !!t.str('Space_Model_Name') && !t.has('Squadron_Units') && tierOf(t) >= 0;
 const owns = (t, F) => t.list('Affiliation').some(a => a.toUpperCase() === F);
 const smooth = s => s * s * (3 - 2 * s);
 const lerpAngle = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
@@ -202,6 +198,7 @@ export class SkyFleet {
   constructor(sh) {
     this.sh = sh;
     this.ships = [];
+    this.spare = [];
     this.types = [];
     this.planned = false;
     this.flying = new Set();
@@ -224,7 +221,8 @@ export class SkyFleet {
     const g = this.sh.game;
     (g.factions || []).forEach((f, s) => {
       if (!f || db.faction(f)?.bool('Is_Neutral')) return;
-      this.types[s] = shipChoices(f, orbitShips(g.setup, f));
+      // orbit rules: the real survivors in orbit, or none for a side without warships there
+      this.types[s] = this.sh.orbit?.ships(s) ?? shipChoices(f, orbitShips(g.setup, f));
     });
   }
 
@@ -252,7 +250,8 @@ export class SkyFleet {
       for (let i = 0; i <= 12; i++)
         for (let j = 0; j <= 12; j++)
           top = Math.max(top, heightAt(w.terrain, lo[0] + ((hi[0] - lo[0]) * i) / 12, lo[1] + ((hi[1] - lo[1]) * j) / 12));
-    const recs = [];
+    const recs = [],
+      bases = [];
     this.types.forEach((list, s) => {
       if (!list?.length) return;
       const zones = sh.waves.zones(s),
@@ -266,32 +265,47 @@ export class SkyFleet {
       else [ux, uy] = [ux / d, uy / d];
       const x = at.x + ux * SKY.out,
         y = at.y + uy * SKY.out;
-      // allies share a home: the second ship moves along the edge, clear of the first
-      const near = recs.filter(r => Math.hypot(r[2] - x, r[3] - y) < SKY.len[0] * 0.8).length,
-        k = near ? (near % 2 ? 1 : -1) * Math.ceil(near / 2) * SKY.len[0] * 0.9 : 0;
-      recs.push([
-        s,
-        '',
-        Math.round(x - uy * k),
-        Math.round(y + ux * k),
-        Math.round(top + SKY.alt),
-        Math.round((Math.atan2(uy, ux) + Math.PI / 2) * 100) / 100
-      ]);
+      // orbit rules may show up to three hulls of different types (one without them)
+      for (const t of list.slice(0, this.sh.orbit?.skyCount(s) ?? 1)) {
+        // allies share a home, a side may show several hulls: each next one moves along the edge, clear of the first,
+        // to either side in turn. An orbit fleet spaces them by their shown lengths (a hull's long axis lies along the
+        // edge, two capital ships 0.9 lengths apart would overlap); one hull a side keeps the allies' old spacing.
+        const near = bases.filter(b => Math.hypot(b.x - x, b.y - y) < SKY.len[0] * 0.8),
+          half = SKY.len[Math.max(0, tierOf(t))] / 2,
+          dir = near.length % 2 ? 1 : -1,
+          k = !near.length
+            ? 0
+            : this.sh.orbit?.skyCount(s) === undefined
+              ? dir * Math.ceil(near.length / 2) * SKY.len[0] * 0.9
+              : dir * (Math.max(...near.map(b => b.k * dir + b.half)) + SKY.gap + half);
+        bases.push({ x, y, k, half });
+        recs.push([
+          s,
+          t.name,
+          Math.round(x - uy * k),
+          Math.round(y + ux * k),
+          Math.round(top + SKY.alt),
+          Math.round((Math.atan2(uy, ux) + Math.PI / 2) * 100) / 100
+        ]);
+      }
     });
     for (const r of recs) this.add(r);
     const N = sh.game.shooterNet;
-    if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec()]);
+    // the host's orbit record goes with it, so a client's orbit line matches this sky
+    if (N && N.peers?.size && this.ships.length) N.events.push(['sky', this.rec(), sh.orbit?.netOut() ?? null]);
   }
 
   // What a client needs to show the host's ships: side, type, spot and heading of each. The type is the one being
   // loaded when it is not in yet (plan sends this at once).
   rec() {
     this.plan();
-    return this.planned ? this.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null;
+    return this.planned ? [...this.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]), ...this.spare] : null;
   }
 
-  // Client: the host's layout. Kept, so a client whose setting is off now shows it once turned on.
-  netFleet(list) {
+  // Client: the host's layout. Kept, so a client whose setting is off now shows it once turned on. orb is the host's
+  // orbit record (null for none), taken before the layout so both agree.
+  netFleet(list, orb) {
+    if (orb !== undefined) this.sh.orbit?.netRec(orb);
     if (!Array.isArray(list)) return;
     this.netRec = list;
     if (this.planned || !this.on()) return;
@@ -305,6 +319,8 @@ export class SkyFleet {
     const own = this.types[side] || [],
       list = [...new Set([db.type(name), ...own].filter(Boolean))];
     if (!list.length) return;
+    // an orbit fleet on this machine's lowest detail level: its first hull only, the rest kept for rec()
+    if (this.sh.orbit?.few() && this.ships.some(S => S.side === side)) return void this.spare.push([side, name, x, y, z, heading]);
     const S = { side, x, y, z, heading, type: null, list, inst: null, holder: null, ready: false, k: 1, fx: [] };
     this.ships.push(S);
     this.load(S);
