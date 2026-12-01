@@ -2,6 +2,7 @@ import { db } from '../gamedata.js';
 import { iconUrl } from '../icons.js';
 import { openDialog } from './dialogs.js';
 import { battlePlanetName } from './battleplanet.js';
+import { toGround } from './combined.js';
 
 const isHero = ty => [...ty.categories()].some(c => c.includes('HERO'));
 let ranked = null,
@@ -107,6 +108,7 @@ function reportScreen(game, losses, won, me, again = false) {
       if (watching || again) return game.toggleMenu();
       game.tacticalStory?.generic('battle_end_closed');
       if (game.campaignOutcome) game.returnToGalaxy();
+      else if (game.setup?.combined) toGround(game);
       else game.toggleMenu();
     },
     rehost: rehost
@@ -162,6 +164,7 @@ export async function showSummary(game, won, me) {
     resume();
     game.tacticalStory?.generic('battle_end_closed');
     if (game.campaignOutcome) game.returnToGalaxy();
+    else if (game.setup?.combined) toGround(game);
     else game.toggleMenu();
   });
   const rehost = !game.campaignOutcome && game.setup?.net?.rehost;

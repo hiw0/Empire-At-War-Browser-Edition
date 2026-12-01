@@ -1104,7 +1104,10 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
 }
 
 // Combined battle (skirmish, single player): the space battle's survivors become the ground battle's orbit.
+globalThis.location ??= { search: '' };
 const { orbitFromSpace } = await import('../public/js/game/orbitstate.js');
+const { pairedLand, landChoices, offered, landSetupFrom, noteOrbit, takeOrbit, toGround, GROUND } = await import('../public/js/game/combined.js');
+const { shooterWanted } = await import('../public/js/game/shooter.js');
 // entities as the page sees them at game over (the space worker's mirror): a type, a player on a team, dead or not;
 // fighters are units of their squadron as well
 const teamP = id => ({ team: { id } });
@@ -1167,7 +1170,153 @@ const spaceEnd = list => {
   assert.equal(roleOf(orbitFromSpace([ship('Star_Destroyer', 0), ship('Nebulon_B_Frigate', 1)], [], ['Empire', 'Rebel']), 0), 'contest');
   assert.equal(roleOf(orbitFromSpace([], [], ['Empire', 'Rebel']), 0), 'open');
 }
+{
+  // map pairing: _MP_SPACE_X to _MP_LAND_X, the list's own spelling; four space maps have no land twin
+  const lands = ['_MP_LAND_ENDOR.TED', '_MP_LAND_TATOOINE.TED', '_MP_LAND_BOTHAWUI.TED', '_MP_LAND_HOTH.TED'];
+  assert.equal(pairedLand('_MP_SPACE_TATOOINE.TED', lands), '_MP_LAND_TATOOINE.TED');
+  assert.equal(pairedLand('_mp_space_tatooine.ted', lands), '_MP_LAND_TATOOINE.TED');
+  assert.equal(pairedLand('Data/CustomMaps/_MP_SPACE_HOTH.TED', lands), '_MP_LAND_HOTH.TED');
+  for (const m of ['_MP_SPACE_CORUSCANT.TED', '_MP_SPACE_KASHYYYK.TED', '_MP_SPACE_KUAT.TED', '_MP_SPACE_THEMAW.TED'])
+    assert.equal(pairedLand(m, lands), null, m + ' has no land map: the player picks');
+  assert.equal(pairedLand('_MP_SPACE_DANTOOINE.TED', lands), null, 'not in the list: not offered');
+  // a campaign map goes through its planet type, when that land map is in the list
+  const planet = [...db.types.values()].find(t => /\.ted$/i.test(t.str('Space_Tactical_Map')) && /\.ted$/i.test(t.str('Land_Tactical_Map')));
+  assert(planet, 'a planet with both tactical maps');
+  const land = planet.str('Land_Tactical_Map').trim();
+  assert.equal(pairedLand(planet.str('Space_Tactical_Map').trim(), [land.toUpperCase()]), land.toUpperCase());
+  assert.equal(pairedLand(planet.str('Space_Tactical_Map').trim(), lands), null);
+  // the choices: the paired map first, maps without a start for every fleet left out, the paired one too
+  const starts = { '_MP_LAND_ENDOR.TED': 6, '_MP_LAND_TATOOINE.TED': 4, '_MP_LAND_BOTHAWUI.TED': 2, '_MP_LAND_HOTH.TED': 6 };
+  assert.deepEqual(landChoices('_MP_SPACE_BOTHAWUI.TED', lands, 2, m => starts[m]), {
+    paired: '_MP_LAND_BOTHAWUI.TED',
+    list: ['_MP_LAND_BOTHAWUI.TED', '_MP_LAND_ENDOR.TED', '_MP_LAND_TATOOINE.TED', '_MP_LAND_HOTH.TED']
+  });
+  assert.deepEqual(landChoices('_MP_SPACE_BOTHAWUI.TED', lands, 4, m => starts[m]), {
+    paired: null,
+    list: ['_MP_LAND_ENDOR.TED', '_MP_LAND_TATOOINE.TED', '_MP_LAND_HOTH.TED']
+  });
+  assert.deepEqual(landChoices('_MP_SPACE_KUAT.TED', lands, 6, m => starts[m]).list, ['_MP_LAND_ENDOR.TED', '_MP_LAND_HOTH.TED']);
+}
+{
+  // offered only with Battlefront on, two teams, no net, the player not only watching
+  assert.equal(offered({ shooter: true, teams: 2, net: false, spectate: false }), true);
+  assert.equal(offered({ shooter: false, teams: 2, net: false, spectate: false }), false);
+  assert.equal(offered({ shooter: true, teams: 3, net: false, spectate: false }), false);
+  assert.equal(offered({ shooter: true, teams: 2, net: { session: {} }, spectate: false }), false);
+  assert.equal(offered({ shooter: true, teams: 2, net: false, spectate: true }), false);
+}
+{
+  // the ground battle's setup: a plain land skirmish played in Battlefront with the orbit record in place of a campaign
+  const space = {
+    mode: 'space',
+    type: 'instant',
+    mapFile: '_MP_SPACE_TATOOINE.TED',
+    credits: 0,
+    popCap: 0,
+    fog: true,
+    teamFactions: ['Empire', 'Rebel'],
+    players: [
+      { human: true, team: 0, color: '#3aa0ff', auto: false },
+      { human: false, team: 1, difficulty: 'hard', color: '#ff8a2a', auto: false },
+      { human: false, team: 0, difficulty: 'easy', color: '#b46cff', auto: false }
+    ],
+    instant: { turn: 1, armies: [['Star_Destroyer'], ['Calamari_Cruiser'], ['Victory_Destroyer']] },
+    combined: { land: '_MP_LAND_TATOOINE.TED' }
+  };
+  const before = JSON.stringify(space);
+  const orbit = orbitFromSpace([ship('Star_Destroyer', 0)], [], space.teamFactions);
+  const L = landSetupFrom(space, orbit);
+  assert.deepEqual(L, {
+    mode: 'land',
+    mapFile: '_MP_LAND_TATOOINE.TED',
+    preBuilt: true,
+    credits: GROUND.credits,
+    popCap: GROUND.popCap,
+    fog: false,
+    teamFactions: ['Empire', 'Rebel'],
+    players: [
+      { human: true, team: 0, color: '#3aa0ff', auto: false },
+      { human: false, team: 1, difficulty: 'hard', color: '#ff8a2a', auto: false },
+      { human: false, team: 0, difficulty: 'easy', color: '#b46cff', auto: false }
+    ],
+    shooter: true,
+    orbit
+  });
+  for (const k of ['instant', 'type', 'net', 'combined', 'campaign', 'spectate']) assert(!(k in L), 'no ' + k);
+  assert.equal(JSON.stringify(space), before, 'the space setup is left alone');
+  const was = globalThis.shooterMode;
+  globalThis.shooterMode = false;
+  assert.equal(shooterWanted(L), true, 'Battlefront even when the option was switched off since');
+  assert.equal(shooterWanted(space), false, 'the space battle is not');
+  globalThis.shooterMode = was;
+  assert.equal(orbitOf(L), orbit, 'the land battle reads the record from the setup');
+  // the land game's orbit front on it: sides follow the land teams
+  const sh = { game: { setup: L, teams: [0, 1, 0], factions: ['EMPIRE', 'REBEL', 'EMPIRE'] }, cfg: {} };
+  const F = new OrbitFront(sh);
+  assert.deepEqual([F.role(0), F.role(1), F.role(2)], ['hold', 'home', 'hold']);
+  assert.equal(F.waveEvery(0), ORBIT.hold.every);
+  assert.equal(F.drops(1), false, 'the defender walks in');
+}
+{
+  // game over: the record is taken once, just after (the worker's last record kills its units after its events),
+  // with a word on what comes next; Continue stages it
+  const said = [],
+    staged = [],
+    queued = [];
+  const game = {
+    setup: { mode: 'space', teamFactions: ['Empire', 'Rebel'], players: [{ human: true, team: 0, color: '#fff' }], combined: { land: '_MP_LAND_TATOOINE.TED' } },
+    human: { team: { id: 0 } },
+    world: spaceEnd([ship('Star_Destroyer', 0), ship('Calamari_Cruiser', 1)]),
+    message: (t, cls) => said.push([t, cls])
+  };
+  noteOrbit(game, f => queued.push(f));
+  assert.equal(game.combinedOrbit, undefined, 'not taken while the game over plays');
+  assert.equal(queued.length, 1);
+  // the rest of the record: the Star Destroyer whose loss ended the battle dies
+  game.world.units[0].dead = true;
+  queued[0]();
+  const R = game.combinedOrbit;
+  assert.equal(roleOf(R, 0), 'lost');
+  assert.equal(said.length, 1);
+  assert.match(said[0][0], /^Orbit lost\. Continue to land on .*Tatooine.* under fire\.$/i);
+  assert.equal(said[0][1], 'bad');
+  // what happens after game over (keep watching) does not change it
+  game.world.units[1].dead = true;
+  noteOrbit(game, f => queued.push(f));
+  assert.equal(queued.length, 1, 'noted once');
+  assert.equal(takeOrbit(game), R);
+  assert.equal(said.length, 1, 'said once');
+  toGround(game, s => staged.push(s));
+  assert.equal(staged.length, 1);
+  assert.equal(staged[0].mode, 'land');
+  assert.equal(staged[0].orbit, R);
+  assert.equal(staged[0].mapFile, '_MP_LAND_TATOOINE.TED');
+  // the real gameOver hook queues a microtask: taken by the time the page's next task runs
+  const quick = { ...game, combinedNoted: false, combinedOrbit: undefined, message: () => {} };
+  noteOrbit(quick);
+  assert.equal(quick.combinedOrbit, undefined);
+  await null;
+  assert.equal(roleOf(quick.combinedOrbit, 0), 'open', 'both hulls dead by now');
+  // Continue straight away (no game over seen): taken then
+  const direct = { ...game, combinedNoted: false, combinedOrbit: undefined, message: () => {} };
+  toGround(direct, s => staged.push(s));
+  assert.equal(staged[1].orbit, direct.combinedOrbit);
+  // no combined setup: nothing taken
+  const plain = { setup: { mode: 'space' }, world: game.world, message: () => assert.fail('no word') };
+  noteOrbit(plain, () => assert.fail('nothing queued'));
+  assert.equal(takeOrbit(plain), null);
+  assert.equal(plain.combinedOrbit, undefined);
+}
+{
+  // the hooks in upstream files stay one guarded line each
+  const { readFileSync } = await import('node:fs');
+  const src = f => readFileSync(new URL('../public/js/' + f, import.meta.url), 'utf8');
+  assert.match(src('main.js'), /\n    if \(this\.setup\?\.combined\) noteOrbit\(this\);\n/);
+  assert.equal(src('game/summary.js').match(/else if \(game\.setup\?\.combined\) toGround\(game\);/g).length, 2);
+  assert.match(src('game/instantmenu.js'), /if \(ground\) Object\.assign\(setup, ground\.part\(\)\);/);
+}
+
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire, map pairing and choices, offered when, the ground setup (Battlefront, no instant/net), game-over word and Continue, upstream hooks'
 );
 process.exit(0);
