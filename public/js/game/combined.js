@@ -118,10 +118,20 @@ const store = on => {
 };
 
 // Instant Battle's option row: the on/off button and the land map, the paired one first picked whenever the space map
-// changes. Maps without room for every fleet's commander are left out. Hidden unless offered (the menu builds it only
-// without a net session).
-export function combinedRow({ landMaps, el, button, select, space, fleets, teams, spectate }) {
-  const allowed = () => offered({ shooter: globalThis.shooterMode, teams: teams(), net: false, spectate: spectate() }),
+// changes. Maps without room for every fleet's commander are left out; with none left the button says so and the
+// battle stays a plain one. Hidden unless offered (the menu builds it only without a net session). menu() hands over
+// the menu's own state when the row redraws: some of it is declared further down openInstantBattle.
+export function combinedRow({ landMaps, el, button, select, menu, starts }) {
+  const now = () => {
+      const { st, filled, teamsUsed, players, watching } = menu();
+      return {
+        space: st.mapFile,
+        fleets: filled().length,
+        teams: teamsUsed().length,
+        spectate: players.some(p => p.kind === 'you' && watching(p))
+      };
+    },
+    allowed = m => offered({ shooter: globalThis.shooterMode, teams: m.teams, net: false, spectate: m.spectate }),
     st = { on: load(), land: null, from: null, list: '' },
     row = el('div', 'ib-tools ib-mapopts ib-combined');
   const toggle = button('', () => {
@@ -129,22 +139,30 @@ export function combinedRow({ landMaps, el, button, select, space, fleets, teams
     store(st.on);
     update();
   });
-  toggle.title =
+  const TITLE =
     'Combined battle (Battlefront): when the space battle ends, Continue takes it to the surface in a Battlefront ground battle. Warships that survived hang over their side, holding orbit brings faster drops and orbital strikes, losing it means landing under fire or reinforcing on foot.';
   let pick = el('span');
   row.append(toggle, pick);
   const update = () => {
-    const shown = allowed() && landMaps.length > 0;
+    const m = now(),
+      shown = allowed(m) && landMaps.length > 0;
     row.style.display = shown ? '' : 'none';
-    toggle.textContent = st.on ? 'Then fight for the surface: On' : 'Then fight for the surface: Off';
-    toggle.classList.toggle('on', st.on);
     if (!shown) return;
-    const { paired, list } = landChoices(space(), landMaps, fleets());
-    if (st.from !== space()) {
-      st.from = space();
+    const { paired, list } = landChoices(m.space, landMaps, m.fleets, starts);
+    if (st.from !== m.space) {
+      st.from = m.space;
       if (paired) st.land = paired;
     }
     if (!list.includes(st.land)) st.land = list[0] || null;
+    const none = !st.land;
+    toggle.disabled = none;
+    toggle.textContent = none
+      ? 'Then fight for the surface: no land map fits'
+      : st.on
+        ? 'Then fight for the surface: On'
+        : 'Then fight for the surface: Off';
+    toggle.title = none ? 'No land map has a start for every fleet: remove a fleet to fight on the surface after' : TITLE;
+    toggle.classList.toggle('on', st.on && !none);
     const key = list.join('|') + '#' + st.land;
     if (key !== st.list) {
       st.list = key;
@@ -160,12 +178,16 @@ export function combinedRow({ landMaps, el, button, select, space, fleets, teams
       pick.replaceWith(next);
       pick = next;
     }
-    pick.style.display = st.on ? '' : 'none';
+    pick.style.display = st.on && !none ? '' : 'none';
   };
   return {
     el: row,
     update,
-    // what goes into the instant setup: nothing unless the row is shown and on
-    part: () => (st.on && st.land && allowed() && landMaps.length ? { combined: { land: st.land } } : {})
+    // what goes into the instant setup: nothing unless the row is shown and on, with a land map that fits
+    part: () => {
+      if (!st.on || !landMaps.length || !allowed(now())) return {};
+      update();
+      return st.land ? { combined: { land: st.land } } : {};
+    }
   };
 }

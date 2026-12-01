@@ -1106,7 +1106,7 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
 // Combined battle (skirmish, single player): the space battle's survivors become the ground battle's orbit.
 globalThis.location ??= { search: '' };
 const { orbitFromSpace } = await import('../public/js/game/orbitstate.js');
-const { pairedLand, landChoices, offered, landSetupFrom, noteOrbit, takeOrbit, toGround, GROUND } = await import('../public/js/game/combined.js');
+const { pairedLand, landChoices, offered, landSetupFrom, noteOrbit, takeOrbit, toGround, GROUND, combinedRow } = await import('../public/js/game/combined.js');
 const { shooterWanted } = await import('../public/js/game/shooter.js');
 // entities as the page sees them at game over (the space worker's mirror): a type, a player on a team, dead or not;
 // fighters are units of their squadron as well
@@ -1308,15 +1308,148 @@ const spaceEnd = list => {
   assert.equal(plain.combinedOrbit, undefined);
 }
 {
+  // Instant Battle's option row, on stand-ins for the menu's el / button / select and its state
+  const node = tag => ({
+    tag,
+    textContent: '',
+    title: '',
+    style: {},
+    disabled: false,
+    kids: [],
+    on: new Set(),
+    classList: {
+      toggle(c, v) {
+        this.n.on[v ? 'add' : 'delete'](c);
+      }
+    },
+    append(...k) {
+      this.kids.push(...k);
+      k.forEach(c => (c.parent = this));
+    },
+    replaceWith(n) {
+      const P = this.parent;
+      P.kids[P.kids.indexOf(this)] = n;
+      n.parent = P;
+    }
+  });
+  const el = tag => {
+    const n = node(tag);
+    n.classList.n = n;
+    return n;
+  };
+  const button = (label, fn) => Object.assign(el('button'), { textContent: label, click: fn });
+  const select = (options, value, fn) => Object.assign(el('select'), { options, value, change: v => fn(v) });
+  const lands = ['_MP_LAND_ENDOR.TED', '_MP_LAND_TATOOINE.TED', '_MP_LAND_BOTHAWUI.TED', '_MP_LAND_HOTH.TED'];
+  const starts = { '_MP_LAND_ENDOR.TED': 6, '_MP_LAND_TATOOINE.TED': 4, '_MP_LAND_BOTHAWUI.TED': 2, '_MP_LAND_HOTH.TED': 6 };
+  const watching = p => p.team === -1;
+  const seat = (kind, team) => ({ kind, team });
+  const M = { st: { mapFile: '_MP_SPACE_TATOOINE.TED' }, players: [seat('you', 0), seat('ai', 1)] };
+  const menu = () => ({
+    st: M.st,
+    players: M.players,
+    watching,
+    filled: () => M.players.filter(p => p.kind !== 'open' && !watching(p)),
+    teamsUsed: () => [...new Set(M.players.filter(p => p.kind !== 'open' && !watching(p)).map(p => p.team))]
+  });
+  const was = [globalThis.shooterMode, globalThis.localStorage];
+  const kept = {};
+  globalThis.localStorage = { getItem: k => kept[k] ?? null, setItem: (k, v) => (kept[k] = v) };
+  globalThis.shooterMode = true;
+  const G = combinedRow({ landMaps: lands, el, button, select, menu, starts: m => starts[m] }),
+    toggle = G.el.kids[0],
+    pick = () => G.el.kids[1];
+  G.update();
+  assert.equal(G.el.style.display, '', 'shown: Battlefront on, two teams');
+  assert.equal(toggle.textContent, 'Then fight for the surface: Off', 'off until switched on');
+  assert.deepEqual(G.part(), {}, 'off: nothing in the setup');
+  toggle.click();
+  assert.equal(kept['swr-combined'], '1', 'remembered');
+  assert.equal(toggle.textContent, 'Then fight for the surface: On');
+  assert(toggle.on.has('on'));
+  assert.equal(pick().tag, 'select');
+  assert.equal(pick().value, '_MP_LAND_TATOOINE.TED', 'the paired map picked');
+  assert.match(pick().options[0][1], /\(paired\)$/);
+  assert.deepEqual(G.part(), { combined: { land: '_MP_LAND_TATOOINE.TED' } });
+  // a map of the player's own choosing stays while the space map does not change...
+  pick().change('_MP_LAND_ENDOR.TED');
+  G.update();
+  assert.deepEqual(G.part(), { combined: { land: '_MP_LAND_ENDOR.TED' } });
+  // ...and the paired one is picked again when it does
+  M.st = { mapFile: '_MP_SPACE_HOTH.TED' };
+  G.update();
+  assert.equal(pick().value, '_MP_LAND_HOTH.TED');
+  assert.deepEqual(G.part(), { combined: { land: '_MP_LAND_HOTH.TED' } });
+  // a space map without a land twin keeps the pick
+  M.st = { mapFile: '_MP_SPACE_KUAT.TED' };
+  G.update();
+  assert.deepEqual(G.part(), { combined: { land: '_MP_LAND_HOTH.TED' } });
+  // fleets added: a picked map without a start for each is dropped for one that has
+  M.st = { mapFile: '_MP_SPACE_TATOOINE.TED' };
+  G.update();
+  M.players = [seat('you', 0), seat('ai', 1), seat('ai', 0), seat('ai', 1), seat('ai', 1)];
+  assert.deepEqual(G.part(), { combined: { land: '_MP_LAND_ENDOR.TED' } }, 'Tatooine has 4 starts: checked again at launch');
+  assert.deepEqual(
+    pick().options.map(o => o[0]),
+    ['_MP_LAND_ENDOR.TED', '_MP_LAND_HOTH.TED']
+  );
+  // no land map has room: the button says so and the battle stays a plain one
+  M.players = Array.from({ length: 7 }, (_, i) => seat(i ? 'ai' : 'you', i % 2));
+  G.update();
+  assert.equal(G.el.style.display, '');
+  assert.equal(toggle.disabled, true);
+  assert.match(toggle.textContent, /no land map fits/);
+  assert(!toggle.on.has('on'));
+  assert.equal(pick().style.display, 'none');
+  assert.deepEqual(G.part(), {});
+  // three teams, only watching, Battlefront off: hidden, nothing in the setup
+  M.players = [seat('you', 0), seat('ai', 1), seat('ai', 2)];
+  G.update();
+  assert.equal(G.el.style.display, 'none');
+  assert.deepEqual(G.part(), {});
+  M.players = [seat('you', -1), seat('ai', 0), seat('ai', 1)];
+  G.update();
+  assert.equal(G.el.style.display, 'none');
+  assert.deepEqual(G.part(), {});
+  M.players = [seat('you', 0), seat('ai', 1)];
+  globalThis.shooterMode = false;
+  G.update();
+  assert.equal(G.el.style.display, 'none');
+  assert.deepEqual(G.part(), {});
+  globalThis.shooterMode = true;
+  G.update();
+  assert.deepEqual(G.part(), { combined: { land: '_MP_LAND_TATOOINE.TED' } }, 'back on: the paired map');
+  // switched off: nothing, remembered for the next menu
+  toggle.click();
+  assert.deepEqual(G.part(), {});
+  assert.equal(kept['swr-combined'], '0');
+  assert.equal(pick().style.display, 'none');
+  // no land maps at all: never shown
+  const N = combinedRow({ landMaps: [], el, button, select, menu });
+  N.update();
+  assert.equal(N.el.style.display, 'none');
+  assert.deepEqual(N.part(), {});
+  [globalThis.shooterMode, globalThis.localStorage] = was;
+}
+{
   // the hooks in upstream files stay one guarded line each
   const { readFileSync } = await import('node:fs');
   const src = f => readFileSync(new URL('../public/js/' + f, import.meta.url), 'utf8');
   assert.match(src('main.js'), /\n    if \(this\.setup\?\.combined\) noteOrbit\(this\);\n/);
   assert.equal(src('game/summary.js').match(/else if \(game\.setup\?\.combined\) toGround\(game\);/g).length, 2);
   assert.match(src('game/instantmenu.js'), /if \(ground\) Object\.assign\(setup, ground\.part\(\)\);/);
+  // the menu state the row reads, by name: an upstream rename shows here, not as a row that stops updating
+  const im = src('game/instantmenu.js');
+  assert.match(im, /menu: \(\) => \(\{ st, filled, teamsUsed, players, watching \}\)/);
+  for (const re of [/\n  const filled = \(\) => /, /\n  const teamsUsed = \(\) => /, /\nconst watching = p => /, /\n  let players = /, /\bst\.mapFile = /])
+    assert.match(im, re);
+  assert.match(im, /\n    ground\?\.update\(\);\n/, 'redrawn with the map options');
+  assert.match(src('main.js'), /landMaps: \[\.\.\.landMaps, /, 'the land maps handed to the menu');
+  // the saves keep what the second half needs: the space battle its land map, the ground battle its record
+  assert.match(src('game/savegame.js'), /\n      \.\.\.\(setup\.combined \? \{ combined: \{ land: setup\.combined\.land \} \} : \{\}\),\n/);
+  assert.match(src('game/landgame.js'), /\n        \.\.\.\(s\.orbit \? \{ orbit: s\.orbit \} : \{\}\),\n/);
 }
 
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire, map pairing and choices, offered when, the ground setup (Battlefront, no instant/net), game-over word and Continue, upstream hooks'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire, map pairing and choices, offered when, the ground setup (Battlefront, no instant/net), game-over word and Continue, the Instant Battle row (shown when, paired map picked again, picks dropped when fleets no longer fit, no map fits, part()), upstream hooks and the saves'
 );
 process.exit(0);

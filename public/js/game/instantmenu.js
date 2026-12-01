@@ -430,20 +430,8 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   dynOpts.append(...sizeBtns);
   const mapList = el('div', 'ib-list ib-maplist');
   mapCol.append(mapHead, preview, mapName, mapOpts, dynOpts, seeds.el, mapList);
-  // Battlefront: then fight for the surface (combined.js), single player only
-  const ground =
-    !net && landMaps?.length
-      ? combinedRow({
-          landMaps,
-          el,
-          button,
-          select,
-          space: () => st.mapFile,
-          fleets: () => filled().length,
-          teams: () => teamsUsed().length,
-          spectate: () => players.some(p => p.kind === 'you' && watching(p))
-        })
-      : null;
+  // Battlefront: then fight for the surface (combined.js), single player only; menu() is read when the row redraws
+  const ground = !net && landMaps?.length ? combinedRow({ landMaps, el, button, select, menu: () => ({ st, filled, teamsUsed, players, watching }) }) : null;
   if (ground) mapCol.insertBefore(ground.el, mapList);
   const drawOpts = () => {
     fogBtn.textContent = st.fog ? 'Fog of War: On' : 'Fog of War: Off';
