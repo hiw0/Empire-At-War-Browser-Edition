@@ -199,6 +199,7 @@ const makeShooter = (w, setup = {}) => {
     sky: {
       planned: false,
       ships: [],
+      spare: [],
       on: () => true,
       prepare() {},
       add(r) {
@@ -292,6 +293,8 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
     { side: 0, type: T('Star_Destroyer'), list: [], x: -1600, y: 400, z: 2600, heading: 1.57 },
     { side: 1, type: null, list: [T('Calamari_Cruiser')], x: 3200, y: 400, z: 2600, heading: -1.57 }
   );
+  // a hull the lowest detail level keeps off screen (orbit rules) is saved too
+  sh.sky.spare.push([0, 'Victory_Destroyer', -1600, 2400, 2600, 1.57]);
 
   const { shB, wB, squads, saved, snap, made, spawned } = await roundTrip(sh, w);
   assert.equal(saved.v, 1);
@@ -352,9 +355,10 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
     shB.sky.ships.map(S => [S.side, S.type?.name, S.x, S.z]),
     [
       [0, 'Star_Destroyer', -1600, 2600],
-      [1, 'Calamari_Cruiser', 3200, 2600]
+      [1, 'Calamari_Cruiser', 3200, 2600],
+      [0, 'Victory_Destroyer', -1600, 2600]
     ],
-    'the capital ships hang where they were'
+    'the capital ships hang where they were, the one a low detail level kept off screen too'
   );
   assert.equal(shB.sky.planned, true, 'and are not placed again');
   assert.equal(shB.savedCap, sh.fieldCap(), 'the field cap is the one the battle had');

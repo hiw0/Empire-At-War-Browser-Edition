@@ -139,7 +139,8 @@ export function shooterSnapshot(sh, ref) {
     safe: w.units
       .filter(u => !u.dead && u.spawnSafe && u.spawnSafe.until > w.time && ref(u))
       .map(u => [ref(u), r1(u.spawnSafe.until - w.time), u.spawnSafe.was > w.time ? r1(u.spawnSafe.was - w.time) : 0]),
-    sky: sh.sky?.planned ? sh.sky.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]) : null,
+    // the hulls a low detail level keeps off screen (spare) too, so a load at another level shows the whole fleet
+    sky: sh.sky?.planned ? [...sh.sky.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]), ...(sh.sky.spare || [])] : null,
     // which sides have sent a wave already: raiders under an enemy orbit drop only their first (orbitfront.js)
     sent: (sh.waves?.sent || []).map(n => (n > 0 ? 1 : 0))
   };

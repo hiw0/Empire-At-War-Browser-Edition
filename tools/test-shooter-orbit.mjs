@@ -961,12 +961,18 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   setupBombard(w, null);
   const sh = striker({ setup: { mode: 'land', campaign: freshCb() }, w });
   step(sh, ORBIT.barrage + 1);
+  // a strike is an attack: one that goes out ends the caller's spawn protection, a refused one does not
+  const ended = [];
+  sh.body = { side: 0 };
+  sh.front = { fired: u => ended.push(u) };
   sh.eyeAt = { x: 100, y: 1200, z: 60 };
   sh.aim = { x: 100 + 1590, y: 1200, z: 60 + Math.sqrt(1600 ** 2 - 1590 ** 2) };
   assert.equal(sh.orbit.call(), 'Aim at the ground to call a strike', 'the ray met nothing: the sky');
   assert.equal(bombardOf(w, 0).run, null, 'nothing spent');
+  assert.deepEqual(ended, [], 'a refused call keeps spawn protection');
   sh.aim = { x: -400, y: 1200, z: 0 };
   assert.equal(sh.orbit.call(), null);
+  assert.deepEqual(ended, [sh.body], 'the strike ends it');
   const run = bombardOf(w, 0).run;
   assert(run && run.x === 0 && run.y === 1200, 'fired at the spot kept on the map');
 }
@@ -982,6 +988,8 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   assert(orc.length >= 2, 'the charge goes out when it changes');
   N.events.length = 0;
   // a peer of the side under the enemy orbit cannot call the holder's strike
+  const ended = [];
+  sh.front = { fired: u => ended.push(u) };
   sh.remotes.set(100, { side: 1, dead: false });
   assert.equal(sh.orbit.remoteCall(100, { k: 'sh-orb', kind: 'orbital', x: 900, y: 900 }), 'The enemy holds the orbit: no strikes from there');
   assert.deepEqual(sh.sent.at(-1), [100, { k: 'sh-why', t: 'The enemy holds the orbit: no strikes from there' }], 'refused with sh-why');
@@ -989,8 +997,10 @@ const freshCb = () => campaign({ ...winCb, fleets: winCb.galaxy.fleets, time: 10
   assert.equal(sh.orbit.remoteCall(9, { k: 'sh-orb', x: 1, y: 2 }), 'Deploy first to call a strike', 'a peer with no soldier');
   assert.equal(sh.orbit.remoteCall(100, { k: 'sh-orb', x: 'x', y: 2 }), null, 'junk is dropped');
   // a peer of the holding side: the spot is kept on the map
+  assert.deepEqual(ended, [], "refused peers keep their spawn protection");
   sh.remotes.set(5, { side: 0, dead: false });
   assert.equal(sh.orbit.remoteCall(5, { k: 'sh-orb', kind: 'orbital', x: 9000, y: 1200 }), null);
+  assert.deepEqual(ended, [sh.remotes.get(5)], "the peer's strike ends his");
   const run = bombardOf(w, 0).run;
   assert(run && run.x === 3000 && run.y === 1200, 'fired at the clamped spot');
   assert(!sh.orbit.held(0) && w.sidePlayers[0].bombardmentOff === undefined, 'the window is closed by the call');

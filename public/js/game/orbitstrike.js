@@ -267,7 +267,10 @@ export class OrbitStrikes {
       sh.game.shooterNet?.session?.send(0, { k: 'sh-orb', kind: this.pick(sh.me) || '', x: r1(x), y: r1(y) });
       return null;
     }
-    return this.say(this.fire(sh.me, x, y));
+    const why = this.fire(sh.me, x, y);
+    // a strike is an attack: it ends spawn protection, as a shot or an ability does (spawnfront.js)
+    if (!why) sh.front?.fired(sh.body);
+    return this.say(why);
   }
 
   // Whether the crosshair's ray met nothing: the aim is then a point in the air as far as the ray looks.
@@ -289,6 +292,7 @@ export class OrbitStrikes {
     if (!m || !Number.isFinite(+m.x) || !Number.isFinite(+m.y)) return null;
     const why = !u || u.dead ? 'Deploy first to call a strike' : this.fire(u.side, ...this.clamp(+m.x, +m.y), String(m.kind || ''));
     if (why) sh.game.shooterNet?.session?.send(peer, { k: 'sh-why', t: why.slice(0, 80) });
+    else sh.front?.fired(u);
     return why;
   }
 
