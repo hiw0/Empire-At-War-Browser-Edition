@@ -13,7 +13,7 @@ import { directState } from './sim.js';
 import { pressed, held, keysOf, keyName } from './keybinds.js';
 import { RESPAWN, DEATH_CAM, PAD, CFG_KEY, loadCfg, LOW_TICKETS, MARKERS, FEEL_SFX } from './shooter.js';
 import { activeLoadScreen } from './loadscreen.js';
-import { craftChoices, craftKind, hangarsOf, pilotWanted, PILOT } from './spacepilotrules.js';
+import { craftChoices, craftKind, pilotWanted, PILOT } from './spacepilotrules.js';
 import { PilotHud } from './spacepilothud.js';
 
 export { pilotWanted };
@@ -417,7 +417,8 @@ export class SpacePilot {
     // a new craft from a working hangar (skirmish): one card per hangar and squadron type, kept as the same object
     // while the hangar can launch it so the selection holds
     const seen = new Set();
-    for (const h of hangarsOf(this.world, this.me)) {
+    for (const h of this.board.hangars || []) {
+      if (h.pid !== this.me.id || !h.b || h.b.dead || !h.type) continue;
       const key = h.b.id + ':' + h.type.name;
       seen.add(key);
       let e = this.launches.get(key);
@@ -520,9 +521,11 @@ export class SpacePilot {
   }
 
   event(kind, pid, a) {
-    if (!this.me) return;
+    // the end screens have taken over: a battle watched on keeps stepping and telling, but the bar, banners and
+    // markers stay down
+    if (!this.me || this.ended) return;
     // told to every page: the tickets and scores, the kill feed, a side out of tickets
-    if (kind === 'board') return this.onBoard(a[0] || [], a[1] || []);
+    if (kind === 'board') return this.onBoard(a[0] || [], a[1] || [], a[2] || []);
     if (kind === 'feed') return this.onFeed(a);
     if (kind === 'out') return this.onOut(a[0]);
     if (pid !== this.me.id) return;
@@ -575,14 +578,17 @@ export class SpacePilot {
     }
   }
 
-  onBoard(T, P) {
+  onBoard(T, P, H) {
     const teams = [],
-      pilots = [];
+      pilots = [],
+      hangars = [];
     for (let i = 0; i + 4 < T.length; i += 5)
       teams.push({ team: T[i], tickets: T[i + 1], start: T[i + 2], ships: T[i + 3], fighters: T[i + 4] });
     for (let i = 0; i + 5 < P.length; i += 6)
       pilots.push({ pid: P[i], kills: P[i + 1], assists: P[i + 2], deaths: P[i + 3], points: P[i + 4], heroAt: P[i + 5] });
-    this.board = { teams, pilots };
+    // the hangar arrives as the mirror's unit, the type as a name
+    for (let i = 0; i + 3 < H.length; i += 4) hangars.push({ pid: H[i], b: H[i + 1], type: db.type(H[i + 2]), cost: H[i + 3] });
+    this.board = { teams, pilots, hangars };
     // the low-ticket call, once a side, as the land Battlefront's warnLow
     for (const r of teams) {
       if (r.tickets < 0 || r.tickets === 0 || r.tickets > r.start * LOW_TICKETS || this.lowSaid.has(r.team)) continue;

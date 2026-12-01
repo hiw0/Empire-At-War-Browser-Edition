@@ -120,11 +120,27 @@ export function killPoints(u) {
   return k === 'fighter' || k === 'bomber' ? S.fighter : k === 'capital' || k === 'hero' ? S.capital : S.ship;
 }
 
+// A ship whose subsystems carry its health (hpDriven: a Star Destroyer, a Nebulon-B, a station) takes a routed shot
+// on the subsystem and not the hull, so damage to it is measured at the subsystems' scale: the hull counts as their
+// sum, a hit on one as what it lost.
+function hpScale(u) {
+  if (!u.hpDriven || !(u.maxHealth > 0)) return 1;
+  let m = 0;
+  for (const h of u.hardpoints) if (h.destroyable) m += h.maxHealth || 0;
+  return m > 0 ? m / u.maxHealth : 1;
+}
+
+// All a craft can lose: its shield and its hull (at the subsystems' scale).
+export const poolOf = u => (u.maxShield || 0) + (u.maxHealth || 0) * hpScale(u);
+
+// What is left of it for a hit routed to `part` (or to the hull when null).
+const leftOf = (u, part, k) => (u.shield || 0) + (part ? Math.max(0, part.health) : Math.max(0, u.health) * k);
+
 // An assist: the share of the kill's points the damage dealt earns, in steps, between the land Battlefront's bounds.
 export function assistPoints(u, dealt) {
   const S = PILOT.score,
     full = killPoints(u),
-    pool = Math.max(1, (u.maxHealth || 0) + (u.maxShield || 0)),
+    pool = Math.max(1, poolOf(u)),
     raw = (Math.min(1, dealt / pool) * full) / S.assistStep;
   return Math.max(S.assistMin, Math.min(Math.round((full * S.assistMax) / 100), Math.round(raw) * S.assistStep));
 }
@@ -189,35 +205,40 @@ export class Pilots {
         flown = !!D && D.pilot !== undefined,
         was = self.hit;
       self.hit = from;
-      if (pid === undefined && !flown) {
-        const out = apply.call(this, target, amount, opts);
-        self.hit = was;
-        return out;
-      }
-      // a craft shot down names its last attacker for the kill cam
-      const r = flown && from && from.player ? self.by.get(D.pilot) : null;
-      if (r) r.hurtBy = from;
-      const before = Math.max(0, target.health) + (target.shield || 0);
-      apply.call(this, target, amount, opts);
-      self.hit = was;
-      const loss = before - Math.max(0, target.health) - (target.shield || 0);
-      if (!(loss > 0)) return;
-      if (pid !== undefined && from.player && target.player && from.player.team !== target.player.team) {
-        const m = (target.bfDealt ||= new Map());
-        m.set(pid, (m.get(pid) || 0) + loss);
-        self.mark(pid).hits++;
-      }
-      if (r) {
-        // the pain arcs: the real share of the hit craft's hull and shield lost, from where the hardest hit came
-        const M = self.mark(D.pilot),
-          pool = (target.maxHealth || 0) + (target.maxShield || 0),
-          f = pool > 0 ? loss / pool : 0;
-        M.hurt += f;
-        if (f >= M.top) {
-          M.top = f;
-          M.hx = from.x;
-          M.hy = from.y;
+      // restored whatever happens: a stale attacker would be credited with every later kill outside applyDamage
+      try {
+        if (pid === undefined && !flown) return apply.call(this, target, amount, opts);
+        // a craft shot down names its last attacker for the kill cam
+        const r = flown && from && from.player ? self.by.get(D.pilot) : null;
+        if (r) r.hurtBy = from;
+        // the sim takes a shot routed to a destroyable subsystem from that subsystem alone (the hull follows it later,
+        // in pullPools), so the loss is measured there
+        const hp = opts && opts.hp,
+          part = hp && hp.unit === target && hp.route && hp.route.destroyable ? hp.route : null,
+          k = part ? 1 : hpScale(target),
+          before = leftOf(target, part, k);
+        apply.call(this, target, amount, opts);
+        const loss = before - leftOf(target, part, k);
+        if (!(loss > 0)) return;
+        if (pid !== undefined && from.player && target.player && from.player.team !== target.player.team) {
+          const m = (target.bfDealt ||= new Map());
+          m.set(pid, (m.get(pid) || 0) + loss);
+          self.mark(pid).hits++;
         }
+        if (r) {
+          // the pain arcs: the real share of the hit craft's hull and shield lost, from where the hardest hit came
+          const M = self.mark(D.pilot),
+            pool = poolOf(target),
+            f = pool > 0 ? loss / pool : 0;
+          M.hurt += f;
+          if (f >= M.top) {
+            M.top = f;
+            M.hx = from.x;
+            M.hy = from.y;
+          }
+        }
+      } finally {
+        self.hit = was;
       }
     };
     w.kill = function (u, attacker) {
@@ -552,18 +573,29 @@ export class Pilots {
     }
   }
 
-  // The tickets and the scoreboard, as flat rows: [team, tickets, start, ships lost, fighters lost] and
-  // [player, kills, assists, deaths, points, next hero at]; -1 tickets when the rule is off.
+  // The tickets, the scoreboard and the open launches, as flat rows: [team, tickets, start, ships lost, fighters lost],
+  // [player, kills, assists, deaths, points, next hero at] and [player, hangar, squadron type name, tickets]; -1
+  // tickets when the rule is off. The launches come from here because the page's mirror never sees a garrison's
+  // reserve run out.
   board() {
     const T = [],
-      P = [];
-    for (const [team, S] of this.sides)
+      P = [],
+      H = [];
+    let hk = '';
+    for (const [team, S] of this.sides) {
       T.push(team.id, S.t === null ? -1 : Math.max(0, Math.ceil(S.t - 1e-6)), S.t === null ? -1 : S.start, S.ships, S.fighters);
+      for (const p of team.players)
+        if (p.id >= 0)
+          for (const h of hangarsOf(this.world, p)) {
+            H.push(p.id, h.b, h.type.name, h.cost);
+            hk += `${p.id},${h.b.id},${h.type.name},${h.cost};`;
+          }
+    }
     for (const [pid, L] of this.score) P.push(pid, L.kills, L.assists, L.deaths, L.points, L.heroAt);
-    const key = T.join() + '|' + P.join();
+    const key = T.join() + '|' + P.join() + '|' + hk;
     if (key === this.boardKey) return;
     this.boardKey = key;
-    this.say('board', -1, T, P);
+    this.say('board', -1, T, P, H);
   }
 
   // The energy boost: spent while the pilot holds it, refilled while not; once empty it needs a share back first.
