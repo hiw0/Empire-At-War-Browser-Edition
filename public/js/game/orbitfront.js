@@ -1,7 +1,8 @@
 import { db } from '../gamedata.js';
 import { gfx } from '../gfx.js';
-import { orbitOf, roleOf, ORBIT } from './orbitstate.js';
+import { orbitOf, roleOf, ORBIT, bigShip, bombardShips, armed } from './orbitstate.js';
 import { OrbitStrikes } from './orbitstrike.js';
+import { enableBombard } from './landbase.js';
 
 // Battlefront: what the orbit above a ground battle means for each side (see orbitstate.js). Every method answers
 // undefined without a record, so its hook keeps the old behaviour: a plain skirmish, or the "Orbit rules" setting off.
@@ -44,9 +45,21 @@ export class OrbitFront {
     return this.strikes.heldBack(s, kind);
   }
 
-  // a restored battle: its strikes were saved with the land game, gating them again would hand out a second barrage
-  restored() {
+  // a restored battle: its strikes were saved with the land game, gating them again would hand out a second barrage.
+  // s is what saved() gave: the sky battle's losses, which the load's new sky leaves out (orbitSkyPlan).
+  restored(s) {
     this.strikes.gated = true;
+    if (!s || typeof s !== 'object') return;
+    if (Array.isArray(s.dead)) this.skyDead = s.dead.map(L => (Array.isArray(L) ? L.map(String) : []));
+    if (Array.isArray(s.off)) this.bombardLost = new Set(s.off.filter(Number.isInteger));
+  }
+
+  // For the land save (shootersave.js): each side's hulls lost in the sky battle, and the sides whose bombardment
+  // went with them. A load builds the sky again from the record, so without them every lost hull would fly again.
+  saved() {
+    const dead = this.skyDead || [],
+      off = [...(this.bombardLost || [])];
+    return dead.some(L => L?.length) || off.length ? { dead: Array.from(dead, L => (L || []).slice()), off } : null;
   }
 
   dispose() {
@@ -95,6 +108,54 @@ export class OrbitFront {
     if (!ORBIT[role].sky || g.teams.indexOf(t) !== s) return [];
     const names = T.ships.length ? T.ships : [T.station];
     return [...new Set(names.map(n => db.type(n)).filter(Boolean))];
+  }
+
+  // The sky over the battle (skywar.js, skybattle.js) under the orbit rules: see orbitSkyPlan.
+  skyPlan(s) {
+    return orbitSkyPlan(this.sh, s);
+  }
+
+  // Whether this battle's sky follows a record: a galactic battle then has one after all (skywar.js
+  // noSkyShipsInConquest). A client waits for the host's word, which may be that there is none. An orbit nobody
+  // holds has nothing up there to show, so a galactic battle under it keeps its empty sky.
+  skyOn() {
+    return !!this.rec && !(this.sh.netClient && !this.net) && this.rec.teams.some(armed);
+  }
+
+  // The sky battle's fleets (skybattle.js start, on the host or alone) from the orbit instead of the faction's usual
+  // ones: each side flies its real hulls, best first, as many as its role shows, the Tweaks setting allows and the duels
+  // have room for. The rest wait in orbit (reserve) and are the only ships that replace a loss; a side with none flies
+  // none. info.orbit tells every screen so: clients run the host's info, so all fly the same fleets. Nothing without a
+  // record.
+  fillSky(info, perType) {
+    const plans = info.plan.map(P => this.skyPlan(P.side));
+    if (!plans.some(Boolean)) return;
+    info.orbit = 1;
+    info.plan.forEach((P, i) => {
+      const O = plans[i];
+      if (!O) return;
+      const room = Math.max(0, Math.min(O.show, perType, info.edges?.length ?? 4));
+      P.ships = O.hulls.slice(0, room);
+      P.reserve = O.hulls.slice(room);
+    });
+  }
+
+  // The sky battle lost one of a side's hulls (skybattle.js died, on every screen at the same tick; p is the side's
+  // plan, battle the SkyBattle). When that was the side's last ship able to bombard (its faction's
+  // Bombardment_Required_Orbital_Ships) up there, coming back or still waiting in orbit, its orbital bombardment goes
+  // with it: once, decided on the host (clients see the charge through orbitstrike's 'orc').
+  skyLost(side, type, p, battle) {
+    const sh = this.sh,
+      w = sh.world,
+      listed = bombardShips(db.faction(sh.game.factions[side])),
+      can = t => !!t && listed.includes(String(t.name).toUpperCase());
+    // every screen keeps the loss: a load leaves it out of the sky (saved)
+    if (type) ((this.skyDead ||= [])[side] ||= []).push(type.name);
+    if (sh.netClient || !can(type) || (this.bombardLost ||= new Set()).has(side)) return;
+    const left = [...(p.live || []).map(l => l.type), ...(battle.lost || []).filter(L => L.p === p).map(L => L.type), ...(p.reserve || [])];
+    if (left.some(can)) return;
+    this.bombardLost.add(side);
+    if (w.orbitals?.[side]?.present) enableBombard(w, side, false);
   }
 
   // How many hulls the host lays out for a side: up to three. Each machine shows only the first on its lowest
@@ -209,4 +270,36 @@ export class OrbitFront {
     this.el.textContent = text;
     this.el.style.color = role === 'hold' ? 'var(--sh-ally-soft)' : role === 'lost' || role === 'home' ? 'var(--sh-enemy-soft)' : '';
   }
+}
+
+// What a side flies in the sky over the battle under the orbit rules (skywar.js and skybattle.js take it), or undefined
+// without a record (and on a client before the host's word), so the sky's own choice stands:
+//   hulls    its real warships in orbit, one name per hull, best first ([] when it has none there or an ally flies them),
+//            less those the sky battle has already lost (a restored battle's too)
+//   show     how many of them the sky battle shows at once (the rest wait in orbit)
+//   capital  the hull the sky's own fight shows before the sky battle is up (its station when it has no warship), or null
+//   air      its share of the sky's own dogfighters; runs whether it flies strafing runs
+export function orbitSkyPlan(sh, side) {
+  const F = sh?.orbit,
+    role = F?.role(side);
+  if (!role) return undefined;
+  const O = ORBIT[role],
+    t = F.team(side),
+    T = F.rec.teams[t],
+    mine = O.sky > 0 && sh.game.teams.indexOf(t) === side,
+    hulls = mine ? (T.ships || []).filter(n => bigShip(db.type(n))) : [],
+    key = n => String(n).toUpperCase();
+  for (const n of F.skyDead?.[side] || []) {
+    const i = hulls.findIndex(h => key(h) === key(n));
+    if (i >= 0) hulls.splice(i, 1);
+  }
+  const station = mine && T.station ? db.type(T.station) : null;
+  return {
+    role,
+    hulls,
+    show: Math.min(O.sky, 3),
+    capital: (hulls.length && db.type(hulls[0])) || station || null,
+    air: O.air,
+    runs: O.runs
+  };
 }

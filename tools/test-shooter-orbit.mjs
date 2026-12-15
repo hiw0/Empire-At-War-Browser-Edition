@@ -24,7 +24,10 @@ const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
 const { gfx } = await import('../public/js/gfx.js');
 const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip } = await import('../public/js/game/orbitstate.js');
-const { OrbitFront } = await import('../public/js/game/orbitfront.js');
+const { OrbitFront, orbitSkyPlan } = await import('../public/js/game/orbitfront.js');
+const { SkyWar, airForces, skyShipsPerType, noSkyShipsInConquest } = await import('../public/js/game/skywar.js');
+const { SkyBattle } = await import('../public/js/game/skybattle.js');
+const { seedSim } = await import('../public/js/game/simrandom.js');
 const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
 
 // A galactic land battle's campaign block, the way landBattleSetup builds it: snapshot fleet tuples
@@ -303,6 +306,10 @@ const names = list => list && list.map(t => t.name);
   assert.equal(sh.orbit.role(0), 'open');
   assert.equal(sh.orbit.ships(0), undefined, 'nobody has warships: no orbit fleet');
   assert.equal(sh.orbit.line(0), 'ORBIT CLEAR: no warships overhead');
+  // nothing up there: the galactic battle keeps its empty sky, no made-up dogfight or strafing runs
+  sh.game.shooter = sh;
+  assert.equal(sh.orbit.skyOn(), false);
+  assert.equal(noSkyShipsInConquest(sh.game), true);
 }
 {
   // a client: the host's record (sh-all) gives it the same orbit
@@ -323,6 +330,209 @@ const names = list => list && list.map(t => t.name);
   on.orbit.netRec(null);
   assert.equal(on.orbit.role(1), null, 'the host has no record: neither has the client');
   assert.equal(on.orbit.line(1), '');
+}
+
+// The sky over the battle follows the orbit (orbitSkyPlan, read by upstream's SkyWar): the holder's real hulls, none
+// for a side under an enemy orbit, which also keeps fewer dogfighters and flies no strafing runs; a galactic battle
+// with a record has a sky after all.
+globalThis.shooterSkyShips = 3;
+{
+  // a plain skirmish: no plan, the sky keeps its own choice
+  const plain = stub({ setup: { mode: 'land' } });
+  plain.game.shooter = plain;
+  assert.equal(orbitSkyPlan(plain, 0), undefined);
+  assert.equal(plain.orbit.skyPlan(1), undefined);
+  assert.equal(plain.orbit.skyOn(), false);
+  assert.equal(noSkyShipsInConquest(plain.game), false);
+}
+{
+  // invading after winning orbit: every real hull, best first; the defender at home none
+  const sh = stub({ setup: { mode: 'land', campaign: winCb } });
+  sh.game.shooter = sh;
+  const P0 = orbitSkyPlan(sh, 0),
+    P1 = orbitSkyPlan(sh, 1);
+  assert.deepEqual(P0.hulls, sh.orbit.rec.teams[0].ships, 'one name per hull, as the record has them');
+  assert.equal(P0.hulls.length, 5);
+  assert.equal(P0.capital.name, 'Star_Destroyer', "the sky's own capital ship is the holder's best hull");
+  assert.equal(P0.show, 3);
+  assert.equal(P0.air, 1);
+  assert.equal(P0.runs, true);
+  assert.deepEqual(P1.hulls, [], 'no hull over the defender');
+  assert.equal(P1.capital, null, 'nor a capital ship of the sky its own');
+  assert(P1.air < 1, 'and fewer dogfighters');
+  assert.equal(P1.runs, false, 'and no strafing runs');
+
+  // the galactic battle has a sky after all, the setting's size
+  assert.equal(sh.orbit.skyOn(), true);
+  assert.equal(noSkyShipsInConquest(sh.game), false);
+  assert.equal(skyShipsPerType(sh.game), 3);
+  const off = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { orbit: false } });
+  off.game.shooter = off;
+  assert.equal(noSkyShipsInConquest(off.game), true, "'Orbit rules' off: no sky in a galactic battle, as upstream");
+  assert.equal(skyShipsPerType(off.game), 0);
+
+  // strafing runs: the holder's are planned, the defender's never
+  const S = (side, P) => ({ side, fighters: airForces(sh.game.factions[side]).fighters, bombers: [], orbit: P }),
+    sky = { world: sh.world, sh, game: sh.game, on: true, sides: [S(0, P0), S(1, P1)], nextRun: new Map() };
+  assert.equal(sky.sides.filter(S => S.fighters.length).length, 2, 'both factions fly fighters');
+  SkyWar.prototype.planRuns.call(sky);
+  assert(sky.nextRun.has(0), 'the holder flies strafing runs');
+  assert(!sky.nextRun.has(1), 'a side under an enemy orbit flies none');
+  assert.equal(SkyWar.prototype.fightersPerSide.call(sky, sky.sides[0]), 6);
+  assert(SkyWar.prototype.fightersPerSide.call(sky, sky.sides[1]) < 6);
+  const plainSky = { ...sky, sides: sky.sides.map(S => ({ ...S, orbit: undefined })), nextRun: new Map() };
+  SkyWar.prototype.planRuns.call(plainSky);
+  assert(plainSky.nextRun.has(0) && plainSky.nextRun.has(1), 'without the rules both sides fly them');
+}
+{
+  // a client: no orbit sky until the host's word, then the host's
+  const csh = stub({ setup: { mode: 'land', campaign: winCb }, client: true });
+  csh.game.shooter = csh;
+  assert.equal(orbitSkyPlan(csh, 0), undefined);
+  assert.equal(noSkyShipsInConquest(csh.game), true, 'a galactic battle stays empty until the host says otherwise');
+  const host = stub({ setup: { mode: 'land', campaign: winCb } });
+  csh.orbit.netRec(JSON.parse(JSON.stringify(host.orbit.netOut())));
+  assert.equal(noSkyShipsInConquest(csh.game), false);
+  const view = P => ({ ...P, capital: P.capital?.name ?? null });
+  for (const s of [0, 1]) assert.deepEqual(view(orbitSkyPlan(csh, s)), view(orbitSkyPlan(host, s)), 'the same sky on both screens');
+  const none = stub({ setup: { mode: 'land', campaign: winCb }, client: true });
+  none.game.shooter = none;
+  none.orbit.netRec(null);
+  assert.equal(noSkyShipsInConquest(none.game), true, 'a host without a record: no sky, as upstream');
+}
+delete globalThis.shooterSkyShips;
+
+// The sky battle (upstream's SkyBattle) flies the orbit's real hulls: fillSky puts them in its info, which every screen
+// runs, and only hulls still waiting in orbit replace a loss (SkyBattle.died). A stand-in for the battle start builds
+// from an info: each side's warships up there, and its reserve.
+const skyBattle = (sh, info) => {
+  const B = { sky: { sh }, lost: [], tick: 0, srand: SkyBattle.prototype.srand };
+  B.plan = info.plan.map((P, i) => {
+    const p = { S: { side: P.side }, player: { id: i }, reserve: P.reserve && P.reserve.map(n => db.type(n)).filter(Boolean) };
+    p.live = P.ships.map((n, g) => ({ e: { player: p.player, isFighter: false }, type: db.type(n), g }));
+    return p;
+  });
+  return B;
+};
+// the side's warship up there of this type (as refill would bring it) shot down
+const shoot = (B, i, name) => {
+  const p = B.plan[i];
+  let L = p.live.find(l => l.type.name === name);
+  if (!L) p.live.push((L = { e: { player: p.player, isFighter: false }, type: db.type(name), g: 0 }));
+  SkyBattle.prototype.died.call(B, L.e);
+};
+const skyInfo = () => ({
+  seed: 7,
+  map: '_MP_SPACE_ATRAVIS_MADNESS.TED',
+  edges: [1, 3],
+  plan: [
+    { side: 0, ships: ['Star_Destroyer', 'Victory_Destroyer'], squads: ['TIE_Fighter_Squadron'] },
+    { side: 1, ships: ['Calamari_Cruiser', 'Nebulon_B_Frigate'], squads: ['X-Wing_Squadron'] }
+  ]
+});
+{
+  // a plain skirmish: the sky battle's own fleets, and a lost warship jumps back in
+  const plain = stub({ setup: { mode: 'land' } });
+  const info = skyInfo(),
+    was = JSON.stringify(info);
+  plain.orbit.fillSky(info, 3);
+  assert.equal(JSON.stringify(info), was, "the sky battle's own fleets");
+  const B = skyBattle(plain, info);
+  shoot(B, 0, 'Star_Destroyer');
+  assert.deepEqual(
+    B.lost.map(L => L.type.name),
+    ['Star_Destroyer'],
+    'the same ship comes back from hyperspace'
+  );
+}
+{
+  // invading after winning orbit: the holder's real hulls as the duels have room for, the rest waiting in orbit;
+  // nothing over the defender, which the battle takes (it no longer needs two fleets)
+  const sh = stub({ setup: { mode: 'land', campaign: winCb } });
+  const info = skyInfo();
+  sh.orbit.fillSky(info, 3);
+  assert.equal(info.orbit, 1, 'every screen is told the fleets are the orbit');
+  assert.deepEqual(info.plan[0].ships, ['Star_Destroyer', 'Victory_Destroyer']);
+  assert.deepEqual(info.plan[0].reserve, ['Victory_Destroyer', 'Acclamator_Assault_Ship', 'Tartan_Patrol_Cruiser']);
+  assert.deepEqual(info.plan[1].ships, [], 'no warship over the defender');
+  assert.deepEqual(info.plan[1].reserve, [], 'and none to come');
+  assert.deepEqual(info.plan[0].squads, ['TIE_Fighter_Squadron'], 'squadrons as the sky battle picks them');
+  const one = skyInfo();
+  sh.orbit.fillSky(one, 1);
+  assert.deepEqual(one.plan[0].ships, ['Star_Destroyer'], 'the setting at 1: one hull at a time');
+
+  // host and client run the same battle: the client takes the host's info (sh-all, 'sky'), whatever its own orbit
+  // says, and both bring the same real hulls back at the same ticks; past the last there is none
+  const csh = stub({ setup: { mode: 'land', campaign: winCb }, client: true, cfg: { orbit: false } });
+  const host = skyBattle(sh, info),
+    client = skyBattle(csh, JSON.parse(JSON.stringify(info)));
+  for (const B of [host, client]) {
+    seedSim(11);
+    for (const n of sh.orbit.rec.teams[0].ships) shoot(B, 0, n);
+  }
+  assert.deepEqual(
+    host.lost.map(L => L.type.name),
+    ['Victory_Destroyer', 'Acclamator_Assault_Ship', 'Tartan_Patrol_Cruiser'],
+    'each loss brings the next real hull, then none'
+  );
+  assert.deepEqual(
+    client.lost.map(L => [L.type.name, L.at]),
+    host.lost.map(L => [L.type.name, L.at])
+  );
+  assert.deepEqual(host.plan[0].reserve, []);
+}
+{
+  // contested: one hull each, the rest of each fleet waiting in orbit
+  const sh = stub({
+    setup: {
+      mode: 'land',
+      campaign: campaign({
+        fleets: [
+          { owner: 'Empire', planet: 3, leg: null, units: [tuple('Star_Destroyer'), tuple('Victory_Destroyer')] },
+          { owner: 'Rebel', planet: 3, leg: null, units: [tuple('Calamari_Cruiser'), tuple('Nebulon_B_Frigate')] }
+        ]
+      })
+    }
+  });
+  const info = skyInfo();
+  sh.orbit.fillSky(info, 3);
+  assert.deepEqual(
+    info.plan.map(P => [P.ships, P.reserve]),
+    [
+      [['Star_Destroyer'], ['Victory_Destroyer']],
+      [['Calamari_Cruiser'], ['Nebulon_B_Frigate']]
+    ]
+  );
+  assert(orbitSkyPlan(sh, 1).runs && orbitSkyPlan(sh, 1).air === 1, 'both sides fly their fighters and runs');
+}
+
+// The bombard ship: when the holder's last hull able to bombard falls out of the sky battle, its orbital bombardment
+// goes, once, on the host; while another one flies, comes back or waits in orbit, it stays.
+{
+  const fleet = units => campaign({ fleets: [{ owner: 'Empire', planet: 3, leg: null, units: units.map(n => tuple(n)) }] });
+  const sh = stub({ setup: { mode: 'land', campaign: fleet(['Victory_Destroyer', 'Victory_Destroyer', 'Tartan_Patrol_Cruiser']) } });
+  sh.world.orbitals = [{ present: true, readyAt: 0, countdownStart: 0 }];
+  const info = skyInfo();
+  sh.orbit.fillSky(info, 3);
+  assert.deepEqual(info.plan[0].ships, ['Victory_Destroyer', 'Victory_Destroyer']);
+  const B = skyBattle(sh, info);
+  shoot(B, 0, 'Victory_Destroyer');
+  assert.equal(sh.world.orbitals[0].present, true, 'the other one still flies');
+  shoot(B, 0, 'Tartan_Patrol_Cruiser');
+  assert.equal(sh.world.orbitals[0].present, true, 'a corvette lost: nothing to do with it');
+  shoot(B, 0, 'Victory_Destroyer');
+  assert.equal(sh.world.orbitals[0].present, false, 'the last one down: no bombardment');
+  sh.world.orbitals[0].present = true;
+  shoot(B, 0, 'Victory_Destroyer');
+  assert.equal(sh.world.orbitals[0].present, true, 'only once');
+
+  const csh = stub({ setup: { mode: 'land', campaign: fleet(['Victory_Destroyer']) }, client: true });
+  csh.orbit.netRec(JSON.parse(JSON.stringify(stub({ setup: { mode: 'land', campaign: fleet(['Victory_Destroyer']) } }).orbit.netOut())));
+  csh.world.orbitals = [{ present: true }];
+  const C = skyBattle(csh, info);
+  shoot(C, 0, 'Victory_Destroyer');
+  shoot(C, 0, 'Victory_Destroyer');
+  assert.equal(csh.world.orbitals[0].present, true, 'a client leaves it to the host');
 }
 
 // Air superiority: wave pace by orbit role, drops or on foot. A stub shooter as in test-shooter-shuttle.mjs, with the
@@ -618,7 +828,6 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
 // stub on it with the orbit front: gating, opening barrage, reserve window, the strike key, peers, clients.
 const { LandWorld } = await import('../public/js/game/land.js');
 const { setupBombard, bombardOf, bombRunOf, canBombard, bombardCharge } = await import('../public/js/game/landbase.js');
-const { seedSim } = await import('../public/js/game/simrandom.js');
 const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
 const { HOLD } = await import('../public/js/game/orbitstrike.js');
 const { Mind } = await import('../public/js/game/landbrain.js');

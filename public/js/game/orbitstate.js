@@ -7,14 +7,15 @@ import { db } from '../gamedata.js';
 // down a bombardment; bombers the attacker's bombing run (as the original gives it); station the team's space station.
 // No record (null) is a plain skirmish: every hook keeps its old behaviour.
 
-// Our own tuning, not the original's. Seconds; sky is how many hulls a side shows at most.
+// Our own tuning, not the original's. Seconds; sky is how many hulls a side shows at most, air its share of the sky's
+// own dogfighters (skywar.js) and runs whether it flies strafing runs.
 // open and contest keep the shuttle's own wave timing (shuttle.js WAVE).
 export const ORBIT = {
-  hold: { every: 12, first: 3, drops: true, sky: 3 },
-  contest: { every: 15, first: 3, drops: true, sky: 1 },
-  lost: { every: 22, first: 3, drops: false, firstDrop: true, aa: 0.25, sky: 0 },
-  home: { every: 15, first: 3, drops: false, sky: 0 },
-  open: { every: 15, first: 3, drops: true, sky: 1 },
+  hold: { every: 12, first: 3, drops: true, sky: 3, air: 1, runs: true },
+  contest: { every: 15, first: 3, drops: true, sky: 1, air: 1, runs: true },
+  lost: { every: 22, first: 3, drops: false, firstDrop: true, aa: 0.25, sky: 0, air: 0.34, runs: false },
+  home: { every: 15, first: 3, drops: false, sky: 0, air: 0.5, runs: false },
+  open: { every: 15, first: 3, drops: true, sky: 1, air: 0.5, runs: true },
   barrage: 45,
   // galactic seconds since the planet's last space battle for the landing to count as straight after it: a galactic week
   freshWindow: 45,
@@ -33,7 +34,8 @@ export const bigShip = t => !!t && !!t.str('Space_Model_Name') && !t.has('Squadr
 const key = s => String(s || '').toUpperCase();
 // a fleet unit: a snapshot tuple [type, carries, marker, flags], a live record { type }, or a bare name
 const unitName = u => String((Array.isArray(u) ? u[0] : u && typeof u === 'object' ? (u.type?.name ?? u.type) : u) || '');
-const bombardShips = F =>
+// the ship types a faction (db.faction) needs in orbit to call down a bombardment, upper case
+export const bombardShips = F =>
   F
     ? F.list('Bombardment_Required_Orbital_Ships')
         .flatMap(x => x.split(/[\s,]+/))
@@ -138,7 +140,8 @@ export function orbitFromSpace(units, squads, factions) {
   return { v: 1, src: 'combined', raid: false, fresh: true, defender: 1, teams };
 }
 
-const armed = T => !!T && (T.ships?.length > 0 || !!T.station);
+// a team with warships or a station over the planet
+export const armed = T => !!T && (T.ships?.length > 0 || !!T.station);
 
 // What the orbit is to one team: hold (ours alone), contest (both), lost (theirs alone; home when we defend our own
 // planet), open (nobody's). null when the record does not know the team.
