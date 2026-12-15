@@ -104,12 +104,19 @@ export class ShuttleWaves {
   }
 
   // The way a side's shuttles face when landing at zone z (their landing clip comes in along it): away from the
-  // side's capital ship overhead when the sky battle has one, else toward the middle of the map. Spot choice, ramp
-  // clearance and the flight all use it.
+  // side's capital ship overhead when the sky battle has one (the sky's own, or once the space battle is up its
+  // ships', see launchFrom), else toward the middle of the map. Spot choice, ramp clearance and the flight all use it.
   faceFor(side, z) {
     const w = this.sh.world,
-      cap = this.sh.sky?.caps?.find(c => c.side === side);
-    return cap ? Math.atan2(z.y - cap.p.y, z.x - cap.p.x) : Math.atan2(w.n * 10 - z.y, w.n * 10 - z.x);
+      cap = this.sh.sky?.caps?.find(c => c.side === side)?.p || this.launchFrom(side);
+    return cap ? Math.atan2(z.y - cap.y, z.x - cap.x) : Math.atan2(w.n * 10 - z.y, w.n * 10 - z.x);
+  }
+
+  // Where a side's shuttles leave from: under its capital ship, or null when it has none up there. Once the space
+  // battle is up the sky's own capital ships are gone (SkyWar.handOver), and the space battle's warships launch them.
+  launchFrom(side) {
+    const sky = this.sh.sky;
+    return (sky && (sky.space?.launchPoint?.(side) || (sky.caps?.some(c => c.side === side) ? sky.launchPoint(side) : null))) || null;
   }
 
   flight(side, z, o, launched, face = this.faceFor(side, z)) {
@@ -1085,8 +1092,7 @@ export class ShuttleWaves {
     if (C.launch === null || !C.holder || !C.inst) return;
     const W = new THREE.Vector3();
     if (!C.launch) {
-      const sky = this.sh.sky,
-        from = sky && sky.caps.some(c => c.side === C.side) ? sky.launchPoint(C.side) : null;
+      const from = this.launchFrom(C.side);
       if (!from || !(C.hold > 0)) {
         C.launch = null;
         return;

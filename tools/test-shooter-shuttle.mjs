@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 globalThis.window ??= globalThis;
+const THREE = await import('three');
 const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
 
 const T = name => ({ name, str: k => (k === 'Company_Transport_Unit' ? 'Craft' : ''), num: (_, d) => d });
@@ -104,5 +105,23 @@ world.time = 48;
 W.step();
 assert.equal(calls.length, 1, 'without a pad the shuttle lands at a held command post');
 assert.equal(calls[0].x, 500);
-console.log('PASS: shuttle waves - setting, boarding at once, bots fill the bay, fixed clock, 8 per shuttle, own shuttle per vehicle, stagger, spacing, clear ramp lanes, post fallback');
+
+// once the space battle overhead is up (SkyWar.handOver empties the sky's own capital ships) a shuttle still leaves
+// from under its side's warship there, and faces away from it; a side with no warship up there lands by its clip alone
+// (not from the far-off point the sky's fighters come from)
+const ship = new THREE.Vector3(500, 500, 2000);
+sh.sky = { caps: [], space: { launchPoint: s => (s === 0 ? ship.clone() : null) }, launchPoint: () => new THREE.Vector3(9000, 9000, 900) };
+assert.equal(W.faceFor(0, { x: 500, y: 100 }), Math.atan2(100 - 500, 0), "away from the space battle's warship");
+assert.equal(W.faceFor(1, { x: 500, y: 100 }), Math.atan2(world.n * 10 - 100, world.n * 10 - 500), 'none up there: toward the middle');
+const craft = side => ({ side, hold: 20, holder: new THREE.Group(), inst: { bones: [] } });
+const C = craft(0);
+W.stepLaunch(C);
+assert(C.launch, 'the shuttle flies down from the warship');
+assert(C.holder.position.distanceTo(ship) < 1, 'starting under it');
+const D = craft(1);
+W.stepLaunch(D);
+assert.equal(D.launch, null, 'no warship: no flight down');
+assert(D.holder.position.lengthSq() === 0);
+delete sh.sky;
+console.log('PASS: shuttle waves - setting, boarding at once, bots fill the bay, fixed clock, 8 per shuttle, own shuttle per vehicle, stagger, spacing, clear ramp lanes, post fallback, launch under the space battle');
 process.exit(0);
