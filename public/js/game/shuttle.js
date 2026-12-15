@@ -507,21 +507,29 @@ export class ShuttleWaves {
     const sh = this.sh;
     // off the ramp, or set down without a craft: the moment a soldier lands
     sh.front?.protect(u);
-    if (e.who === 'me') {
+    if (!e.released && e.who === 'me') {
       // only the room of this flight: the player may sit in another one by now
       if (!F || this.room?.F === F) this.endRoom();
-      if (sh.state !== 'alive') sh.boarded(e, u);
-      // Already playing another body by the time this shuttle landed: this one joins the fight as a bot
-      // instead of standing at the landing zone with no orders.
-      else if (u && u !== sh.body && u.squad) {
-        u.squad.noAI = false;
-        u.squad.selectable = true;
-      }
-    } else if (e.who !== 'bot' && e.resolve) e.resolve(u);
+      if (sh.state !== 'alive') return sh.boarded(e, u);
+    } else if (!e.released) {
+      if (e.who !== 'bot') e.resolve?.(u);
+      return;
+    }
+    // Already playing another body by the time this shuttle landed, or handed to the bots on the way (Overlord):
+    // this one joins the fight as a bot instead of standing at the landing zone with no orders.
+    if (u?.squad && u !== sh.body) {
+      u.squad.noAI = false;
+      u.squad.selectable = true;
+    }
   }
 
   lose(e) {
     this.unhold(e);
+    if (e.released) {
+      if (e.refund) this.sh.world.credits[e.side] += e.refund;
+      e.refund = 0;
+      return;
+    }
     if (e.who === 'bot') this.settle(e, null);
     else if (e.who === 'me') {
       this.endRoom();
@@ -564,7 +572,7 @@ export class ShuttleWaves {
             this.drown(F, e, u);
             continue;
           }
-          if (e.who === 'bot') {
+          if (e.who === 'bot' || e.released) {
             byUnit.set(u, e);
             bots.push(u);
           } else if (t) {
@@ -755,13 +763,39 @@ export class ShuttleWaves {
     this.sh.lock?.();
   }
 
-  endRoom() {
+  releasePassenger(key, player) {
+    const flight = this.flights.get(key);
+    const passenger = flight?.load.find(entry => entry.who === player);
+    if (!passenger || passenger.released) return;
+    passenger.released = true;
+    if (player === 'me') {
+      passenger.refund = this.sh.boardCost;
+      this.sh.boardCost = 0;
+    } else passenger.resolve(null);
+    // The ramp may already be open when the player switches views.
+    if (flight.inside.has(passenger)) this.riderOut(flight, passenger, null);
+  }
+
+  releaseCamera() {
+    if (!this.room) return;
+    const { key, F: flight } = this.room;
+    this.endRoom(false);
+    if (flight) this.releasePassenger(key, 'me');
+    else {
+      const network = this.sh.game.shooterNet;
+      network.wantYou = null;
+      network.session.send(0, { k: 'sh-free', shuttle: key });
+    }
+  }
+
+  endRoom(hideCraft = true) {
     const R = this.room;
     if (!R) return;
     this.room = null;
     this.rideKey = 0;
     const craft = R.F ? R.F.t : R.V;
-    if (craft && craft.holder) {
+    if (craft?.holder && !hideCraft) craft.holder.visible = true;
+    if (craft?.holder && hideCraft) {
       const at = R.bay ? R.bay.group.position : craft.holder.position;
       this.hideCraft = { craft, x: at.x, y: at.y, r: R.bay ? R.bay.L * 1.4 : 120, until: this.sh.world.time + 20 };
       craft.holder.visible = false;

@@ -7044,7 +7044,7 @@ export class Shooter {
     if (!u || u.dead || this.state === 'alive') {
       // A shuttle shot down with the player aboard answers no body: out of its bay, back to the deploy screen.
       if (!u) this.waves?.endRoom();
-      if (!u) this.flash('Could not deploy');
+      if (!u && this.state !== 'command') this.flash('Could not deploy');
       return;
     }
     if (hero) this.heroUsed();
@@ -9096,7 +9096,7 @@ export class Shooter {
         e.preventDefault();
         return;
       }
-      if (this.state === 'alive') {
+      if (this.state === 'alive' || (this.ov?.on && this.waves.inRoom())) {
         e.stopImmediatePropagation();
         this.ov?.wheelAlive(e);
       } else if (this.state === 'command' && this.ov?.wheelCommand(e)) e.stopImmediatePropagation();
@@ -9199,7 +9199,7 @@ export class Shooter {
     if (commanding) {
       if (!this.ended) this.ov.frame(real, cam);
     } else {
-      if (this.state === 'alive') this.ov?.tickAlive(real);
+      if (this.state === 'alive' || this.waves.inRoom()) this.ov?.tickAlive(real);
       this.frameCore(real, cam);
     }
     this.ov?.after(cam);
