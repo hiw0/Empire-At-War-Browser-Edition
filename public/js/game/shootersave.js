@@ -140,7 +140,9 @@ export function shooterSnapshot(sh, ref) {
       .filter(u => !u.dead && u.spawnSafe && u.spawnSafe.until > w.time && ref(u))
       .map(u => [ref(u), r1(u.spawnSafe.until - w.time), u.spawnSafe.was > w.time ? r1(u.spawnSafe.was - w.time) : 0]),
     // which sides have sent a wave already: raiders under an enemy orbit drop only their first (orbitfront.js)
-    sent: (sh.waves?.sent || []).map(n => (n > 0 ? 1 : 0))
+    sent: (sh.waves?.sent || []).map(n => (n > 0 ? 1 : 0)),
+    // the hulls the sky battle lost over the planet, which a load does not fly again (orbitfront.js)
+    orbit: sh.orbit?.saved?.() || null
   };
 }
 
@@ -199,8 +201,9 @@ export function restoreShooter(sh, s, thing, squads) {
   }
   if (Array.isArray(s.nameCount)) sh.nameCount = s.nameCount.slice();
   if (Array.isArray(s.sent) && sh.waves?.sent) s.sent.forEach((n, i) => n > 0 && (sh.waves.sent[i] = 1));
-  // the strikes' state came back with the land game: the orbit's gating and opening barrage are done (orbitstrike.js)
-  sh.orbit?.restored();
+  // the strikes' state came back with the land game: the orbit's gating and opening barrage are done (orbitstrike.js);
+  // the sky battle's losses stay lost
+  sh.orbit?.restored(s.orbit);
 
   // The conquest record: which company each soldier belongs to, and which vehicles already had a crewman sent.
   if (C && K) {
