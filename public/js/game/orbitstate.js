@@ -140,7 +140,8 @@ export function orbitFromSpace(units, squads, factions) {
   return { v: 1, src: 'combined', raid: false, fresh: true, defender: 1, teams };
 }
 
-const armed = T => !!T && (T.ships?.length > 0 || !!T.station);
+// a team with warships or a station over the planet
+export const armed = T => !!T && (T.ships?.length > 0 || !!T.station);
 
 // What the orbit is to one team: hold (ours alone), contest (both), lost (theirs alone; home when we defend our own
 // planet), open (nobody's). null when the record does not know the team.

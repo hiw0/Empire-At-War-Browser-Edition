@@ -306,6 +306,10 @@ const names = list => list && list.map(t => t.name);
   assert.equal(sh.orbit.role(0), 'open');
   assert.equal(sh.orbit.ships(0), undefined, 'nobody has warships: no orbit fleet');
   assert.equal(sh.orbit.line(0), 'ORBIT CLEAR: no warships overhead');
+  // nothing up there: the galactic battle keeps its empty sky, no made-up dogfight or strafing runs
+  sh.game.shooter = sh;
+  assert.equal(sh.orbit.skyOn(), false);
+  assert.equal(noSkyShipsInConquest(sh.game), true);
 }
 {
   // a client: the host's record (sh-all) gives it the same orbit

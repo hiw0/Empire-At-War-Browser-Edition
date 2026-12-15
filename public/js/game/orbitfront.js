@@ -1,6 +1,6 @@
 import { db } from '../gamedata.js';
 import { gfx } from '../gfx.js';
-import { orbitOf, roleOf, ORBIT, bigShip, bombardShips } from './orbitstate.js';
+import { orbitOf, roleOf, ORBIT, bigShip, bombardShips, armed } from './orbitstate.js';
 import { OrbitStrikes } from './orbitstrike.js';
 import { enableBombard } from './landbase.js';
 
@@ -104,9 +104,10 @@ export class OrbitFront {
   }
 
   // Whether this battle's sky follows a record: a galactic battle then has one after all (skywar.js
-  // noSkyShipsInConquest). A client waits for the host's word, which may be that there is none.
+  // noSkyShipsInConquest). A client waits for the host's word, which may be that there is none. An orbit nobody
+  // holds has nothing up there to show, so a galactic battle under it keeps its empty sky.
   skyOn() {
-    return !!this.rec && !(this.sh.netClient && !this.net);
+    return !!this.rec && !(this.sh.netClient && !this.net) && this.rec.teams.some(armed);
   }
 
   // The sky battle's fleets (skybattle.js start, on the host or alone) from the orbit instead of the faction's usual
