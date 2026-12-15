@@ -1,10 +1,40 @@
 # Step 3: the space battle result shapes the Battlefront ground battle (judged design)
 
+**Status (2026-12, after the upstream merge).** M1-M4 are built. M5-M7 are open. The visible sky is now upstream's: our
+`skyfleet.js` hulls and shuttle descent are retired, and the orbit record drives upstream's `SkyWar` (`skywar.js`, the
+sky's own capital ships, dogfighters and strafing runs) and `SkyBattle` (`skybattle.js`, a real space World fought
+over the map in lockstep). See "The sky: hooks into SkyWar and SkyBattle" below; the sections after it are the
+original design, kept for its reasoning. Where they name `SkyFleet`, read SkyWar/SkyBattle.
+
+## The sky: hooks into SkyWar and SkyBattle
+
+Everything sky-side asks `orbitSkyPlan(sh, side)` (orbitfront.js, also `OrbitFront.skyPlan`). It returns undefined
+without a record (plain skirmish, "Orbit rules" off, or a client before the host's record), so upstream's own choice
+stands. With one it gives the side's real hulls (one name per hull, best first, less those already lost), how many to
+show (`ORBIT[role].sky`), the capital ship for SkyWar (its station if it has no warship), and the `air` share and
+`runs` flag added to each role in `ORBIT`.
+
+| Where | Hook | Effect |
+|---|---|---|
+| skywar.js `noSkyShipsInConquest` | `&& !game.shooter?.orbit?.skyOn?.()` | A galactic battle gets a sky when someone holds warships in orbit; upstream keeps conquest skies empty because they "are to come from the space battle over the planet", which is what the record is |
+| skywar.js `skySetting` (split out of `skyShipsPerType`) | shooter.js sends `skySetting` in the multiplayer setup | The host fills `setup.skyShips` before the record exists, so a galactic host would otherwise send 0 |
+| SkyWar sides (`S.orbit = sh.orbit?.skyPlan?.(side)`) | `S.capital` from the plan | A side with no hull in orbit has no capital ship overhead |
+| SkyWar `fightersPerSide` | `n * S.orbit.air` | hold/contest 1, open/home 0.5, lost 0.34 of the dogfighters |
+| SkyWar strafing runs | skip `S.orbit?.runs === false` | Sides under an enemy orbit (lost, home) fly no strafing runs |
+| SkyBattle `start` (host or alone) | `sky.sh.orbit?.fillSky?.(info, perType)` | Each side flies its real hulls, up to the smallest of its role's count, the "Sky ships per type" setting and the free duel edges; the rest wait in `plan[].reserve`. `info.orbit` tells every screen, so lockstep clients and late joiners replay the same fleets. A one-sided orbit is allowed (start fails only when no side has a ship) |
+| SkyBattle `died` | reserve instead of refill; `sh.orbit?.skyLost?.(…)` | A lost warship is replaced by the next real hull still in orbit, then by nothing. When a side loses its last hull able to bombard, its orbital bombardment ends (host only, once). Squadrons still relaunch as upstream's |
+| shuttle.js `launchFrom(side)` (`stepLaunch`, `faceFor`) | `sky.space.launchPoint(side)`, else the sky's capital | Dropships launch from under a side's warship in the space battle after `SkyWar.handOver`; this also fixes an upstream bug where launches stopped once `caps` was emptied. No ship: they come in from the haze as upstream's |
+| OrbitFront `saved`/`restored` | the land save | A loaded battle's sky leaves out the hulls already lost and keeps a lost bombardment off |
+
+Our orbit rules otherwise stay where they were: wave pace and on-foot reinforcements in `shuttle.js` (`waveEvery`,
+`waveFirst`, `drops`, `walkIn`), strikes in `orbitstrike.js`, the Combined battle in `combined.js`, the deploy line
+and chip in `orbitfront.js`. `OrbitFront.ships`, `skyCount` and `few` were SkyFleet's and are now only used by tests.
+
 ## Summary (what the player gets)
 
 **Galactic conquest, Battlefront on**
 - **Invading a planet after winning orbit.**
-  - Up to 3 of your surviving warships, of the types that actually survived, hang over your landing edge. The enemy has no hull overhead.
+  - Your surviving warships, of the types that actually survived, fight in the space battle overhead (up to 3 at once along the open edges; the rest jump in from hyperspace to replace losses). The enemy has no hull overhead.
   - Your dropships come faster (12 s instead of 15 s).
   - If a `Bombardment_Required_Orbital_Ships` ship survived, you can call orbital bombardment. If bombers survived, you can call bombing runs. Both use the original data intervals, and you call them yourself with a key.
   - If the space battle was fought just before, the first bombardment is ready early (an "opening barrage").
@@ -79,7 +109,7 @@ Normal land and space battles, land RTS lockstep and the galactic simulation do 
   - `WAVE = {every:15, first:3, ...}` :8; `clock` :33-40; `add` :54-65, where a human goes straight to `board()`; `step` :126-134, the only use of `WAVE.every`.
   - `zones()` :227 returns `sh.points()` when that list is non-empty. `launch` :260 calls `direct()` only when there is no zone, and `direct()` (:349) spawns on foot at `e.point || home || hq`.
   - In `fly` :403-476, the descent is added to the hold and the `shut` event goes out. `onLost` → `lose` → `boardFailed()` shows "Could not deploy". "Shot down" only appears from the ride room (shuttle.js:660).
-- **skyfleet.js**
+- **skyfleet.js** (retired in the upstream merge; kept here as the design's starting point)
   - `shipChoices` :50-79 falls back to the station's ships and then to any ship of the faction. test-shooter-skyfleet.mjs:75-79 asserts that an orbit holding only a frigate shows Calamari_Cruiser.
   - `prepare` :221-229 picks one type per side; `plan` :233-285 places one record per side and skips an empty list at :257. The name slot is `''` at :274.
   - `netFleet` accepts records of length 6 or more (:301), so extra fields are backward compatible. `load` hides `DAMAGE` meshes (:324). `shipOf` :348 falls back to an ally's ship. `descentFor` returns 0 with no ship (:384-388).
@@ -102,7 +132,7 @@ Design 3 is the base: a pure record derived on the land side from `setup`, keyed
 ```
 GALACTIC: space battle → applyResult (survivors only) … player/AI lands → landBattleSetup (campaign.galaxy, orbitOwners,
           bombingRun, attacker.raid; planet.lastSpaceConflict + galaxy.time already in the snapshot)
-          → LandGame → new Shooter → OrbitFront(orbitOf(setup)) ─┬ SkyFleet.prepare/plan (real survivors, per role)
+          → LandGame → new Shooter → OrbitFront(orbitOf(setup)) ─┬ SkyWar/SkyBattle via orbitSkyPlan (real survivors, per role)
                                                                   ├ ShuttleWaves clock/step/add/launch (pace, drops or on foot)
                                                                   ├ strikes: gate, opening barrage, reserve window, player call, net
                                                                   └ HUD: deploy line, ticket chip, announcements
@@ -144,8 +174,7 @@ COMBINED: instant space → gameOver: orbitFromSpace(page mirror) → summary Co
 
 | method | used by | returns |
 |---|---|---|
-| `ships(s)` | skyfleet `prepare` | survivor types best first, `[]` for no ship, `undefined` without a record |
-| `skyCount(s)` | skyfleet `plan` | 0-3 (1 on low quality) |
+| `skyPlan(s)` / `fillSky(info, n)` / `skyLost(…)` / `skyOn()` | SkyWar sides, SkyBattle `start`/`died`, `noSkyShipsInConquest` | see "The sky: hooks into SkyWar and SkyBattle" (replaced SkyFleet's `ships`/`skyCount`) |
 | `waveEvery(s)` / `waveFirst(s)` | shuttle `step` / `clock` | seconds |
 | `drops(s)` | shuttle `add` / `launch` | `false` = on foot through `direct()` |
 | `doomed(F)` | shuttle `fly` (M5) | host only; never for a load holding `who !== 'bot'` |
@@ -184,28 +213,27 @@ How the side maps to its team and allies:
 
 | file:line (function) | change |
 |---|---|
-| shooter.js:598 (constructor) | `this.orbit = new OrbitFront(this);` before `new SkyFleet` |
+| shooter.js (constructor) | `this.orbit = new OrbitFront(this);` (SkyWar is made later, in `frame`, once `t > 1`) |
 | shooter.js:4198 (`tick`), 4246 (`clientTick`) | `this.orbit.tick()` / `this.orbit.clientTick()` |
 | shooter.js:7399 (`input`) | `if (pressed(e, 'SHOOTER_STRIKE')) this.orbit.call();` |
 | shooter.js:8437 (`refreshDeploy`), 1314 (`drawTickets`) | orbit line, on-foot text ("Reinforcements arrive in N s"), chip |
 | shooter.js:185 `CFG_DEFAULT`, settings | `orbit: true` ("Orbit rules" on/off, read on the host, like `shuttle`/`sky`) |
 | shooter.js:9107 (`dispose`), 3211-3218 (controls help) | `this.orbit?.dispose()`, one help row |
 | keybinds.js:69 | `{ id:'SHOOTER_STRIKE', page:5, ..., label:'Battlefront: Orbital strike', keys:['KeyZ'] }` (not B: B is `DIRECT_VIEW`) |
-| skyfleet.js:227 (`prepare`) | `this.types[s] = this.sh.orbit?.ships(s) ?? shipChoices(...)` |
-| skyfleet.js:256-280 (`plan`) | loop `this.sh.orbit?.skyCount(s) ?? 1` hulls with distinct types; real name in slot 1; reuse the ally offset (:268-270) |
+| skywar.js, skybattle.js (upstream) | the guarded one-liners listed in "The sky: hooks into SkyWar and SkyBattle" (these replaced the skyfleet.js `prepare`/`plan` hooks) |
 | shuttle.js:38 (`clock`), 132-133 (`step`) | `this.sh.orbit?.waveFirst(s) ?? WAVE.first`, `this.sh.orbit?.waveEvery(s) ?? WAVE.every` |
 | shuttle.js:54 (`add`), 260 (`launch`) | no drops: queue the entry so `waiting()`/`launchIn` keep counting down; `launch` calls `direct()` for each entry (first wave excepted for `lost`) |
 | shooternet.js:156 (host), 596 (client `event`) | `sh-orb` → `remoteCall`; `orb` → `netStrike` |
 
 Notes on these hooks:
-- skyfleet.js and shuttle.js exist only on this branch, so merge risk there is nil.
+- shuttle.js, skywar.js and skybattle.js are upstream files now, so every hook there is a single guarded line (`?.`) that is a no-op without a record; each upstream merge must check they survived (`tools/test-shooter-orbit.mjs`, `test-shooter-orbit-sky.mjs`, `test-sky-ships.mjs`).
 - shooter.js gets about 8 single lines.
-- shipChoices stays untouched, so the existing skyfleet test needs no change. The orbit-only logic lives in orbitfront.
+- The orbit-only logic lives in orbitfront.
 
 ## Milestones (each playable on its own)
 
 **M1: The sky shows who holds orbit (galactic)**
-- Scope: orbitstate.js (`orbitOf`, `orbitFromCampaign`, `roleOf`); orbitfront.js (`ships`, `skyCount`, `line`); the skyfleet hooks; the constructor and deploy-line hooks.
+- Scope: orbitstate.js (`orbitOf`, `orbitFromCampaign`, `roleOf`); orbitfront.js (`ships`, `skyCount`, `line`); the sky hooks (now SkyWar/SkyBattle); the constructor and deploy-line hooks.
 - Play it: invade after winning orbit and see your real survivors (up to 3) over your edge. The defender's sky is empty. An orbit with only frigates shows a frigate. A raid shows the defender's ships or station.
 - Acceptance checks: with no record, the sky is as today; a plain Battlefront skirmish is unchanged.
 - Tests (new `tools/test-shooter-orbit.mjs`, harness from test-shooter-skyfleet.mjs:1-30):
@@ -215,8 +243,7 @@ Notes on these hooks:
   - `fresh` from `lastSpaceConflict`;
   - `orbitOf({mode:'land'})` is null;
   - the record survives a JSON round trip;
-  - a stub-world `SkyFleet` gives the denied side no recs and the holder up to 3 distinct named recs;
-  - `rec()` → `netFleet` round trip.
+  - the sky plan gives the denied side no hulls and the holder its real ones (now `test-shooter-orbit-sky.mjs` against SkyWar/SkyBattle).
 
 **M2: Air superiority**
 - Scope: the shuttle hooks and the on-foot deploy text.
@@ -259,7 +286,7 @@ Notes on these hooks:
 **M5: Landing under fire**
 - Scope:
   - The first wave of a `lost` side still drops.
-  - The host rolls `aa` per bot-only flight. A doomed craft is killed just after its sky descent ends and `F.guard` is restored (skyfleet.js:~595). It goes through the existing transport death → `onLost` → `lose` → `done(null)`, which releases conquest `pending`.
+  - The host rolls `aa` per bot-only flight. A doomed craft is killed during upstream's `stepLaunch` flight down (our skyfleet descent and its `F.guard` are gone, so check what upstream's launch leaves targetable). It goes through the existing transport death → `onLost` → `lose` → `done(null)`, which releases conquest `pending`.
   - Flak puffs on clients come from a `['flak', key]` event.
   - Humans are never doomed; their ride only shakes.
 - Play it: a Rebel raid under an Imperial station, or a lost Combined space phase.
@@ -282,7 +309,7 @@ Notes on these hooks:
 
 **Run at every milestone:**
 ```
-node tools/test-shooter-{reload,shuttle,melee,combat,crews,bots,feel,skyfleet}.mjs && node tools/test-shooter-orbit.mjs && node tools/test-module-graph.mjs && node tools/test-land-bombard.mjs
+node tools/test-shooter-{reload,shuttle,melee,combat,crews,bots,feel}.mjs && node tools/test-shooter-orbit.mjs && node tools/test-shooter-orbit-sky.mjs && node tools/test-sky-ships.mjs && node tools/test-module-graph.mjs && node tools/test-land-bombard.mjs
 ```
 Add `node tools/test-galactic-autoresolve.mjs` from M6. Update progression.md with original-versus-ours notes:
 - **Original rules:** orbit required to invade; bombardment needs a listed ship; bombing runs need bombers.
@@ -295,7 +322,7 @@ Add `node tools/test-galactic-autoresolve.mjs` from M6. Update progression.md wi
   - Lockstep is untouched for M1-M5, because no galaxy state changes and `shooterWanted` excludes `setup.net`.
 - **Performance.**
   - The record is built once and costs O(fleet units).
-  - Galactic battles show at most 3 big sky models, since the defender has none; Combined shows at most 3+1. Today it is 2. Models load async, as now.
+  - The sky battle shows at most 3 warships a side at once (the duel edges and "Sky ships per type" cap it further); upstream's own sky shows 1 capital ship and 3 frigates a side. The frame cost of SkyBattle with a large real fleet in reserve is unmeasured: reserve hulls are only preloaded, not simulated.
   - Strikes run at the data intervals. Network traffic is about one event per strike.
 
 ## Risks and open questions

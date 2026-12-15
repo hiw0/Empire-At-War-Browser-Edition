@@ -1,5 +1,15 @@
 # Battlefront mode: survey and improvement backlog
 
+**Status after merging upstream main (2026-12).** This survey was written against the code of 2026-11-29; line
+numbers below are from then. Since then:
+- **Bug 17 (hero duplicates) is fixed upstream too, the same way** (`!c.hero` in the respawn card filter); the merge kept one copy.
+- **The netguard move check is replaced.** Upstream's `Shooter.remoteState` checks a client's moves against
+  `REMOTE_MOVE` for its clock-based playback, so our `moveAllowed` is gone. netguard.js keeps only the fire check
+  (`fireAllowed`, one token per gun, bug 26) and `guardClock`.
+- Bug 2 (stalled crew claims): upstream added its own `crewStalled`/`CREW_STALL`; the merge kept our claim lifecycle
+  (`claim`/`release`/`claimStep`) instead.
+- Bug 6 (saves): our Battlefront saves (`shootersave.js`) stay; upstream has none.
+
 I re-read the code behind the doubtful claims and they hold. These are confirmed:
 - **Rapid fire:** `rapid()` adds a unit-wide DAMAGE mod (shooter.js:6127).
 - **Client heroes:** `remoteDeploy` skips `rapid()` for heroes and leaves an empty `if (!hero) {}` (5539-5542).
@@ -85,7 +95,7 @@ Severity: **H** breaks play or the match, **M** a clear wrong result in normal p
 | 14 | Bots retarget and chase aircraft they cannot shoot, and ignore Targeting_Priority | `combat()` 2392, 2438-2449 | A speeder strafes and becomes `st.attacker`. The rifle bot ignores infantry 30 units away | Skip `e.flies && !aa`, retreating units, and `priorityFor < 0` | M |
 | 15 | The hunt team re-hunts the same unreachable prey forever and drops objectives | 2044-2066, `giveUp` 2244/2253 | Prey over water. `giveUp` records nothing for hunts, so the same team and prey are reselected within 2 s | Add the prey to `T.avoid` in `giveUp`. Filter prey with `canGo` and `w.reaches` | M |
 | 16 | An attack team can settle outside the capture radius and never capture | march 2238 | The spot rolled 45 from the centre and the lead drifted 55 beyond it during a fight. `hold=60` counts that as arrived | For attack and defend roles, count as arrived only within `p.radius*0.8` | M |
-| 17 | Conquest bot respawns spawn duplicate, free copies of heroes | 4510 (hero cards lack `foot`) | There is a 12% vehicle roll and the hero card is in `cars`, so a second Vader spawns, costs no lives, and can repeat | `cars = opts.filter(c => !c.foot && !c.hero)` | H |
+| 17 | (Fixed here and upstream.) Conquest bot respawns spawn duplicate, free copies of heroes | 4510 (hero cards lack `foot`) | There is a 12% vehicle roll and the hero card is in `cars`, so a second Vader spawns, costs no lives, and can repeat | `cars = opts.filter(c => !c.foot && !c.hero)` | H |
 | 18 | A player shuttle deploy from a conquest pool does not reserve a life, so two soldiers can field on one life | 5354-5362, `remoteDeploy` 5520 | Pool spare 1. The player queues the deploy, then a bot takes the same life before the wave | `pending++` at queue time, released on spawn or failure. Reject when spare is 0 or less | M |
 | 19 | The conquest low-reinforcement warning compares every side with the largest side's start | `warnLow` 964, 1022 | The attacker's 30 is at or below 20% of the defender's 160, so a false warning fires at once and latches | Use a per-team start, and send it to clients | L |
 | 20 | "Spawn with squad N" lands you at the nearest post when shuttles are on (the default) | shuttle.js:83 | Pick an S1 spot far from posts: you arrive at a post | Bypass the shuttle with `direct()` next to the leader, or hide squad spots while waves are on | M |
