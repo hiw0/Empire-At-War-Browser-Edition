@@ -17,6 +17,8 @@ globalThis.fetch = async input => {
   return new Response(bytes ? new Uint8Array(bytes) : null, { status: bytes ? 200 : 404 });
 };
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
@@ -268,7 +270,7 @@ const names = list => list && list.map(t => t.name);
   assert.deepEqual(sh.orbit.ships(1), [], 'nothing over the defender');
 }
 {
-  // two Rebel capital ships and a frigate: the capital ships first
+  // two Rebel capital ships and a frigate over the Rebels (team 1, sides [attacker, defender]): the capital ships first
   const sh = stub({
     setup: {
       mode: 'land',
@@ -280,7 +282,8 @@ const names = list => list && list.map(t => t.name);
     },
     factions: ['REBEL', 'EMPIRE']
   });
-  assert.deepEqual(names(sh.orbit.ships(0)), ['Calamari_Cruiser', 'Home_One', 'Nebulon_B_Frigate'], 'two capital ships, then the frigate');
+  assert.deepEqual(names(sh.orbit.ships(1)), ['Calamari_Cruiser', 'Home_One', 'Nebulon_B_Frigate'], 'two capital ships, then the frigate');
+  assert.deepEqual(sh.orbit.ships(0), [], 'nothing over the Empire, which lost the orbit');
 }
 {
   // a raid: the defender's station hangs over its edge, the raiders have none
@@ -335,6 +338,11 @@ const waveStub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], clien
     transports: [],
     ally: (a, b) => a === b || teams[a] === teams[b],
     nearestOpen: (x, y) => ({ x, y }),
+    // open ground everywhere for upstream's landing spot (shuttle.js spot): one zone, all of it in play and in reach
+    isOpen: () => true,
+    placeZone: () => 0,
+    inPlay: () => true,
+    clear: () => true,
     reinforce: (side, name, x, y, face, landed, opts) => {
       calls.push({ side, name, x, y, at: world.time + opts.hold });
       return Promise.resolve(null);
@@ -1358,7 +1366,7 @@ const spaceEnd = list => {
   assert.match(src('game/landgame.js'), /\n        \.\.\.\(s\.orbit \? \{ orbit: s\.orbit \} : \{\}\),\n/);
   // a client takes the host's record from sh-all on its own, now that no SkyFleet carries it
   assert.match(src('game/shooternet.js'), /\n    if \(m\.orb !== undefined\) this\.game\.shooter\?\.orbit\?\.netRec\(m\.orb\);\n/);
-  assert.match(src('game/shooternet.js'), /p: this\.pointsRec\(\), orb: this\.game\.shooter\?\.orbit\?\.netOut\(\) \?\? null \}/);
+  assert.match(src('game/shooternet.js'), /k: 'sh-all', .*, orb: this\.game\.shooter\?\.orbit\?\.netOut\(\) \?\? null \}\);\n/);
   // and nothing of the retired SkyFleet is left to fight upstream's sky (Shooter.sky, cfg.sky and the 'sky' event)
   for (const f of ['game/shooter.js', 'game/shuttle.js', 'game/shooternet.js', 'game/shootersave.js', 'game/landgame.js'])
     assert.doesNotMatch(src(f), /SkyFleet|skyfleet\.js|sky\??\.(plan|settle|drive|after|descentFor|atRest|goHome|netFleet|rec|prepare)\(/, f);

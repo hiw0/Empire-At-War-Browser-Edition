@@ -17,6 +17,8 @@ globalThis.fetch = async input => {
   return new Response(bytes ? new Uint8Array(bytes) : null, { status: bytes ? 200 : 404 });
 };
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
@@ -40,9 +42,10 @@ const world = Object.assign(Object.create(LandWorld.prototype), {
   terrain: { size: 2, heights: new Float32Array(4), padTop: null }
 });
 // The base damage step the Battlefront wrapper sits on: FOOT_TAKEN, shields, invulnerability and death like LandWorld.hurt.
-world.hurt = function (u, amount) {
+world.hurt = function (u, amount, from, how) {
   if (u.dead || u.invulnUntil > this.time) return;
-  amount *= this.shooter.footTaken(u);
+  // a Battlefront soldier-on-soldier hit arrives already fixed (fixedHit), as LandWorld.hurt takes it
+  if (how !== 'fixed') amount *= this.shooter.footTaken(u);
   const soak = Math.min(u.shield, amount);
   u.shield -= soak;
   u.health -= amount - soak;
@@ -101,6 +104,13 @@ const sh = Object.assign(Object.create(Shooter.prototype), {
   hooked: false,
   padsDone: true,
   raw: false,
+  // a company spawner's squads to drop once their soldiers are out (tick)
+  spent: new Set(),
+  pendingDummies: [],
+  heroRides: new WeakSet(),
+  dummyOf: new Map(),
+  // no damage numbers over hits: they need the HUD's DOM
+  cfg: { dmgNumbers: false },
   vstate: new Map(),
   teamOf: new Map(),
   bots: new Map(),
@@ -159,7 +169,7 @@ sh.popup = t => pops.push(t);
 sh.react = () => {};
 sh.logKill = () => {};
 sh.wrecked = () => {};
-sh.nearMiss = sh.shotLanded = sh.flashAt = () => {};
+sh.nearMiss = sh.shotLanded = sh.flashAt = sh.hitFx = () => {};
 // tick() installs the world hooks first; stop it there, the rest is the whole match loop.
 const STOP = new Error('hooked');
 Object.defineProperty(sh, 'state', {
@@ -234,7 +244,8 @@ const head = { from: me, w: { proj: me.weapon.proj }, damage: 2, x: 12, y: 0, z:
 fresh();
 world.shotEnds({ ...head }, tough);
 assert(!tough.dead && sh.stats.heads === 0 && !(sh.headUntil > now()), 'a head hit without a kill is no headshot');
-assert(tough.health === 400 - 2 * 2 * 6, 'it still does head damage: ' + tough.health);
+// A player's bolt into a soldier is fixed (fixedHit): a tenth of his health (FOOT_HIT), times HEAD and PLAYER_EDGE.
+assert(Math.abs(tough.health - (400 - (400 / 10) * 1.5 * 1.15)) < 1e-9, 'it still does head damage: ' + tough.health);
 // A body-shot kill right after a head hit is a plain kill.
 fresh();
 tough.health = 1;

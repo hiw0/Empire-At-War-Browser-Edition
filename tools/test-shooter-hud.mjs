@@ -17,6 +17,8 @@ globalThis.fetch = async input => {
   return new Response(bytes ? new Uint8Array(bytes) : null, { status: bytes ? 200 : 404 });
 };
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
@@ -41,9 +43,10 @@ const world = Object.assign(Object.create(LandWorld.prototype), {
   transports: [],
   terrain: { size: 2, heights: new Float32Array(4), padTop: null }
 });
-world.hurt = function (u, amount) {
+world.hurt = function (u, amount, from, how) {
   if (u.dead || u.invulnUntil > this.time) return;
-  amount *= this.shooter.footTaken(u);
+  // a Battlefront soldier-on-soldier hit arrives already fixed (fixedHit), as LandWorld.hurt takes it
+  if (how !== 'fixed') amount *= this.shooter.footTaken(u);
   const soak = Math.min(u.shield, amount);
   u.shield -= soak;
   u.health -= amount - soak;
@@ -103,6 +106,11 @@ const sh = Object.assign(Object.create(Shooter.prototype), {
   state: 'alive',
   hooked: false,
   padsDone: true,
+  // a company spawner's squads to drop once their soldiers are out (tick)
+  spent: new Set(),
+  pendingDummies: [],
+  heroRides: new WeakSet(),
+  dummyOf: new Map(),
   vstate: new Map(),
   teamOf: new Map(),
   bots: new Map(),
@@ -136,7 +144,7 @@ const sh = Object.assign(Object.create(Shooter.prototype), {
   post: null,
   zoom: false,
   melee: false,
-  cfg: { sens: 1, ads: 1, invert: false, assist: false },
+  cfg: { sens: 1, ads: 1, invert: false, assist: false, dmgNumbers: false },
   P: { jump: false, dodge: false },
   A: {}
 });
@@ -148,7 +156,7 @@ sh.banner = t => banners.push(t);
 sh.sfx = sh.hitSound = () => {};
 sh.react = () => {};
 sh.wrecked = () => {};
-sh.nearMiss = sh.shotLanded = sh.flashAt = () => {};
+sh.nearMiss = sh.shotLanded = sh.flashAt = sh.hitFx = () => {};
 // A thrown saber cuts what it passes while still flying (land.js flyShot), outside shotEnds.
 world.flyShot = function (s) {
   for (const o of s.cuts) this.hurt(o, 99, s.from, '', s.w.proj);

@@ -17,6 +17,8 @@ globalThis.fetch = async input => {
   return new Response(bytes ? new Uint8Array(bytes) : null, { status: bytes ? 200 : 404 });
 };
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
@@ -217,6 +219,8 @@ Object.assign(sh, {
   waves: { on: () => true, add: e => queued.push(e) }
 });
 world.nearestOpen = (x, y) => ({ x, y });
+// open ground everywhere for upstream's spawnNear (respawnOne): one zone, all of it in play
+Object.assign(world, { isOpen: () => true, placeZone: () => 0, inPlay: () => true });
 const rnd = Math.random;
 Math.random = () => 0;
 for (let i = 0; i < 5; i++) assert.equal(sh.respawnOne(0), true);

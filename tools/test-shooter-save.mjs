@@ -165,6 +165,13 @@ const makeShooter = (w, setup = {}) => {
     firstOf: new WeakMap(),
     dummyOf: new Map(),
     pendingDummies: [],
+    // what upstream's made() learns of company spawners (learnSibling) and the squads it drops once made
+    siblingOf: new WeakMap(),
+    madeBy: new WeakMap(),
+    studied: new WeakSet(),
+    mute: new WeakSet(),
+    spent: new Set(),
+    heroRides: new WeakSet(),
     bots: new Map(),
     remotes: new Map(),
     lastOf: new Map(),
