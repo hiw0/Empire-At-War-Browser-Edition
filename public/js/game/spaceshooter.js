@@ -15,7 +15,7 @@ import { SpaceOverlord } from './spaceoverlord.js';
 import { SeatBoard, seatsOf, seatable, SEAT_NAMES } from './spacegunner.js';
 import { pressed } from './keybinds.js';
 import { battlefrontResolveAllowed, refusalText } from './battlefrontresolve.js';
-import { routedPart, partLoss, handOff } from './spaceports.js';
+import { routedPart, partLoss, handOff, killCam } from './spaceports.js';
 
 const DEG = Math.PI / 180;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -4532,6 +4532,7 @@ export class SpaceShooter {
   }
 
   deadCamera(dt) {
+    if (killCam(this, dt)) return;
     const cam = this.r.camera,
       p = this.deathPos;
     if (!p) return;

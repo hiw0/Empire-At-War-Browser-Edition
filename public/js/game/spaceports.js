@@ -1,5 +1,10 @@
+import * as THREE from 'three';
+
 // Small extras on top of the space Battlefront (spaceshooter.js, spacefleet.js), carried over from our own space
 // mode before it was retired. Each is called from one guarded line in those files.
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const sizeOf = u => clamp(u.visualRadius || (u.hitRadius > 0 ? u.hitRadius * 1.6 : 20), 6, 2400);
 
 // A shot at a ship's destroyable hardpoint comes off the part's health only (sim.js applyDamage), so the hull and
 // shield the player's hit marker measures do not move. The part it is routed to, while it can still be hurt.
@@ -49,5 +54,27 @@ export function handOff(s, u, color) {
   }
   s.say('Your wingman takes the lead');
   s.feedAdd(`Your lead fighter was ${crash ? 'lost in a collision' : `shot down${by ? ' by ' + by.name : ''}`}`, color);
+  return true;
+}
+
+const KILLCAM = { beat: 0.6, size: 6, near: 40, far: 900, spin: 0.35, rise: 0.35, chase: 3 };
+const _p = new THREE.Vector3(),
+  _c = new THREE.Vector3();
+
+// After the player is shot down the camera holds on the blast for a moment, then turns to the craft that fired the
+// last hit and circles it while it lives. False when there is no live killer (a collision, the battle edge, or it
+// died too), and the shooter's own camera circles the wreck.
+export function killCam(s, dt) {
+  const k = s.oobKill || s.crashed ? null : s.hurtBy,
+    t = (performance.now() - s.deathAt) / 1000;
+  if (!k || k.dead || k.hyper || t < KILLCAM.beat) return false;
+  const cam = s.r.camera,
+    d = clamp(sizeOf(k) * KILLCAM.size, KILLCAM.near, KILLCAM.far),
+    a = t * KILLCAM.spin;
+  _p.set(k.x, k.y, k.z || 0);
+  _c.set(Math.cos(a) * d + k.x, Math.sin(a) * d + k.y, (k.z || 0) + d * KILLCAM.rise);
+  cam.position.lerp(_c, 1 - Math.exp(-dt * KILLCAM.chase));
+  cam.up.set(0, 0, 1);
+  cam.lookAt(_p);
   return true;
 }

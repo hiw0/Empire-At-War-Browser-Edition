@@ -271,4 +271,35 @@ const shooter = (o = {}) => {
   }
 }
 
+// 3. The kill cam: a beat on the blast, then the camera circles the live killer; with the killer gone (or a
+// collision) upstream's orbit of the wreck.
+{
+  const killer = craft({ x: 2000, y: 0, z: 100, visualRadius: 10, player: enemy }),
+    s = shooter({ state: 'dead', hurtBy: killer, deathPos: new THREE.Vector3(0, 0, 0) }),
+    cam = s.r.camera,
+    toward = () => {
+      const d = new THREE.Vector3();
+      cam.getWorldDirection(d);
+      return d;
+    };
+  s.deathAt = performance.now() - 200;
+  s.deadCamera(1 / 60);
+  assert(toward().x < 0.5, 'first the camera looks at the blast');
+  s.deathAt = performance.now() - 2000;
+  for (let i = 0; i < 400; i++) s.deadCamera(1 / 30);
+  const look = new THREE.Vector3(killer.x, killer.y, killer.z).sub(cam.position).normalize();
+  assert(toward().dot(look) > 0.999, 'then it looks at the killer');
+  assert(cam.position.distanceTo(new THREE.Vector3(killer.x, killer.y, killer.z)) < 200, 'from close by');
+  killer.dead = true;
+  for (let i = 0; i < 400; i++) s.deadCamera(1 / 30);
+  assert(cam.position.distanceTo(s.deathPos) < 600, 'the killer gone, back to the wreck');
+  const d = toward(),
+    at = s.deathPos.clone().sub(cam.position).normalize();
+  assert(d.dot(at) > 0.999);
+  killer.dead = false;
+  s.crashed = killer;
+  for (let i = 0; i < 100; i++) s.deadCamera(1 / 30);
+  assert(toward().dot(s.deathPos.clone().sub(cam.position).normalize()) > 0.999, 'no kill cam on a collision');
+}
+
 console.log('test-shooter-spaceports: ok');
