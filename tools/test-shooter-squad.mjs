@@ -246,7 +246,7 @@ sh.aim = { x: 30, y: -880, z: 0 };
 assert.equal(sh.orders.aimedPost(), C, 'the aim point inside a ring picks that post');
 sh.yaw = 0;
 sh.aim = { x: 520, y: 0, z: 0 };
-assert.equal(sh.orders.key({ code: 'KeyH' }), true, 'the post key is taken');
+assert.equal(sh.orders.key({ code: 'KeyY' }), true, 'the post key is taken');
 assert.equal(S.role, 'attack', 'an enemy post is to be taken');
 assert.equal(S.post, B);
 assert.match(said(), /take post A/);
@@ -256,7 +256,7 @@ assert.equal(helper.post, D, 'and a pinned squad fills the one team the director
 sh.yaw = -Math.PI / 2;
 me2.x = 0;
 sh.aim = { x: 0, y: -400, z: 0 };
-sh.orders.key({ code: 'KeyH' });
+sh.orders.key({ code: 'KeyY' });
 assert.equal(S.role, 'defend', 'an own post is to be guarded');
 assert.equal(S.post, C);
 sh.orders.key({ code: 'KeyN' });
@@ -270,7 +270,7 @@ assert.notEqual(S.role, '', 'the director gives a released squad a task again');
 sh.yaw = 0;
 me2.x = 0;
 sh.aim = { x: 950, y: 0, z: 0 };
-sh.orders.key({ code: 'KeyH' });
+sh.orders.key({ code: 'KeyY' });
 assert.equal(S.pin.kind, 'attack');
 B.side = 1;
 B.taker = -1;
@@ -438,7 +438,7 @@ assert.deepEqual(
   { to: 0, m: { k: 'sh-sq', o: 'follow', p: -1, h: 0, x: 0, y: 0 } },
   'a client sends its follow order to the host'
 );
-client.orders.key({ code: 'KeyH' });
+client.orders.key({ code: 'KeyY' });
 assert.deepEqual(out.pop().m, { k: 'sh-sq', o: 'point', p: 0, h: 0, x: 0, y: 0 }, 'and the post it aims at by its index');
 const mates = [unit(10, 0, 1), unit(20, 0, 1)];
 mates.forEach((u, i) => byId.set(i + 1, u));

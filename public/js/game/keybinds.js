@@ -67,12 +67,14 @@ export const ACTIONS = [
   { id: 'SHOOTER_OVERLORD', page: 5, extra: { col: 0, row: 15 }, label: 'Battlefront: Tactical View', keys: ['KeyL'] },
   { id: 'SHOOTER_RELOAD', page: 5, extra: { col: 1, row: 15 }, label: 'Battlefront: Reload', keys: ['KeyR'] },
   { id: 'SHOOTER_CONTROLS', page: 5, extra: { col: 1, row: 16 }, label: 'Battlefront: Show Controls', keys: ['KeyI'] },
-  // J: X is a squad order, and X, Z, H and N are RTS keys the shooter takes while a soldier is on the field
-  { id: 'SHOOTER_SHOULDER', page: 5, extra: { col: 0, row: 18 }, label: 'Battlefront: Swap Shoulder', keys: ['KeyJ'] },
-  // Battlefront squad orders to the fireteam the player leads
+  // J: X is a squad order, and X, Z, Y and N are RTS keys the shooter takes while a soldier is on the field. Row 21:
+  // upstream's fast scroll has col 0, row 18
+  { id: 'SHOOTER_SHOULDER', page: 5, extra: { col: 0, row: 21 }, label: 'Battlefront: Swap Shoulder', keys: ['KeyJ'] },
+  // Battlefront squad orders to the fireteam the player leads. Y for the post: H hides the HUD, which upstream's
+  // Battlefront reads before the squad orders
   { id: 'SHOOTER_SQUAD_FOLLOW', page: 5, extra: { col: 1, row: 18 }, label: 'Battlefront: Squad Follow', keys: ['KeyZ'] },
   { id: 'SHOOTER_SQUAD_HOLD', page: 5, extra: { col: 0, row: 19 }, label: 'Battlefront: Squad Hold', keys: ['KeyX'] },
-  { id: 'SHOOTER_SQUAD_POST', page: 5, extra: { col: 1, row: 19 }, label: 'Battlefront: Squad To Post', keys: ['KeyH'] },
+  { id: 'SHOOTER_SQUAD_POST', page: 5, extra: { col: 1, row: 19 }, label: 'Battlefront: Squad To Post', keys: ['KeyY'] },
   { id: 'SHOOTER_SQUAD_FREE', page: 5, extra: { col: 0, row: 20 }, label: 'Battlefront: Squad Release', keys: ['KeyN'] },
   // Battlefront: call the side's orbital bombardment or bombing run at the crosshair (orbit rules)
   { id: 'SHOOTER_STRIKE', page: 5, extra: { col: 1, row: 20 }, label: 'Battlefront: Orbital Strike', keys: ['KeyU'] },

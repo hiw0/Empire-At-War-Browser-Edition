@@ -7,4 +7,4 @@
 
 Each design was judged from competing drafts and checked against the code at the time of writing. Line numbers drift, so find code by function name.
 
-Key bindings taken on the Battlefront controls page (page 5): shoulder swap J (col 0, row 18), squad orders Z/X/H/N (rows 18-20), space target lock K (col 0, row 21; T is the land detonator). Reserved for step 3's orbital strike: U (col 1, row 20).
+Key bindings taken on the Battlefront controls page (page 5): squad orders Z/X/Y/N (col 1 row 18 to col 0 row 20; Y because upstream's Battlefront reads H, hide the HUD, first), orbital strike U (col 1, row 20), shoulder swap J (col 0, row 21; upstream's fast scroll has col 0, row 18). The space target lock K went with our space mode.
