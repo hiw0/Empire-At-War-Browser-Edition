@@ -1,6 +1,6 @@
 // Battlefront save round trips (bug 6): a battle saved mid-fight loads back as a Battlefront battle, with its tickets,
 // the played soldier (on foot, driving, dead, or still in a landed dropship's bay), vehicle crews, the conquest
-// record and the sky fleet. The save and the load go through landgame's own landSnapshot, landRestore, thingRef and
+// record and the waves sent. The save and the load go through landgame's own landSnapshot, landRestore, thingRef and
 // savedThing, on a world that stands in for the real one (its spawn makes a plain squad and counts the calls).
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -195,17 +195,7 @@ const makeShooter = (w, setup = {}) => {
     introAt: 0,
     introUntil: 0,
     conquest: setup.campaign ? { ready: false, pools: new Map(), byUnit: new WeakMap(), crewed: new WeakSet() } : null,
-    waves: { room: null, inRoom: () => false, endRoom: () => {}, on: () => false, sent: [] },
-    sky: {
-      planned: false,
-      ships: [],
-      spare: [],
-      on: () => true,
-      prepare() {},
-      add(r) {
-        this.ships.push({ side: r[0], type: db.type(r[1]), list: [], x: r[2], y: r[3], z: r[4], heading: r[5] });
-      }
-    }
+    waves: { room: null, inRoom: () => false, endRoom: () => {}, on: () => false, sent: [] }
   });
   return sh;
 };
@@ -232,9 +222,10 @@ const gameOf = (w, sh) =>
     factions: ['EMPIRE', 'REBEL'],
     say: () => {}
   });
-// (map: what the map itself makes again on a load, before the save goes back on)
-const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
+// (map: what the map itself makes again on a load, before the save goes back on; old: turns the save into an older one)
+const roundTrip = async (shA, wA, setup = {}, map = () => {}, old = () => {}) => {
   const snap = json(gameOf(wA, shA).landSnapshot('', { version: 1, build: 'test' }));
+  old(snap);
   const wB = makeWorld(),
     shB = makeShooter(wB, setup),
     gB = gameOf(wB, shB);
@@ -247,7 +238,7 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
   return { shB, wB, squads: made.squads, made, saved: snap.battle.shooter, snap, spawned };
 };
 
-// A skirmish: tickets, the soldier on foot, a crewed enemy tank, the scores, the sky fleet.
+// A skirmish: tickets, the soldier on foot, a crewed enemy tank, the scores; an older save's sky fleet is left unread.
 {
   const w = makeWorld(),
     sh = makeShooter(w);
@@ -288,15 +279,15 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
   );
   // the rebels have sent a wave already: under an enemy orbit raiders drop only their first (orbit rules)
   sh.waves.sent[1] = 3;
-  sh.sky.planned = true;
-  sh.sky.ships.push(
-    { side: 0, type: T('Star_Destroyer'), list: [], x: -1600, y: 400, z: 2600, heading: 1.57 },
-    { side: 1, type: null, list: [T('Calamari_Cruiser')], x: 3200, y: 400, z: 2600, heading: -1.57 }
-  );
-  // a hull the lowest detail level keeps off screen (orbit rules) is saved too
-  sh.sky.spare.push([0, 'Victory_Destroyer', -1600, 2400, 2600, 1.57]);
 
-  const { shB, wB, squads, saved, snap, made, spawned } = await roundTrip(sh, w);
+  // the retired SkyFleet saved its capital ships under sky: no longer written, and a save that has it still loads
+  const { shB, wB, squads, saved, snap, made, spawned } = await roundTrip(sh, w, {}, undefined, snap => {
+    assert.equal(snap.battle.shooter.sky, undefined, 'no sky field is saved');
+    snap.battle.shooter.sky = [
+      [0, 'Star_Destroyer', -1600, 400, 2600, 1.57],
+      [1, 'Calamari_Cruiser', 3200, 400, 2600, -1.57]
+    ];
+  });
   assert.equal(saved.v, 1);
   assert.equal(snap.setup.shooter, true, 'the save says it is a Battlefront battle');
   assert.equal(snap.battle.shooter, saved, 'with the mode under the battle, where shooterWanted looks');
@@ -351,16 +342,7 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
   assert.equal(shB.ledger.size, 41, 'which keeps only the best 40 bots');
   assert.equal(shB.ledger.get(squads[4].members[0])?.kills, 12, 'and a bot his');
   assert.equal(shB.names.get(squads[0].members[0]), sh.names.get(bot), 'bots keep their names');
-  assert.deepEqual(
-    shB.sky.ships.map(S => [S.side, S.type?.name, S.x, S.z]),
-    [
-      [0, 'Star_Destroyer', -1600, 2600],
-      [1, 'Calamari_Cruiser', 3200, 2600],
-      [0, 'Victory_Destroyer', -1600, 2600]
-    ],
-    'the capital ships hang where they were, the one a low detail level kept off screen too'
-  );
-  assert.equal(shB.sky.planned, true, 'and are not placed again');
+  assert.equal(shB.sky, undefined, 'the old sky field makes no fleet');
   assert.equal(shB.savedCap, sh.fieldCap(), 'the field cap is the one the battle had');
   globalThis.shooterCap = 120;
   assert.equal(shB.fieldCap(), saved.cap, 'whatever the option says now');
@@ -645,6 +627,6 @@ const roundTrip = async (shA, wA, setup = {}, map = () => {}) => {
 }
 
 console.log(
-  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, the led squad and its order, spawn protection, sky fleet, waves sent (orbit rules), field cap, dropships in the air, the orbit record of a Combined battle, load and save gating'
+  'PASS: shooter save - through landSnapshot / landRestore: tickets, history, scores, the table, the played soldier on foot / driving / dead / in a dropship bay / in a bunker, his reload, a landing hero, crews, conquest lives, the led squad and its order, spawn protection, an older save’s sky field, waves sent (orbit rules), field cap, dropships in the air, the orbit record of a Combined battle, load and save gating'
 );
 process.exit(0);

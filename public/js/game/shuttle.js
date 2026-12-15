@@ -480,10 +480,8 @@ export class ShuttleWaves {
       comp = this.craftCompany(F),
       byUnit = new Map();
     let exits = 0;
-    // the craft first flies down from its side's capital ship: that time is part of the hold, so nobody lands early
-    F.descent = (comp && sh.sky?.descentFor(F)) || 0;
     const opts = {
-      hold: hold + F.descent,
+      hold,
       interval: WAVE.unload,
       ramp: WAVE.ramp + WAVE.walk,
       cargo: async t => {
@@ -555,7 +553,7 @@ export class ShuttleWaves {
       F.t = t;
       t.shuttleKey = F.key;
     });
-    if (N && N.peers?.size) N.events.push(['shut', F.key, side, comp, Math.round(F.o.x * 10) / 10, Math.round(F.o.y * 10) / 10, Math.round(F.face * 100) / 100, Math.round((hold + F.descent) * 10) / 10, Math.round((F.H || 12) * 100) / 100, F.descent]);
+    if (N && N.peers?.size) N.events.push(['shut', F.key, side, comp, Math.round(F.o.x * 10) / 10, Math.round(F.o.y * 10) / 10, Math.round(F.face * 100) / 100, Math.round(hold * 10) / 10, Math.round((F.H || 12) * 100) / 100]);
   }
 
   craftCompany(F) {
@@ -739,12 +737,6 @@ export class ShuttleWaves {
   landedOffset(craft) {
     const clip = craft.anim?.anim || craft.landClip;
     if (!clip) return 13;
-    // measured against the ground where the craft will land, not where it flies down from its ship
-    if (this.sh.sky && craft.sky) return this.sh.sky.atRest(craft, () => this.restOffset(craft, clip));
-    return this.restOffset(craft, clip);
-  }
-
-  restOffset(craft, clip) {
     const S = new AnimState(craft.inst, clip, {});
     S.seek(0.9999);
     S.pose();
@@ -896,10 +888,12 @@ export class ShuttleWaves {
   }
 
   netLaunch(R) {
-    // the flight down from the capital ship is the descent, not the wait before launch
-    const c = R.F ? R.F.t : R.V,
-      fly = c && c.sky ? (R.F ? R.F.descent : c.descent) || 0 : 0;
-    return c && c.stage === 'land' && c.hold > fly ? Math.ceil(c.hold - fly) : 0;
+    if (R.F) {
+      const t = R.F.t;
+      return t && t.stage === 'land' && t.hold > 0 ? Math.ceil(t.hold) : 0;
+    }
+    const V = R.V;
+    return V && V.hold > 0 ? Math.ceil(V.hold) : 0;
   }
 
   seatType(type) {
@@ -991,7 +985,7 @@ export class ShuttleWaves {
       V = this.pending(key);
     if (V.ready || V.loading) return;
     this.sent[side] ||= 1;
-    Object.assign(V, { side, x, y, heading: face, hold: +hold || 0, stage: 'land', loading: true, ground: 0, H: +ev[8] || 12, descent: +ev[9] || 0 });
+    Object.assign(V, { side, x, y, heading: face, hold: +hold || 0, stage: 'land', loading: true, ground: 0, H: +ev[8] || 12 });
     const L = await w.landingCraft(comp);
     if (!L || V.gone) {
       this.visuals.delete(key);
@@ -1025,7 +1019,7 @@ export class ShuttleWaves {
         V.stage = 'leave';
         V.anim = V.off ? new AnimState(V.inst, V.off, {}) : null;
       } else if (V.stage === 'leave' && !running) {
-        if (!this.sh.sky?.goHome(V)) this.sh.world.scene.remove(V.holder);
+        this.sh.world.scene.remove(V.holder);
         V.gone = true;
         this.visuals.delete(key);
         if (this.room && this.room.key === key) this.endRoom();

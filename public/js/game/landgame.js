@@ -3461,8 +3461,6 @@ export class LandGame {
     }
     this.tacticalCinematics?.update(dt);
     this.tacticalCinematics?.paint();
-    // Battlefront's capital ships are drawn about the camera this frame renders with, cinematic ones included
-    this.shooter?.sky?.after(real, cam);
     this.drawMarks();
     planetClock.value += dt;
     if (dt > 0 && (this.trailTimer = (this.trailTimer || 0) - real) <= 0) {

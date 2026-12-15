@@ -18,13 +18,11 @@ globalThis.fetch = async input => {
 };
 globalThis.window ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
-const THREE = await import('three');
 const { db, loadGameData } = await import('../public/js/gamedata.js');
 await loadGameData();
 const { gfx } = await import('../public/js/gfx.js');
-const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip, tierOf } = await import('../public/js/game/orbitstate.js');
+const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip } = await import('../public/js/game/orbitstate.js');
 const { OrbitFront } = await import('../public/js/game/orbitfront.js');
-const { SkyFleet, SKY } = await import('../public/js/game/skyfleet.js');
 const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
 
 // A galactic land battle's campaign block, the way landBattleSetup builds it: snapshot fleet tuples
@@ -155,7 +153,8 @@ assert.equal(orbitOf({ mode: 'land', campaign: { planet: 3 } }), null, 'no galax
   assert(ORBIT.hold.sky === 3 && ORBIT.lost.sky === 0 && ORBIT.home.sky === 0);
 }
 
-// The sky over a galactic battle: a stub world as in test-shooter-skyfleet.mjs, the shooter's orbit front on it.
+// The sky over a galactic battle: which hulls a side's orbit gives it (OrbitFront.ships and skyCount), on a stub
+// shooter with the orbit front. The retired SkyFleet drew them; upstream's air battle takes them after the merge.
 const winCb = campaign({
   fleets: [
     {
@@ -174,14 +173,12 @@ const winCb = campaign({
   ]
 });
 const stub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], cfg = {}, client = false }) => {
-  const scene = new THREE.Scene();
   const sh = {
     world: {
       time: 1,
       n: 150,
       points: [],
       terrain: null,
-      scene,
       ally: (a, b) => a === b || teams[a] === teams[b],
       teamColorFor: () => null
     },
@@ -194,75 +191,39 @@ const stub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], cfg = {},
     hq: () => null
   };
   sh.orbit = new OrbitFront(sh);
-  sh.sky = new SkyFleet(sh);
   return sh;
 };
-// The sky before orbit rules, pinned: the layout the pre-orbit plan() gave this stub world (side, ship, x, y, z, heading).
-const plainRecs = [
-  [0, 'Star_Destroyer', -1300, 1500, 2400, 4.71],
-  [1, 'Calamari_Cruiser', 4300, 1500, 2400, 1.57]
-];
+const names = list => list && list.map(t => t.name);
 {
-  // no record: exactly today's sky
+  // no record: the sky is left to its own choice
   const sh = stub({ setup: { mode: 'land' } });
   assert.equal(sh.orbit.rec, null);
   assert.equal(sh.orbit.ships(0), undefined);
   assert.equal(sh.orbit.skyCount(0), undefined);
   assert.equal(sh.orbit.line(0), '');
-  sh.sky.plan();
-  assert.deepEqual(sh.sky.rec(), plainRecs, 'a plain Battlefront skirmish shows the same sky as before');
-  sh.sky.dispose();
-  // two allies on one home: the second ship 0.9 capital lengths along the edge, as before
   const a = stub({ setup: { mode: 'land' }, teams: [0, 1, 0], factions: ['EMPIRE', 'REBEL', 'EMPIRE'] });
-  a.sky.plan();
-  assert.deepEqual(a.sky.rec(), [...plainRecs, [2, 'Star_Destroyer', -1300, -300, 2400, 4.71]], "the allies' old spacing");
-  a.sky.dispose();
+  assert.equal(a.orbit.ships(2), undefined, 'nor for an ally');
 }
 {
   // the setting off: no record either
   const sh = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { orbit: false } });
   assert.equal(sh.orbit.rec, null, "'Orbit rules' off");
-  sh.sky.plan();
-  assert.deepEqual(
-    sh.sky.rec().map(r => [r[0], r[1]]),
-    [
-      [0, 'Star_Destroyer'],
-      [1, 'Calamari_Cruiser']
-    ],
-    'the old sky: one ship a side'
-  );
-  sh.sky.dispose();
+  assert.equal(sh.orbit.ships(0), undefined);
+  assert.equal(sh.orbit.skyCount(1), undefined);
 }
-let hostRec;
 {
   // invading after winning orbit: up to three of the real hull types, the defender's sky empty
   const sh = stub({ setup: { mode: 'land', campaign: winCb } });
   assert.equal(sh.orbit.role(0), 'hold');
   assert.equal(sh.orbit.role(1), 'home');
   assert.deepEqual(
-    sh.orbit.ships(0).map(t => t.name),
+    names(sh.orbit.ships(0)),
     ['Star_Destroyer', 'Victory_Destroyer', 'Acclamator_Assault_Ship', 'Tartan_Patrol_Cruiser'],
     'the survivor types, best first: capital ships, then the more numerous frigate'
   );
   assert.deepEqual(sh.orbit.ships(1), [], 'the defender has no hull overhead');
   assert.equal(sh.orbit.skyCount(0), 3);
-  sh.sky.plan();
-  hostRec = sh.sky.rec();
-  assert(
-    hostRec.every(r => r[0] === 0),
-    'the denied side has no ship in the sky'
-  );
-  assert.deepEqual(
-    hostRec.map(r => r[1]),
-    ['Star_Destroyer', 'Victory_Destroyer', 'Acclamator_Assault_Ship'],
-    'the holder shows three distinct, named hulls'
-  );
-  const spots = hostRec.map(r => `${r[2]},${r[3]}`);
-  assert.equal(new Set(spots).size, 3, 'each at its own spot along the edge');
-  assert(
-    hostRec.every(r => r[2] < 300 - 1000),
-    'all past the holder home'
-  );
+  assert.equal(sh.orbit.skyCount(1), 0, 'the denied side shows no ship in the sky');
   assert.equal(
     sh.orbit.line(0),
     'ORBIT HELD: Imperial Star Destroyer, 2x Victory Cruiser, Acclamator-class Cruiser, ' +
@@ -274,45 +235,26 @@ let hostRec;
     sh.orbit.line(1).startsWith('ENEMY IN ORBIT: Imperial Star Destroyer'),
     'the defender sees whose fleet looms: ' + sh.orbit.line(1)
   );
-  sh.sky.dispose();
 
-  // the lowest detail level: this machine shows one hull, but the host still hands its clients the whole fleet
+  // the lowest detail level: the count is the host's whole fleet, whatever this machine shows
   const was = gfx.level;
   gfx.level = 0;
   const lo = stub({ setup: { mode: 'land', campaign: winCb } });
   assert.equal(lo.orbit.skyCount(0), 3, 'the layout does not depend on the detail level');
-  lo.sky.plan();
-  assert.deepEqual(
-    lo.sky.ships.map(S => S.list[0].name),
-    ['Star_Destroyer'],
-    'one hull shown on the lowest detail level'
-  );
-  assert.deepEqual(lo.sky.rec(), hostRec, 'the whole layout for clients');
-  const loc = stub({ setup: { mode: 'land', campaign: winCb }, client: true });
-  loc.sky.netFleet(hostRec, loc.orbit.rec);
-  assert.equal(loc.sky.ships.length, 1, 'a client on the lowest detail level shows one hull of the host fleet');
+  assert.equal(lo.orbit.few(), true);
   gfx.level = was;
-  lo.sky.dispose();
-  loc.sky.dispose();
 
   // the human defends (teams follow the players, not the side index)
   const d = stub({ setup: { mode: 'land', campaign: winCb }, teams: [1, 0], factions: ['REBEL', 'EMPIRE'] });
   assert.equal(d.orbit.role(0), 'home');
   assert.equal(d.orbit.role(1), 'hold');
-  d.sky.plan();
-  assert(d.sky.rec().length === 3 && d.sky.rec().every(r => r[0] === 1), "the attacker's hulls, over its own edge");
-  d.sky.dispose();
+  assert.deepEqual(d.orbit.ships(0), []);
+  assert.equal(d.orbit.ships(1).length, 4, "the attacker's hulls");
 
   // allies on the holding team: the first side shows the hulls, the other uses them
   const a = stub({ setup: { mode: 'land', campaign: winCb }, teams: [0, 1, 0], factions: ['EMPIRE', 'REBEL', 'EMPIRE'] });
-  a.sky.plan();
-  assert.deepEqual(
-    a.sky.ships.map(S => S.side),
-    [0, 0, 0],
-    'no second fleet for the ally'
-  );
-  assert.equal(a.sky.shipOf(2)?.side, 0, "the ally's dropships leave the first side's ship");
-  a.sky.dispose();
+  assert.equal(a.orbit.ships(0).length, 4);
+  assert.deepEqual(a.orbit.ships(2), [], 'no second fleet for the ally');
 }
 {
   // only a frigate survived: a frigate it is, not the faction's usual capital ship
@@ -322,17 +264,11 @@ let hostRec;
       campaign: campaign({ fleets: [{ owner: 'Empire', planet: 3, leg: null, units: [tuple('Victory_Destroyer')] }] })
     }
   });
-  sh.sky.plan();
-  assert.deepEqual(
-    sh.sky.rec().map(r => [r[0], r[1]]),
-    [[0, 'Victory_Destroyer']],
-    'one frigate over the holder, nothing over the defender'
-  );
-  sh.sky.dispose();
+  assert.deepEqual(names(sh.orbit.ships(0)), ['Victory_Destroyer'], 'one frigate over the holder');
+  assert.deepEqual(sh.orbit.ships(1), [], 'nothing over the defender');
 }
 {
-  // hulls side by side along the edge never overlap: two Rebel capital ships and a frigate, each shown at its class's
-  // length with its long axis along the edge
+  // two Rebel capital ships and a frigate: the capital ships first
   const sh = stub({
     setup: {
       mode: 'land',
@@ -344,41 +280,17 @@ let hostRec;
     },
     factions: ['REBEL', 'EMPIRE']
   });
-  sh.sky.plan();
-  const recs = sh.sky.rec(),
-    len = r => SKY.len[Math.max(0, tierOf(db.type(r[1])))];
-  assert.deepEqual(
-    recs.map(r => r[1]),
-    ['Calamari_Cruiser', 'Home_One', 'Nebulon_B_Frigate'],
-    'two capital ships, then the frigate'
-  );
-  const along = recs.map(r => r[3]).sort((a, b) => a - b),
-    byPos = [...recs].sort((a, b) => a[3] - b[3]);
-  assert(
-    recs.every(r => r[2] === recs[0][2]),
-    'all on one line along the edge'
-  );
-  for (let i = 1; i < byPos.length; i++)
-    assert(
-      along[i] - along[i - 1] >= (len(byPos[i]) + len(byPos[i - 1])) / 2,
-      `neighbours ${byPos[i - 1][1]} and ${byPos[i][1]} are at least half their shown lengths apart: ${along}`
-    );
-  sh.sky.dispose();
+  assert.deepEqual(names(sh.orbit.ships(0)), ['Calamari_Cruiser', 'Home_One', 'Nebulon_B_Frigate'], 'two capital ships, then the frigate');
 }
 {
   // a raid: the defender's station hangs over its edge, the raiders have none
   const sh = stub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'] });
-  sh.sky.plan();
-  assert.deepEqual(
-    sh.sky.rec().map(r => [r[0], r[1]]),
-    [[1, 'Empire_Star_Base_3']],
-    "the raid shows the defender's station"
-  );
+  assert.deepEqual(sh.orbit.ships(0), []);
+  assert.deepEqual(names(sh.orbit.ships(1)), ['Empire_Star_Base_3'], "the raid shows the defender's station");
   assert.equal(sh.orbit.line(0), 'ORBIT LOST: enemy Space Station Level 3 overhead');
-  sh.sky.dispose();
 }
 {
-  // an open orbit keeps today's sky
+  // an open orbit keeps the sky's own choice
   const sh = stub({
     setup: {
       mode: 'land',
@@ -386,38 +298,28 @@ let hostRec;
     }
   });
   assert.equal(sh.orbit.role(0), 'open');
-  sh.sky.plan();
-  assert.deepEqual(sh.sky.rec(), plainRecs, 'nobody has warships: the old sky');
+  assert.equal(sh.orbit.ships(0), undefined, 'nobody has warships: no orbit fleet');
   assert.equal(sh.orbit.line(0), 'ORBIT CLEAR: no warships overhead');
-  sh.sky.dispose();
 }
 {
-  // a client: the host's 'sky' event gives it the same hulls at the same spots
+  // a client: the host's record (sh-all) gives it the same orbit
   const csh = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { shuttle: false }, client: true });
   assert.equal(csh.orbit.line(0), '', "a client shows no orbit line before the host's word");
-  const hostOrb = stub({ setup: { mode: 'land', campaign: winCb } }).orbit.rec;
-  csh.sky.netFleet(hostRec, JSON.parse(JSON.stringify(hostOrb)));
-  assert.deepEqual(
-    csh.sky.ships.map(S => [S.side, S.list[0].name, S.x, S.y, S.z, S.heading]),
-    hostRec,
-    "the client shows the host's hulls"
-  );
-  assert.deepEqual(csh.sky.rec(), hostRec, 'and would hand the same layout on');
-  assert(csh.orbit.line(0).startsWith('ORBIT HELD'), "and the host's orbit line");
-  csh.sky.dispose();
+  assert.equal(csh.orbit.ships(0), undefined, 'nor its hulls');
+  const host = stub({ setup: { mode: 'land', campaign: winCb } }),
+    hostOrb = host.orbit.rec;
+  csh.orbit.netRec(JSON.parse(JSON.stringify(host.orbit.netOut())));
+  assert(csh.orbit.line(0).startsWith('ORBIT HELD'), "the host's orbit line");
+  assert.deepEqual(names(csh.orbit.ships(0)), names(host.orbit.ships(0)), "and the host's hulls");
 
   // the host decides: a client with its own 'Orbit rules' off still follows a host that has them on, and the reverse
   const off = stub({ setup: { mode: 'land', campaign: winCb }, cfg: { orbit: false }, client: true });
-  off.sky.netFleet(null, hostOrb);
+  off.orbit.netRec(hostOrb);
   assert.equal(off.orbit.role(1), 'home', "the host's record, whatever the client's setting");
   const on = stub({ setup: { mode: 'land', campaign: winCb }, client: true });
-  on.sky.netFleet(null, null);
+  on.orbit.netRec(null);
   assert.equal(on.orbit.role(1), null, 'the host has no record: neither has the client');
   assert.equal(on.orbit.line(1), '');
-  on.sky.netFleet(null, undefined);
-  assert.equal(on.orbit.role(1), null, 'a layout without the record keeps what the client has');
-  off.sky.dispose();
-  on.sky.dispose();
 }
 
 // Air superiority: wave pace by orbit role, drops or on foot. A stub shooter as in test-shooter-shuttle.mjs, with the
@@ -607,10 +509,10 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
   const C = waveStub({ setup: { mode: 'land', orbit: raidRec }, factions: ['REBEL', 'EMPIRE'], client: true });
   C.sh.orbit.netRec(raidRec);
   assert.equal(C.sh.orbit.onFoot(0), false, 'before any dropship, the first wave will drop');
-  await C.W.visual(['shut', 7, 0, 'Rebel_Infantry_Squad', 10, 10, 0, 1, 12, 0]);
+  await C.W.visual(['shut', 7, 0, 'Rebel_Infantry_Squad', 10, 10, 0, 1, 12]);
   assert.equal(C.sh.orbit.onFoot(0), true, 'after it, on foot');
   assert.equal(C.sh.orbit.waitText(0, 9), 'Reinforcements arrive on foot in 9 s');
-  // a client joining after the first raid drop was shown no dropship: the host's record tells it (sh-all, sky event)
+  // a client joining after the first raid drop was shown no dropship: the host's record tells it (sh-all)
   const out = S.sh.orbit.netOut();
   assert.deepEqual(out.wv, { on: true, sent: [1] }, "the host's word: shuttles on, the raiders have sent a wave");
   assert.equal(out.teams, raidRec.teams, 'the record itself as before');
@@ -675,7 +577,6 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
   assert.equal(sh.orbit.pace(1), 'reinforcements on foot every 15 s');
   sh.waves.on = () => false;
   assert.equal(sh.orbit.pace(0), '', 'shuttles off: deploys are immediate');
-  sh.sky.dispose();
 }
 
 // The deploy panel line: painted under the faction line, in the holder's colour, only when there is a record.
@@ -703,8 +604,6 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
   const plain = stub({ setup: { mode: 'land' } });
   plain.orbit.paint(sub, 0);
   assert.equal(after.length, 1, 'no record, no line');
-  sh.sky.dispose();
-  plain.sky.dispose();
 }
 
 // Orbital strikes for the player. A land world from the LandWorld prototype as in test-land-bombard.mjs, a shooter
@@ -1457,9 +1356,15 @@ const spaceEnd = list => {
   // the saves keep what the second half needs: the space battle its land map, the ground battle its record
   assert.match(src('game/savegame.js'), /\n      \.\.\.\(setup\.combined \? \{ combined: \{ land: setup\.combined\.land \} \} : \{\}\),\n/);
   assert.match(src('game/landgame.js'), /\n        \.\.\.\(s\.orbit \? \{ orbit: s\.orbit \} : \{\}\),\n/);
+  // a client takes the host's record from sh-all on its own, now that no SkyFleet carries it
+  assert.match(src('game/shooternet.js'), /\n    if \(m\.orb !== undefined\) this\.game\.shooter\?\.orbit\?\.netRec\(m\.orb\);\n/);
+  assert.match(src('game/shooternet.js'), /p: this\.pointsRec\(\), orb: this\.game\.shooter\?\.orbit\?\.netOut\(\) \?\? null \}/);
+  // and nothing of the retired SkyFleet is left to fight upstream's sky (Shooter.sky, cfg.sky and the 'sky' event)
+  for (const f of ['game/shooter.js', 'game/shuttle.js', 'game/shooternet.js', 'game/shootersave.js', 'game/landgame.js'])
+    assert.doesNotMatch(src(f), /SkyFleet|skyfleet\.js|sky\??\.(plan|settle|drive|after|descentFor|atRest|goHome|netFleet|rec|prepare)\(/, f);
 }
 
 console.log(
-  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, sky of real survivors (up to 3, defender empty, frigate, raid station, allies, low detail per machine), unchanged sky without a record (pinned), hulls spaced by shown length, host decides for clients, client net path, deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire, map pairing and choices, offered when, the ground setup (Battlefront, no instant/net), game-over word and Continue, the Instant Battle row (shown when, paired map picked again, picks dropped when fleets no longer fit, no map fits, part()), upstream hooks and the saves'
+  'PASS: orbit - record from the galaxy snapshot (fleets at the planet, warships only, station, bombard, bombers, fresh), roles, JSON round trip, orbit hulls of real survivors (up to 3, defender empty, frigate, raid station, allies, whole count on low detail), no orbit fleet without a record, host decides for clients (sh-all), deploy line on its own row; wave pace by role (12 s holder, 15 s at home, 22 s raiders), no-drop sides walk in through direct() without a dropship, queued players wait and count down, first raid wave drops, client wait text, walk-ins face the middle at a held post (peer points snapped), late-join clients and shuttles-off hosts told by the record, unchanged 15 s without a record, pace on the deploy line; strikes - gating by orbit (skirmish rule lifted, plain skirmish kept), opening barrage, reserve window with script values (also set during the window), opened before ready, lifted in the tactical view, kept off the land AI and plan scripts with a bombing ticket, calls before ready, sky and off-map aim, peer calls from the wrong side refused and clamped, orb and orc events, harmless client replay from the same scatter start, warnings and rings, mirror-match bombers, rules off, the U key; combined battle - survivors at game over (live hulls, station, bombers in flight), invader wiped out lands under fire, map pairing and choices, offered when, the ground setup (Battlefront, no instant/net), game-over word and Continue, the Instant Battle row (shown when, paired map picked again, picks dropped when fleets no longer fit, no map fits, part()), upstream hooks and the saves'
 );
 process.exit(0);

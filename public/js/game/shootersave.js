@@ -2,7 +2,7 @@ import { db } from '../gamedata.js';
 import { putInside } from './landbase.js';
 
 // Battlefront's own part of a land battle save. The land save already holds every squad, so this keeps only what the
-// mode adds on top: tickets and their history, the conquest record, the played soldier, vehicle crews, the sky fleet
+// mode adds on top: tickets and their history, the conquest record, the played soldier, vehicle crews, the waves sent
 // and the scores. Things the mode works out again within a few seconds are left out: bot fireteams and roles
 // (organize), crew claims (claimCrews), the respawn queues (respawnBots) and dropships still in the air, whose bots
 // simply respawn again and whose player gets the deploy screen. Units are named by the land save's own references
@@ -139,8 +139,6 @@ export function shooterSnapshot(sh, ref) {
     safe: w.units
       .filter(u => !u.dead && u.spawnSafe && u.spawnSafe.until > w.time && ref(u))
       .map(u => [ref(u), r1(u.spawnSafe.until - w.time), u.spawnSafe.was > w.time ? r1(u.spawnSafe.was - w.time) : 0]),
-    // the hulls a low detail level keeps off screen (spare) too, so a load at another level shows the whole fleet
-    sky: sh.sky?.planned ? [...sh.sky.ships.map(S => [S.side, (S.type || S.list[0]).name, S.x, S.y, S.z, S.heading]), ...(sh.sky.spare || [])] : null,
     // which sides have sent a wave already: raiders under an enemy orbit drop only their first (orbitfront.js)
     sent: (sh.waves?.sent || []).map(n => (n > 0 ? 1 : 0))
   };
@@ -312,11 +310,5 @@ export function restoreShooter(sh, s, thing, squads) {
           : null
     };
   }
-
-  const F = sh.sky;
-  if (F && Array.isArray(s.sky) && !F.planned && F.on()) {
-    F.prepare();
-    F.planned = true;
-    for (const r of s.sky) if (Array.isArray(r) && r.length >= 6) F.add(r.map((v, i) => (i === 1 ? String(v) : +v || 0)));
-  }
+  // an older save may hold a sky field, the capital ships of our retired sky fleet: it is left unread
 }

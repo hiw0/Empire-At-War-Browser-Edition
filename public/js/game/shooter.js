@@ -21,7 +21,6 @@ import { pressed, held, keysOf, keyName } from './keybinds.js';
 import { canGarrison, putInside, ungarrison } from './landbase.js';
 import { Overlord } from './overlord.js';
 import { ShuttleWaves } from './shuttle.js';
-import { SkyFleet } from './skyfleet.js';
 import { OrbitFront } from './orbitfront.js';
 import { SpawnFront } from './spawnfront.js';
 import { MatchHud, HUD_CSS } from './shooterhud.js';
@@ -607,11 +606,9 @@ export class Shooter {
     this.ov = new Overlord(this);
     this.waves = new ShuttleWaves(this);
     this.orbit = new OrbitFront(this);
-    this.sky = new SkyFleet(this);
     this.front = new SpawnFront(this);
     this.flow = new MatchHud(this, PAL);
     this.orders = new SquadOrders(this);
-    this.sky.prepare();
     if (game.audio) game.audio.falloff = SOUND_FALLOFF;
     setParticleDepth(true);
     game.ground?.traverse?.(o => {
@@ -3098,7 +3095,6 @@ export class Shooter {
     ]);
     check('Head bob', () => C.bob, v => this.setCfg('bob', v));
     check('Shuttle deploys', () => C.shuttle !== false, v => this.setCfg('shuttle', v));
-    check('Capital ships in the sky', () => C.sky !== false, v => this.setCfg('sky', v));
     check('Orbit rules', () => C.orbit !== false, v => this.setCfg('orbit', v));
     const level = (label, name, key, id) => {
       const wrapEl = document.createElement('div'),
@@ -4300,8 +4296,6 @@ export class Shooter {
     }
     this.takeLandedHero();
     this.expireDummies();
-    this.sky.plan();
-    this.sky.settle();
     this.waves.step();
     this.orbit?.tick();
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
@@ -4349,8 +4343,6 @@ export class Shooter {
       this.warnLow();
     }
     this.waves.stepVisuals(dt);
-    this.sky.plan();
-    this.sky.settle();
     this.orbit?.clientTick(dt);
     if (this.state === 'dead' && !this.game.over && w.time >= this.deadAt + DEATH_CAM && this.panel.style.display === 'none' && !this.waves.riding()) this.respawnView();
     this.refreshDeploy();
@@ -7724,9 +7716,6 @@ export class Shooter {
   }
 
   frame(real, cam) {
-    // crafts flying from the capital ships are moved before the camera (a rider's bay follows one); landgame draws
-    // them and the ships once the frame's camera is final (sky.after)
-    this.sky.drive(real);
     if (this.state === 'command' && this.ov?.on) this.ov.frame(real, cam);
     else {
       if (this.state === 'alive') this.ov?.tickAlive(real);
@@ -9300,7 +9289,6 @@ export class Shooter {
 
   dispose() {
     this.waves?.dispose();
-    this.sky?.dispose();
     this.orbit?.dispose();
     this.orders?.dispose();
     if (this.game.audio) this.game.audio.falloff = 1;

@@ -53,7 +53,7 @@ export class OrbitFront {
     this.strikes.dispose();
   }
 
-  // Host: the record as clients get it (sh-all and the sky event), with the host's word on its waves: whether it has
+  // Host: the record as clients get it (sh-all), with the host's word on its waves: whether it has
   // shuttles on at all, and which sides have already sent a wave (raiders walk in after their first). A client that
   // joins late was shown none of the dropships that tell it so.
   netOut() {
