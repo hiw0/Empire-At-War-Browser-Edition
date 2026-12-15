@@ -839,6 +839,7 @@ export class SkyBattle {
         const L = p.live.splice(k, 1)[0],
           type = p.reserve ? p.reserve.shift() : L.type;
         if (type) this.lost.push({ p, type, g: L.g, at: this.tick + Math.round(this.srand(...SPACE.refill) / SPACE.tick) });
+        if (p.reserve) this.sky.sh.orbit?.skyLost?.(p.S.side, L.type, p, this);
       }
     }
     if (!obj) return;

@@ -1,7 +1,8 @@
 import { db } from '../gamedata.js';
 import { gfx } from '../gfx.js';
-import { orbitOf, roleOf, ORBIT, bigShip } from './orbitstate.js';
+import { orbitOf, roleOf, ORBIT, bigShip, bombardShips } from './orbitstate.js';
 import { OrbitStrikes } from './orbitstrike.js';
+import { enableBombard } from './landbase.js';
 
 // Battlefront: what the orbit above a ground battle means for each side (see orbitstate.js). Every method answers
 // undefined without a record, so its hook keeps the old behaviour: a plain skirmish, or the "Orbit rules" setting off.
@@ -124,6 +125,22 @@ export class OrbitFront {
       P.ships = O.hulls.slice(0, room);
       P.reserve = O.hulls.slice(room);
     });
+  }
+
+  // The sky battle lost one of a side's hulls (skybattle.js died, on every screen at the same tick; p is the side's
+  // plan, battle the SkyBattle). When that was the side's last ship able to bombard (its faction's
+  // Bombardment_Required_Orbital_Ships) up there, coming back or still waiting in orbit, its orbital bombardment goes
+  // with it: once, decided on the host (clients see the charge through orbitstrike's 'orc').
+  skyLost(side, type, p, battle) {
+    const sh = this.sh,
+      w = sh.world,
+      listed = bombardShips(db.faction(sh.game.factions[side])),
+      can = t => !!t && listed.includes(String(t.name).toUpperCase());
+    if (sh.netClient || !can(type) || (this.bombardLost ||= new Set()).has(side)) return;
+    const left = [...(p.live || []).map(l => l.type), ...(battle.lost || []).filter(L => L.p === p).map(L => L.type), ...(p.reserve || [])];
+    if (left.some(can)) return;
+    this.bombardLost.add(side);
+    if (w.orbitals?.[side]?.present) enableBombard(w, side, false);
   }
 
   // How many hulls the host lays out for a side: up to three. Each machine shows only the first on its lowest

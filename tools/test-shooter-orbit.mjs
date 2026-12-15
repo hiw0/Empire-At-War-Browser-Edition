@@ -502,6 +502,35 @@ const skyInfo = () => ({
   assert(orbitSkyPlan(sh, 1).runs && orbitSkyPlan(sh, 1).air === 1, 'both sides fly their fighters and runs');
 }
 
+// The bombard ship: when the holder's last hull able to bombard falls out of the sky battle, its orbital bombardment
+// goes, once, on the host; while another one flies, comes back or waits in orbit, it stays.
+{
+  const fleet = units => campaign({ fleets: [{ owner: 'Empire', planet: 3, leg: null, units: units.map(n => tuple(n)) }] });
+  const sh = stub({ setup: { mode: 'land', campaign: fleet(['Victory_Destroyer', 'Victory_Destroyer', 'Tartan_Patrol_Cruiser']) } });
+  sh.world.orbitals = [{ present: true, readyAt: 0, countdownStart: 0 }];
+  const info = skyInfo();
+  sh.orbit.fillSky(info, 3);
+  assert.deepEqual(info.plan[0].ships, ['Victory_Destroyer', 'Victory_Destroyer']);
+  const B = skyBattle(sh, info);
+  shoot(B, 0, 'Victory_Destroyer');
+  assert.equal(sh.world.orbitals[0].present, true, 'the other one still flies');
+  shoot(B, 0, 'Tartan_Patrol_Cruiser');
+  assert.equal(sh.world.orbitals[0].present, true, 'a corvette lost: nothing to do with it');
+  shoot(B, 0, 'Victory_Destroyer');
+  assert.equal(sh.world.orbitals[0].present, false, 'the last one down: no bombardment');
+  sh.world.orbitals[0].present = true;
+  shoot(B, 0, 'Victory_Destroyer');
+  assert.equal(sh.world.orbitals[0].present, true, 'only once');
+
+  const csh = stub({ setup: { mode: 'land', campaign: fleet(['Victory_Destroyer']) }, client: true });
+  csh.orbit.netRec(JSON.parse(JSON.stringify(stub({ setup: { mode: 'land', campaign: fleet(['Victory_Destroyer']) } }).orbit.netOut())));
+  csh.world.orbitals = [{ present: true }];
+  const C = skyBattle(csh, info);
+  shoot(C, 0, 'Victory_Destroyer');
+  shoot(C, 0, 'Victory_Destroyer');
+  assert.equal(csh.world.orbitals[0].present, true, 'a client leaves it to the host');
+}
+
 // Air superiority: wave pace by orbit role, drops or on foot. A stub shooter as in test-shooter-shuttle.mjs, with the
 // orbit front on it; every shuttle launch is a world.reinforce call, every soldier walking in a spawn at a spawn point.
 const waveStub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], client = false }) => {

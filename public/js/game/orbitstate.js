@@ -34,7 +34,8 @@ export const bigShip = t => !!t && !!t.str('Space_Model_Name') && !t.has('Squadr
 const key = s => String(s || '').toUpperCase();
 // a fleet unit: a snapshot tuple [type, carries, marker, flags], a live record { type }, or a bare name
 const unitName = u => String((Array.isArray(u) ? u[0] : u && typeof u === 'object' ? (u.type?.name ?? u.type) : u) || '');
-const bombardShips = F =>
+// the ship types a faction (db.faction) needs in orbit to call down a bombardment, upper case
+export const bombardShips = F =>
   F
     ? F.list('Bombardment_Required_Orbital_Ships')
         .flatMap(x => x.split(/[\s,]+/))
