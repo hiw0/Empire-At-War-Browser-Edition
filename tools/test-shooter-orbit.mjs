@@ -26,6 +26,8 @@ const { gfx } = await import('../public/js/gfx.js');
 const { orbitOf, orbitFromCampaign, roleOf, ORBIT, bigShip } = await import('../public/js/game/orbitstate.js');
 const { OrbitFront, orbitSkyPlan } = await import('../public/js/game/orbitfront.js');
 const { SkyWar, airForces, skyShipsPerType, noSkyShipsInConquest } = await import('../public/js/game/skywar.js');
+const { SkyBattle } = await import('../public/js/game/skybattle.js');
+const { seedSim } = await import('../public/js/game/simrandom.js');
 const { ShuttleWaves } = await import('../public/js/game/shuttle.js');
 
 // A galactic land battle's campaign block, the way landBattleSetup builds it: snapshot fleet tuples
@@ -396,6 +398,110 @@ globalThis.shooterSkyShips = 3;
 }
 delete globalThis.shooterSkyShips;
 
+// The sky battle (upstream's SkyBattle) flies the orbit's real hulls: fillSky puts them in its info, which every screen
+// runs, and only hulls still waiting in orbit replace a loss (SkyBattle.died). A stand-in for the battle start builds
+// from an info: each side's warships up there, and its reserve.
+const skyBattle = (sh, info) => {
+  const B = { sky: { sh }, lost: [], tick: 0, srand: SkyBattle.prototype.srand };
+  B.plan = info.plan.map((P, i) => {
+    const p = { S: { side: P.side }, player: { id: i }, reserve: P.reserve && P.reserve.map(n => db.type(n)).filter(Boolean) };
+    p.live = P.ships.map((n, g) => ({ e: { player: p.player, isFighter: false }, type: db.type(n), g }));
+    return p;
+  });
+  return B;
+};
+// the side's warship up there of this type (as refill would bring it) shot down
+const shoot = (B, i, name) => {
+  const p = B.plan[i];
+  let L = p.live.find(l => l.type.name === name);
+  if (!L) p.live.push((L = { e: { player: p.player, isFighter: false }, type: db.type(name), g: 0 }));
+  SkyBattle.prototype.died.call(B, L.e);
+};
+const skyInfo = () => ({
+  seed: 7,
+  map: '_MP_SPACE_ATRAVIS_MADNESS.TED',
+  edges: [1, 3],
+  plan: [
+    { side: 0, ships: ['Star_Destroyer', 'Victory_Destroyer'], squads: ['TIE_Fighter_Squadron'] },
+    { side: 1, ships: ['Calamari_Cruiser', 'Nebulon_B_Frigate'], squads: ['X-Wing_Squadron'] }
+  ]
+});
+{
+  // a plain skirmish: the sky battle's own fleets, and a lost warship jumps back in
+  const plain = stub({ setup: { mode: 'land' } });
+  const info = skyInfo(),
+    was = JSON.stringify(info);
+  plain.orbit.fillSky(info, 3);
+  assert.equal(JSON.stringify(info), was, "the sky battle's own fleets");
+  const B = skyBattle(plain, info);
+  shoot(B, 0, 'Star_Destroyer');
+  assert.deepEqual(
+    B.lost.map(L => L.type.name),
+    ['Star_Destroyer'],
+    'the same ship comes back from hyperspace'
+  );
+}
+{
+  // invading after winning orbit: the holder's real hulls as the duels have room for, the rest waiting in orbit;
+  // nothing over the defender, which the battle takes (it no longer needs two fleets)
+  const sh = stub({ setup: { mode: 'land', campaign: winCb } });
+  const info = skyInfo();
+  sh.orbit.fillSky(info, 3);
+  assert.equal(info.orbit, 1, 'every screen is told the fleets are the orbit');
+  assert.deepEqual(info.plan[0].ships, ['Star_Destroyer', 'Victory_Destroyer']);
+  assert.deepEqual(info.plan[0].reserve, ['Victory_Destroyer', 'Acclamator_Assault_Ship', 'Tartan_Patrol_Cruiser']);
+  assert.deepEqual(info.plan[1].ships, [], 'no warship over the defender');
+  assert.deepEqual(info.plan[1].reserve, [], 'and none to come');
+  assert.deepEqual(info.plan[0].squads, ['TIE_Fighter_Squadron'], 'squadrons as the sky battle picks them');
+  const one = skyInfo();
+  sh.orbit.fillSky(one, 1);
+  assert.deepEqual(one.plan[0].ships, ['Star_Destroyer'], 'the setting at 1: one hull at a time');
+
+  // host and client run the same battle: the client takes the host's info (sh-all, 'sky'), whatever its own orbit
+  // says, and both bring the same real hulls back at the same ticks; past the last there is none
+  const csh = stub({ setup: { mode: 'land', campaign: winCb }, client: true, cfg: { orbit: false } });
+  const host = skyBattle(sh, info),
+    client = skyBattle(csh, JSON.parse(JSON.stringify(info)));
+  for (const B of [host, client]) {
+    seedSim(11);
+    for (const n of sh.orbit.rec.teams[0].ships) shoot(B, 0, n);
+  }
+  assert.deepEqual(
+    host.lost.map(L => L.type.name),
+    ['Victory_Destroyer', 'Acclamator_Assault_Ship', 'Tartan_Patrol_Cruiser'],
+    'each loss brings the next real hull, then none'
+  );
+  assert.deepEqual(
+    client.lost.map(L => [L.type.name, L.at]),
+    host.lost.map(L => [L.type.name, L.at])
+  );
+  assert.deepEqual(host.plan[0].reserve, []);
+}
+{
+  // contested: one hull each, the rest of each fleet waiting in orbit
+  const sh = stub({
+    setup: {
+      mode: 'land',
+      campaign: campaign({
+        fleets: [
+          { owner: 'Empire', planet: 3, leg: null, units: [tuple('Star_Destroyer'), tuple('Victory_Destroyer')] },
+          { owner: 'Rebel', planet: 3, leg: null, units: [tuple('Calamari_Cruiser'), tuple('Nebulon_B_Frigate')] }
+        ]
+      })
+    }
+  });
+  const info = skyInfo();
+  sh.orbit.fillSky(info, 3);
+  assert.deepEqual(
+    info.plan.map(P => [P.ships, P.reserve]),
+    [
+      [['Star_Destroyer'], ['Victory_Destroyer']],
+      [['Calamari_Cruiser'], ['Nebulon_B_Frigate']]
+    ]
+  );
+  assert(orbitSkyPlan(sh, 1).runs && orbitSkyPlan(sh, 1).air === 1, 'both sides fly their fighters and runs');
+}
+
 // Air superiority: wave pace by orbit role, drops or on foot. A stub shooter as in test-shooter-shuttle.mjs, with the
 // orbit front on it; every shuttle launch is a world.reinforce call, every soldier walking in a spawn at a spawn point.
 const waveStub = ({ setup, teams = [0, 1], factions = ['EMPIRE', 'REBEL'], client = false }) => {
@@ -689,7 +795,6 @@ const bot = (S, side, done = () => {}) => S.W.add({ side, who: 'bot', unit: S.un
 // stub on it with the orbit front: gating, opening barrage, reserve window, the strike key, peers, clients.
 const { LandWorld } = await import('../public/js/game/land.js');
 const { setupBombard, bombardOf, bombRunOf, canBombard, bombardCharge } = await import('../public/js/game/landbase.js');
-const { seedSim } = await import('../public/js/game/simrandom.js');
 const { ACTIONS, keysOf } = await import('../public/js/game/keybinds.js');
 const { HOLD } = await import('../public/js/game/orbitstrike.js');
 const { Mind } = await import('../public/js/game/landbrain.js');

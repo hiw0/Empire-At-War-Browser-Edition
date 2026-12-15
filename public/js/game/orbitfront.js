@@ -108,6 +108,24 @@ export class OrbitFront {
     return !!this.rec && !(this.sh.netClient && !this.net);
   }
 
+  // The sky battle's fleets (skybattle.js start, on the host or alone) from the orbit instead of the faction's usual
+  // ones: each side flies its real hulls, best first, as many as its role shows, the Tweaks setting allows and the duels
+  // have room for. The rest wait in orbit (reserve) and are the only ships that replace a loss; a side with none flies
+  // none. info.orbit tells every screen so: clients run the host's info, so all fly the same fleets. Nothing without a
+  // record.
+  fillSky(info, perType) {
+    const plans = info.plan.map(P => this.skyPlan(P.side));
+    if (!plans.some(Boolean)) return;
+    info.orbit = 1;
+    info.plan.forEach((P, i) => {
+      const O = plans[i];
+      if (!O) return;
+      const room = Math.max(0, Math.min(O.show, perType, info.edges?.length ?? 4));
+      P.ships = O.hulls.slice(0, room);
+      P.reserve = O.hulls.slice(room);
+    });
+  }
+
   // How many hulls the host lays out for a side: up to three. Each machine shows only the first on its lowest
   // detail level (few), so a host on low detail still hands its clients the whole fleet.
   skyCount(s) {

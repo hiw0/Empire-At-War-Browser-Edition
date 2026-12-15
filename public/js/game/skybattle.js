@@ -357,6 +357,8 @@ export class SkyBattle {
           };
         })
       };
+      // Battlefront orbit rules (orbitfront.js): the real hulls over the planet instead, a side without any flies none
+      sky.sh.orbit?.fillSky?.(info, perType);
     }
     const map = await loadMap(info.map, { teams: 2 });
     if (!map) throw new Error('no space map ' + info.map);
@@ -366,12 +368,15 @@ export class SkyBattle {
     const plan = info.plan.map(P => ({
       S: sides.find(S => S.side === P.side) || { side: P.side },
       ships: P.ships.map(n => db.type(n)).filter(Boolean),
-      squads: P.squads.map(n => db.type(n)).filter(Boolean)
+      squads: P.squads.map(n => db.type(n)).filter(Boolean),
+      // (orbit rules: the side's real hulls still waiting in orbit, the only ones that replace a loss, see died)
+      reserve: P.reserve && P.reserve.map(n => db.type(n)).filter(Boolean)
     }));
-    if (plan.some(p => !p.ships.length)) throw new Error('a side has no warships');
+    // under the orbit rules one side may hold the sky alone
+    if (info.orbit ? plan.every(p => !p.ships.length) : plan.some(p => !p.ships.length)) throw new Error('a side has no warships');
     const names = new Set(),
       types = new Set();
-    for (const p of plan) for (const t of [...p.ships, ...p.squads]) modelsForType(t, null, names, types);
+    for (const p of plan) for (const t of [...p.ships, ...p.squads, ...(p.reserve || [])]) modelsForType(t, null, names, types);
     await preloadModels([...names].filter(Boolean));
     if (this.gone) return;
     const nothing = new Proxy({}, { get: () => () => {} });
@@ -830,8 +835,10 @@ export class SkyBattle {
     if (p && !u.isFighter) {
       const k = (p.live || []).findIndex(l => l.e === u);
       if (k >= 0) {
-        const L = p.live.splice(k, 1)[0];
-        this.lost.push({ p, type: L.type, g: L.g, at: this.tick + Math.round(this.srand(SPACE.refill[0], SPACE.refill[1]) / SPACE.tick) });
+        // (orbit rules: the next real hull waiting in orbit comes instead, none once they are all in)
+        const L = p.live.splice(k, 1)[0],
+          type = p.reserve ? p.reserve.shift() : L.type;
+        if (type) this.lost.push({ p, type, g: L.g, at: this.tick + Math.round(this.srand(...SPACE.refill) / SPACE.tick) });
       }
     }
     if (!obj) return;
