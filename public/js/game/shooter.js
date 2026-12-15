@@ -5290,6 +5290,8 @@ export class Shooter {
   claimCrews() {
     const w = this.world;
     for (const q of this.crewed) {
+      // A hero vehicle waits for the player's crewman, and a failed ride drops its crew record without release().
+      if (this.heroRides?.has(q)) continue;
       const C = q.crew;
       const needGun = C.in && C.guns && !C.gunner && !C.gunClaim && this.gunQ !== q && this.rideQ !== q;
       if (!needGun && (C.in || C.claim)) continue;

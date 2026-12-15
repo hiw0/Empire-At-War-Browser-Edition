@@ -272,6 +272,30 @@ const step = (secs, q) => {
   delete sh.fieldCap;
 }
 
+// A hero vehicle waiting on the player's crewman (rideHero) is not offered to a bot: its ride may fail and drop the
+// crew record without release(), which would leave a claimed soldier frozen there for good.
+{
+  let rb;
+  const hv = tank(60000, 0),
+    hq = hv.squad,
+    near = trooper(60100, 0);
+  hq.crew = undefined;
+  sh.crewed.delete(hq);
+  Object.assign(sh, { classes: () => [], heroRides: new WeakSet(), rideBody: () => new Promise(r => (rb = r)) });
+  const ride = sh.rideHero(hq);
+  assert(sh.crewed.has(hq) && sh.heroRides.has(hq));
+  sh.claimCrews();
+  assert.equal(hq.crew.claim, null, 'a hero ride in flight is not claimed by a nearby soldier');
+  assert.notEqual(near.squad.noAI, true, 'who keeps his AI');
+  // The hero vehicle is destroyed before the crewman appears: the ride ends, and nobody is left frozen.
+  hv.dead = true;
+  rb(null);
+  assert.equal(await ride, false);
+  assert(!sh.crewed.has(hq) && !near.crewClaim && near.squad.noAI !== true, 'no stale claim outlives the failed ride');
+  delete sh.rideBody;
+  delete sh.classes;
+}
+
 // Deploy: one at a time, the player's deploy is not blocked by a crew spawn, and a body
 // that arrives after the player already has one is discarded.
 {
