@@ -760,7 +760,8 @@ export class SpaceShooter {
       // a shot routed to a destroyable hardpoint hurts only the part
       const lost = before - (t.health || 0) - (t.shield || 0) + partLoss(part, partBefore);
       if (lost > 0 && from === me && t !== me) this.landed(t, lost, sh > 0, o);
-      if (lost > 0 && t === me) this.hurt(lost, sh > 0, o);
+      // the live craft: a killing shot that hands the player to a wingman (spaceports.js) does not jolt the new one
+      if (lost > 0 && t === this.me) this.hurt(lost, sh > 0, o);
       return r;
     };
     w.evade = (u, top) => this.evade(u, top);

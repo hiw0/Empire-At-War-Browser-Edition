@@ -272,6 +272,70 @@ const shooter = (o = {}) => {
   }
 }
 
+// 2b. The same through the simulation: the killing shot (or collision) runs through the shooter's damage and kill
+// hooks, and the hit that killed the lead is not felt by the wingman who takes over.
+{
+  const own = Object.prototype.hasOwnProperty.call(world, 'kill');
+  // what sim.js kill does to the squadron, without the rest of the simulation
+  world.kill = u => {
+    u.dead = true;
+    const q = u.squad;
+    if (q) {
+      q.fighters = q.fighters.filter(f => f !== u);
+      if (!q.fighters.length) q.dead = true;
+    }
+  };
+  const still = (s, how) => {
+    assert.equal(s.pain, 0, `${how}: no pain on the new lead`);
+    assert.equal(s.cam.shake, 0, `${how}: no shake`);
+    assert.deepEqual(s.av, { p: 0, y: 0, r: 0 }, `${how}: no spin`);
+    assert.equal(s.arcsHurt.length, 0, `${how}: no damage arc`);
+    assert.equal(s.hurtBy, null, `${how}: nobody has hit the new lead`);
+  };
+  const squad = () => {
+    const a = craft({ name: 'Red 1' }),
+      b = craft({ name: 'Red 2', x: 30 }),
+      q = { isSquad: true, name: 'Red Squadron', fighters: [a, b], player, type: a.type, abilities: [], setOrder() {} };
+    for (const f of q.fighters) f.squad = q;
+    const s = shooter();
+    s.applyPower = () => {};
+    s.take(q);
+    s.hook();
+    return { a, b, s };
+  };
+  const tie = craft({ name: 'TIE Fighter', player: enemy, x: 400 });
+
+  // shot down
+  {
+    const { a, b, s } = squad();
+    world.damage(a, 5000, { from: tie, attacker: enemy, x: tie.x, y: 0, z: 0, damageType: 'Damage_Default' });
+    assert.equal(a.dead, true);
+    assert.equal(s.me, b, 'the wingman takes over');
+    assert.equal(s.state, 'fly');
+    still(s, 'shot');
+    assert.match(s.feed.at(-1).text, /shot down by TIE Fighter/);
+    // the new lead still feels a hit of its own
+    world.damage(b, 10, { from: tie, attacker: enemy, x: tie.x, y: 0, z: 0, damageType: 'Damage_Default' });
+    assert(s.pain > 0);
+    assert.equal(s.hurtBy, tie);
+    s.unhook();
+  }
+
+  // a collision, as the fighter's flight step runs it
+  {
+    const { a, b, s } = squad(),
+      hull = craft({ isFighter: false, name: 'Star Destroyer', player: enemy });
+    s.crashed = hull;
+    world.damage(a, 5000, { damageType: 'Damage_Default', attacker: null, x: a.x, y: a.y, z: a.z });
+    s.crashed = null;
+    assert.equal(s.me, b);
+    still(s, 'collision');
+    assert.match(s.feed.at(-1).text, /lost in a collision/);
+    s.unhook();
+  }
+  if (!own) delete world.kill;
+}
+
 // 3. The kill cam: a beat on the blast, then the camera circles the live killer; with the killer gone (or a
 // collision) upstream's orbit of the wreck.
 {
