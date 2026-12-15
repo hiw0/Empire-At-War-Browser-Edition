@@ -76,14 +76,19 @@ export const skyScaled = (count, perType) => Math.round((count * perType) / SKY_
 // GALACTIC CONQUEST: a land Battlefront battle in a galactic conquest has no ambient ships in its sky at all,
 // whatever the Tweaks setting. Ships over a conquest battle are to come from the space battle over the planet,
 // not be made up for the eye. (setup.campaign is set on every galactic battle, on every player's screen.)
-export const noSkyShipsInConquest = game => !!game.setup?.campaign;
+// Battlefront orbit rules (orbitfront.js): with an orbit record the sky shows the ships really over the planet.
+export const noSkyShipsInConquest = game => !!game.setup?.campaign && !game.shooter?.orbit?.skyOn?.();
 
 // How many sky ships of each type every side flies over this battle (see SKY_SHIPS). In multiplayer every screen
 // takes the host's value (setup.skyShips, which the host fills in when its battle starts and sends with the
 // setup): the strafing runs hurt and the sky battle's wrecks land on the battlefield, so the sky must be the same
 // for everyone. Alone it is read live from the Tweaks setting.
 export function skyShipsPerType(game) {
-  if (noSkyShipsInConquest(game)) return 0;
+  return noSkyShipsInConquest(game) ? 0 : skySetting(game);
+}
+
+// The setting itself, conquest or not: what a host sends with its setup (before its orbit record is read).
+export function skySetting(game) {
   const setup = game.setup || {};
   if (setup.skyShips !== undefined) return clampSkyShips(setup.skyShips);
   // a host from before the setting flies the standard sky
@@ -342,26 +347,31 @@ export class SkyWar {
       const f = airForces(g.factions[s]);
       if (f.fighters.length || f.bombers.length || f.capital) this.sides.push({ side: s, ...f });
     }
+    // Battlefront orbit rules (orbitfront.js orbitSkyPlan): a side's real hull overhead, or none
+    for (const S of this.sides) if ((S.orbit = this.sh.orbit?.skyPlan?.(S.side))) S.capital = S.orbit.capital;
     this.frame();
     // capital ships first: fighters launch from them, a few at a time
     for (const S of this.sides) if (S.capital) this.capital(S);
-    const fighters = this.fightersPerSide();
-    for (const S of this.sides) for (let i = 0; i < fighters; i++) this.waiting.push({ S, at: i * SKY.launchGap + Math.random() });
+    for (const S of this.sides)
+      for (let i = 0, fighters = this.fightersPerSide(S); i < fighters; i++)
+        this.waiting.push({ S, at: i * SKY.launchGap + Math.random() });
     // the real space battle takes over the sky once it is up (until then, or if it cannot start, the sky's own)
     this.space = new SkyBattle(this);
   }
 
-  // How many of the sky's own dogfighters each side keeps up (until the space battle takes over).
-  fightersPerSide() {
-    return skyScaled(SKY.perSide, skyShipsPerType(this.game));
+  // How many of the sky's own dogfighters each side keeps up (until the space battle takes over); under the orbit
+  // rules a side without the orbit keeps fewer.
+  fightersPerSide(S) {
+    const n = skyScaled(SKY.perSide, skyShipsPerType(this.game));
+    return S?.orbit ? Math.round(n * S.orbit.air) : n;
   }
 
   // The Tweaks setting changed mid-battle: a side short of dogfighters sends more in (one that has too many lets
   // the next lost ones go unreplaced, see dogfight).
   topUp(now) {
     if (this.handed) return;
-    const want = this.fightersPerSide();
     for (const S of this.sides) {
+      const want = this.fightersPerSide(S);
       if (!S.fighters.length && !S.bombers.length) continue;
       // a falling craft is replaced once it is down (see dogfight)
       let have = this.waiting.filter(entry => entry.S === S).length;
@@ -653,12 +663,11 @@ export class SkyWar {
       this.flyBy(c);
     }
     this.topUp(now);
-    const want = this.fightersPerSide();
     for (let i = this.waiting.length - 1; i >= 0; i--)
       if (now >= this.waiting[i].at) {
         const S = this.waiting[i].S;
         this.waiting.splice(i, 1);
-        if (live.filter(craft => craft.side === S.side && !craft.falling).length < want) this.spawn(S);
+        if (live.filter(craft => craft.side === S.side && !craft.falling).length < this.fightersPerSide(S)) this.spawn(S);
       }
   }
 
@@ -914,7 +923,8 @@ export class SkyWar {
     if (!this.on || sh.ended || skyShipsPerType(this.game) === 0) return;
     for (const S of this.sides) {
       const type = S.fighters[0] || S.bombers[0];
-      if (!type || !laserOf(type)) continue;
+      // under the orbit rules a side under an enemy orbit flies none
+      if (!type || !laserOf(type) || S.orbit?.runs === false) continue;
       if (!this.nextRun.has(S.side)) {
         this.nextRun.set(S.side, w.time + rand(SKY.strafe.first[0], SKY.strafe.first[1]));
         continue;

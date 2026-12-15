@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 globalThis.window ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const { SKY, SKY_SHIPS, skyShipsPerType, skyScaled, noSkyShipsInConquest } = await import('../public/js/game/skywar.js');
+const { SkyWar, skySetting } = await import('../public/js/game/skywar.js');
 const { SPACE } = await import('../public/js/game/skybattle.js');
 
 const game = setup => ({ setup });
@@ -37,6 +38,21 @@ globalThis.shooterSkyShips = 1;
 assert.equal(skyShipsPerType(game({ skyShips: 5, shooterNet: { role: 'client' } })), 5);
 assert.equal(skyShipsPerType(game({ skyShips: 0, shooterNet: { role: 'client' } })), 0);
 assert.equal(skyShipsPerType(game({ shooterNet: { role: 'client' } })), SKY_SHIPS.standard);
+
+// Battlefront orbit rules (orbitfront.js): a galactic battle whose orbit record the sky follows has a sky after all,
+// the setting's size; without one (rules off, or a client still waiting for the host's word) it stays empty. A host
+// sends the setting itself, conquest or not, as its record is read after the setup goes out.
+const orbit = on => ({ orbit: { skyOn: () => on } });
+globalThis.shooterSkyShips = 4;
+assert.equal(noSkyShipsInConquest({ setup: { campaign: { planet: 3 } }, shooter: orbit(true) }), false);
+assert.equal(skyShipsPerType({ setup: { campaign: { planet: 3 } }, shooter: orbit(true) }), 4);
+assert.equal(skyShipsPerType({ setup: { campaign: { planet: 3 } }, shooter: orbit(false) }), 0);
+assert.equal(skySetting(game({ campaign: { planet: 3 } })), 4);
+assert.equal(skySetting(game({ campaign: { planet: 3 }, skyShips: 2, shooterNet: { role: 'client' } })), 2);
+// a side the orbit denies keeps fewer of the sky's own dogfighters; without the rules every side keeps them all
+const sky = { game: game({}) };
+assert.equal(SkyWar.prototype.fightersPerSide.call(sky, {}), skyScaled(SKY.perSide, 4));
+assert.equal(SkyWar.prototype.fightersPerSide.call(sky, { orbit: { air: 0.5 } }), Math.round(skyScaled(SKY.perSide, 4) * 0.5));
 
 delete globalThis.shooterSkyShips;
 console.log('sky ships per type ok');

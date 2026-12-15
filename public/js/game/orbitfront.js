@@ -1,6 +1,6 @@
 import { db } from '../gamedata.js';
 import { gfx } from '../gfx.js';
-import { orbitOf, roleOf, ORBIT } from './orbitstate.js';
+import { orbitOf, roleOf, ORBIT, bigShip } from './orbitstate.js';
 import { OrbitStrikes } from './orbitstrike.js';
 
 // Battlefront: what the orbit above a ground battle means for each side (see orbitstate.js). Every method answers
@@ -95,6 +95,17 @@ export class OrbitFront {
     if (!ORBIT[role].sky || g.teams.indexOf(t) !== s) return [];
     const names = T.ships.length ? T.ships : [T.station];
     return [...new Set(names.map(n => db.type(n)).filter(Boolean))];
+  }
+
+  // The sky over the battle (skywar.js, skybattle.js) under the orbit rules: see orbitSkyPlan.
+  skyPlan(s) {
+    return orbitSkyPlan(this.sh, s);
+  }
+
+  // Whether this battle's sky follows a record: a galactic battle then has one after all (skywar.js
+  // noSkyShipsInConquest). A client waits for the host's word, which may be that there is none.
+  skyOn() {
+    return !!this.rec && !(this.sh.netClient && !this.net);
   }
 
   // How many hulls the host lays out for a side: up to three. Each machine shows only the first on its lowest
@@ -209,4 +220,30 @@ export class OrbitFront {
     this.el.textContent = text;
     this.el.style.color = role === 'hold' ? 'var(--sh-ally-soft)' : role === 'lost' || role === 'home' ? 'var(--sh-enemy-soft)' : '';
   }
+}
+
+// What a side flies in the sky over the battle under the orbit rules (skywar.js and skybattle.js take it), or undefined
+// without a record (and on a client before the host's word), so the sky's own choice stands:
+//   hulls    its real warships in orbit, one name per hull, best first ([] when it has none there or an ally flies them)
+//   show     how many of them the sky battle shows at once (the rest wait in orbit)
+//   capital  the hull the sky's own fight shows before the sky battle is up (its station when it has no warship), or null
+//   air      its share of the sky's own dogfighters; runs whether it flies strafing runs
+export function orbitSkyPlan(sh, side) {
+  const F = sh?.orbit,
+    role = F?.role(side);
+  if (!role) return undefined;
+  const O = ORBIT[role],
+    t = F.team(side),
+    T = F.rec.teams[t],
+    mine = O.sky > 0 && sh.game.teams.indexOf(t) === side,
+    hulls = mine ? (T.ships || []).filter(n => bigShip(db.type(n))) : [],
+    station = mine && T.station ? db.type(T.station) : null;
+  return {
+    role,
+    hulls,
+    show: Math.min(O.sky, 3),
+    capital: (hulls.length && db.type(hulls[0])) || station || null,
+    air: O.air,
+    runs: O.runs
+  };
 }

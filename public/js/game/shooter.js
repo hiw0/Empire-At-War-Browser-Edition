@@ -35,7 +35,7 @@ import { fireAllowed, guardClock } from './netguard.js';
 import { SoldierRig, ROLL_TIME, rollTravel } from './soldierrig.js';
 import { Ragdolls, RAG } from './ragdoll.js';
 import { DigMesh, craterFor } from './terraindig.js';
-import { SkyWar, skyShipsPerType, noSkyShipsInConquest } from './skywar.js';
+import { SkyWar, skyShipsPerType, skySetting, noSkyShipsInConquest } from './skywar.js';
 import { battlefrontResolveAllowed, resolveLandSkirmish, refusalText } from './battlefrontresolve.js';
 import { LaserBatch } from './laser.js';
 import { groundKind } from './landdecals.js';
@@ -667,8 +667,9 @@ export class Shooter {
     const tk = new URLSearchParams(location.search).get('tickets');
     this.ticketStart = Math.max(1, parseInt(tk, 10) || (+globalThis.shooterTickets >= 50 ? Math.round(+globalThis.shooterTickets) : TICKETS.start));
     this.tickets = game.setup.benchmark ? null : game.factions.map(() => this.ticketStart);
-    // the host's sky (Tweaks, Sky ships per type) goes out with the setup, so every screen flies the same one
-    if (game.setup.shooterNet && game.setup.shooterNet.role !== 'client' && game.setup.skyShips === undefined) game.setup.skyShips = skyShipsPerType(game);
+    // the host's sky (Tweaks, Sky ships per type) goes out with the setup, so every screen flies the same one (the
+    // setting itself: a galactic battle's orbit record, read below, may still give it a sky)
+    if (game.setup.shooterNet && game.setup.shooterNet.role !== 'client' && game.setup.skyShips === undefined) game.setup.skyShips = skySetting(game);
     this.conquest = game.setup.campaign ? { ready: false, pools: new Map(), byUnit: new WeakMap(), crewed: new WeakSet() } : null;
     this.bleedAt = 0;
     this.ticketEl = null;
