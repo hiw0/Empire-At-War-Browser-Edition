@@ -20,6 +20,7 @@ import { Radar } from './radar.js';
 import { BeaconView } from './beacons.js';
 import { DoubleClick } from './doubleclick.js';
 import { PICKS_UNIT, SILENT, bribeCost } from './landabilities.js';
+import { ControlGroups } from './controlgroups.js';
 
 const $ = id => document.getElementById(id);
 const up = n => String(n).toUpperCase();
@@ -170,6 +171,7 @@ export class LandUI {
     const w = (this.world = game.world),
       me = (this.me = game.me);
     this.selection = [];
+    this.groups = new ControlGroups();
     this.seeAll = false;
     this.hover = null;
     this.hoverMember = null;
@@ -218,7 +220,7 @@ export class LandUI {
       },
       tacticalPop: t => (t.has('Land_Override_Population_Value') ? t.num('Land_Override_Population_Value', 0) : undefined),
       // the reinforcement window greys a slot by the same population rule the deploy check uses
-      popOf: type => (w.shooter?.passesFieldCap(type) ? 0 : w.popOf(type)),
+      popOf: type => (w.shooter?.passesFieldCap(type) ? 0 : w.popOf(type, this.me)),
       abilityBlocked: (q, kind) => (q.abilityState ? w.abilityBlocked(q, kind) : null),
       buildOptions: b => {
         const own = this.siteOf(b);
@@ -273,6 +275,13 @@ export class LandUI {
       },
       get paused() {
         return game.paused;
+      },
+      // the story hears button clicks (STORY_CLICK_GUI) and can block them (DISABLE_EVENT TUTORIAL_CLICK_GUI)
+      get tacticalStory() {
+        return game.tacticalStory;
+      },
+      get storyButtonsOff() {
+        return game.storyButtonsOff;
       },
       togglePause: () => game.togglePause(),
       toggleMenu: () => game.toggleMenu(),
@@ -396,6 +405,44 @@ export class LandUI {
   mine() {
     return this.selection.filter(s => !s.dead && s.player === this.player);
   }
+  // Ctrl+digit: the player's own part of the selection becomes group n. An empty one clears it.
+  setGroup(n) {
+    const own = this.mine().filter(s => !s.isPad);
+    if (own.length) this.groups.set(n, own);
+    else this.groups.delete(n);
+    this.game.message(own.length ? `Group ${n} set` : `Group ${n} cleared`);
+  }
+  // the digit: selects group n's living squads; pressed again on the same selection, the camera goes to them
+  recallGroup(n) {
+    const list = this.groups.get(n);
+    if (!list) return;
+    const live = list.filter(s => !s.dead && s.player === this.player && (!s.members || s.members.length));
+    if (live.length !== list.length) {
+      list.splice(0, list.length, ...live);
+      if (live.length) this.groups.index();
+      else this.groups.delete(n);
+    }
+    const g = live.filter(s => s.selectable !== false);
+    if (!g.length) return;
+    const same = g.length === this.selection.length && g.every(s => this.selection.includes(s));
+    this.select(g, false);
+    if (!same) return;
+    let x = 0,
+      y = 0,
+      k = 0;
+    for (const s of g)
+      for (const u of s.members || [s])
+        if (!u.dead && !u.inside) {
+          x += u.x;
+          y += u.y;
+          k++;
+        }
+    if (!k) return;
+    const v = this.game.view;
+    this.game.following = null;
+    v.x = x / k;
+    v.y = y / k;
+  }
   movers() {
     return this.mine().filter(s => s.isMobile && !s.native && !inside(s));
   }
@@ -434,8 +481,8 @@ export class LandUI {
   addPlacing(type) {
     if (!this.placing || this.dragPlace) return this.startPlacing(type, false);
     const have = this.player.reinforcements.filter(t => t === type).length;
-    let picked = this.world.popOf(type);
-    for (const t of this.placeList) picked += this.world.popOf(t);
+    let picked = this.world.popOf(type, this.me);
+    for (const t of this.placeList) picked += this.world.popOf(t, this.me);
     if (this.placeList.filter(t => t === type).length >= have || this.player.pop + picked > this.player.popCap) {
       this.game.audio.play('GUI_Bad_Sound');
       return;
@@ -512,7 +559,10 @@ export class LandUI {
     const w = this.world,
       on = this.me >= 0 && bombardEnabled(w, this.me),
       ready = on && canBombard(w, this.me);
-    this.pb.hidden = this.pbCharge.hidden = !on || !this.pb.style.width;
+    const shown = on && !!this.pb.style.width;
+    // the recharge bar's pictures are drawn one to one once it shows (pixelsnap.js)
+    if (shown && this.pbCharge.hidden) this.bar.queuePictureSnap(this.pbCharge);
+    this.pb.hidden = this.pbCharge.hidden = !shown;
     if (!on) {
       if (this.armed === 'orbital') this.armed = null;
       return;
@@ -742,11 +792,22 @@ export class LandUI {
   }
 
   drawRadar() {
-    const cv = $('minimap'),
-      g = cv.getContext('2d'),
+    const cv = $('minimap');
+    // one canvas pixel to one device pixel, as the space radar does: a fixed-size canvas stretched to the radar box
+    // comes out soft. Blips and lines keep the size they had on the 220 pixel canvas.
+    const box = cv.getBoundingClientRect(),
+      dpr = window.devicePixelRatio || 1,
+      cw = Math.round(((box.width * cv.clientWidth) / (cv.offsetWidth || 1)) * dpr),
+      ch = Math.round(((box.height * cv.clientHeight) / (cv.offsetHeight || 1)) * dpr);
+    if (cw > 0 && ch > 0 && (cv.width !== cw || cv.height !== ch)) {
+      cv.width = cw;
+      cv.height = ch;
+    }
+    const g = cv.getContext('2d'),
       w = this.world,
       W = cv.width,
       H = cv.height,
+      z = W / 220,
       me = this.me,
       game = this.game;
     this.ground ||= this.radarGround();
@@ -783,7 +844,8 @@ export class LandUI {
       const c = tone(s);
       if (!t.icon) {
         g.fillStyle = c.rgb;
-        g.fillRect(Math.round(X(x) - t.blip / 2), Math.round(Y(y) - t.blip / 2), t.blip, t.blip);
+        const b = Math.max(1, Math.round(t.blip * z));
+        g.fillRect(Math.round(X(x) - b / 2), Math.round(Y(y) - b / 2), b, b);
         return;
       }
       let img = c.icons.get(t.icon);
@@ -832,9 +894,9 @@ export class LandUI {
     if (S) R.drawEvents(g, X, Y, W, H, w.time);
     R.drawStoryBlips(g, X, Y, w.storyBlips, w.time);
     const v = game.view,
-      r = Math.max(8, ((v.dist * 0.55) / spanX) * W);
+      r = Math.max(8 * z, ((v.dist * 0.55) / spanX) * W);
     g.strokeStyle = '#fff';
-    g.lineWidth = 1.5;
+    g.lineWidth = 1.5 * z;
     g.strokeRect(X(v.x) - r, Y(v.y) - r * 0.75, r * 2, r * 1.5);
   }
 }

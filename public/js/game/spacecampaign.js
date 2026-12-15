@@ -36,7 +36,7 @@ export function spaceRetreat(game, cb) {
   w.defenderTeam = cb.defender.team;
   return (w.retreat = new RetreatCoordinator({
     prefix: 'Space',
-    campaign: !!cb && !game.setup.linkedTactical,
+    campaign: !!cb,
     skirmishRules: () => !!cb?.skirmishRules || !!game.skirmishRules,
     principals: cb?.sides || null,
     time: () => w.time,
@@ -60,9 +60,7 @@ export function spaceRetreat(game, cb) {
       w.retreatState = state;
       for (const e of state.list)
         for (const u of e.fighters || [e]) {
-          if (u.retreatTarget === undefined) u.retreatTarget = u.targetableUnit;
           u.holdFire = true;
-          u.targetableUnit = false;
           u.setOrder?.({ kind: 'idle' });
         }
     },
@@ -70,8 +68,6 @@ export function spaceRetreat(game, cb) {
       for (const e of state.list)
         for (const u of e.fighters || [e]) {
           u.holdFire = undefined;
-          u.targetableUnit = u.retreatTarget ?? u.targetableUnit;
-          u.retreatTarget = undefined;
         }
       w.retreatState = null;
     },
@@ -79,7 +75,10 @@ export function spaceRetreat(game, cb) {
       const d = w.retreatDir || { x: -1, y: 0 };
       for (const e of list)
         for (const u of e.fighters || [e]) {
+          // Retreating units stay targets and take damage through the countdown, as in the original game; only the
+          // flight out takes them off the enemy's target list.
           u.retreatFlight = true;
+          u.targetableUnit = false;
           u.heading = Math.atan2(d.y, d.x);
         }
     },
@@ -124,7 +123,13 @@ export function spaceRetreat(game, cb) {
       if (!lost) e.retreated = true;
       w.removeUnit(e);
     },
-    end: enemy => game.tacticalVictory.request(enemy.team, 12, 210),
+    // A finished retreat clears a story's hold on victory (ENABLE_VICTORY 0) before the other side wins, as the original
+    // does: AotR's Endor (Empire) holds victory all battle and ends with the Empire retreating.
+    end: enemy => {
+      const holder = game.world.tacticalSuperweapons || game.tacticalStory;
+      if (holder) holder.disableDepth = 0;
+      game.tacticalVictory.request(enemy.team, 12, 210);
+    },
     play: (sfx, p) => {
       if (p === game.human && sfx) game.audio.play(sfx);
     },
@@ -242,11 +247,13 @@ export function campaignVictoryStep(game) {
   if (!result) return null;
   game.world.winner = result.team;
   return {
-    ...battleResult(game.world, game.campaignBook, game.setup.campaign, result.team.id),
+    ...battleResult(game.world, game.campaignBook, game.setup.campaign, result.team.id, { fieldLost: result.type === 16 }),
     ...game.tacticalCampaign?.result(game.campaignBook),
     sides: game.setup.teamFactions.slice(),
     victoryType: result.type,
-    globalValues: plainGlobalValues(game.scripts?.values)
+    globalValues: plainGlobalValues(game.scripts?.values),
+    ...(game.world.powerOverrides ? { powers: game.world.powerOverrides } : {}),
+    ...(game.tacticalStory?.galaxyRewards?.length ? { galaxyRewards: game.tacticalStory.galaxyRewards.slice() } : {})
   };
 }
 
@@ -276,6 +283,7 @@ export function campaignWorldState(game) {
     retreatMarker: w.retreatMarker || null,
     overrunSides: (w.overrunSides || []).map(t => w.teams.indexOf(t)),
     market: w.market || null,
+    powers: w.powerOverrides || null,
     tacticalSessions: w.tacticalSessions || null,
     reinforcementsOff: w.reinforcementsOff ? [...w.reinforcementsOff] : null
   };

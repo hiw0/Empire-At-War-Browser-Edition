@@ -1,5 +1,5 @@
 import { db } from '../gamedata.js';
-import { LuaPersist } from '../luapersist.js';
+import { LuaPersist, joinedGame } from '../luapersist.js';
 import { generatedPlotSave, restoreGeneratedPlot } from './randomstory.js';
 import { EngineHash } from './enginehash.js';
 
@@ -11,6 +11,7 @@ export const STORY_SAVE_VERSION = 1;
 
 export function installPersistence(host) {
   const persist = (host.persist = new LuaPersist(host.vm));
+  persist.checkCode = () => joinedGame(host.game?.setup);
   host.envOwners = new WeakMap();
   persist.hooks.describe = o => describeObject(host, o);
   persist.hooks.resolve = d => resolveObject(host, d);
@@ -38,7 +39,51 @@ export function installPersistence(host) {
   return persist;
 }
 
+// While a save runs the galaxy does not change, so every record's place is looked up once.
+// The map holds the same first match the scan below finds: planets in order, then fleets with
+// units, then objects the story created.
+let placed = null;
+function placeIndex(host) {
+  const g = host.game.galaxy,
+    map = new Map(),
+    put = (r, at) => {
+      if (!map.has(r)) map.set(r, at);
+    };
+  for (const p of g.planets)
+    for (const [code, list] of [
+      ['g', 'groundStructures'],
+      ['o', 'orbitalStructures'],
+      ['r', 'garrison']
+    ]) {
+      const l = p[list];
+      if (l) for (let i = 0; i < l.length; i++) put(l[i], { l: code, p: p.index, i });
+    }
+  let f = 0;
+  for (const fleet of g.fleets) {
+    if (!fleet.units.length) continue;
+    for (let i = 0; i < fleet.units.length; i++) put(fleet.units[i], { f, i });
+    f++;
+  }
+  for (let c = 0; c < host.created.length; c++) put(host.created[c], { c });
+  return map;
+}
+
+export function withPlaces(host, fn) {
+  if (placed?.host === host) return fn();
+  const outer = placed;
+  placed = { host, map: placeIndex(host) };
+  try {
+    return fn();
+  } finally {
+    placed = outer;
+  }
+}
+
 export function locate(host, record) {
+  if (placed?.host === host) {
+    const at = placed.map.get(record);
+    return at ? { ...at } : null;
+  }
   const g = host.game.galaxy;
   for (const p of g.planets)
     for (const [code, list] of [
@@ -79,6 +124,13 @@ function describeObject(host, o) {
     };
   }
   if (o.__force) return { k: 'fl', o: (o.__objects || []).map(x => describeObject(host, { __object: x })) };
+  if (o.__moveBlock)
+    return {
+      k: 'mb',
+      o: o.__moveBlock.objects.map(x => describeObject(host, { __object: x })),
+      to: o.__moveBlock.to,
+      born: o.__moveBlock.born
+    };
   if (o.__type) return { k: 'ty', n: o.__type.name };
   if (o.__faction !== undefined) return { k: 'pc', n: o.__faction };
   if (o.__pos) return { k: 'ps', x: o.x, y: o.y, z: o.z };
@@ -175,6 +227,12 @@ function resolveObject(host, d) {
       return host.position(d.x, d.y, d.z);
     case 'fl':
       return host.fleet(d.o.map(x => resolveObject(host, x)));
+    case 'mb':
+      return host.moveBlock(
+        d.o.map(x => resolveObject(host, x)?.__object).filter(o => o && !o.dead),
+        d.to,
+        d.born
+      );
     case 'wt': {
       const list = host.weightedTypes.Create();
       for (const [name, w] of d.it) list.Add_Type(name, w);
@@ -208,6 +266,10 @@ export function saveStory(host) {
     persist = host.persist;
   if (!persist) throw new Error('the story has no persistence');
   if (host.running || host.current || vm.L.errorJmp) throw new Error('the story scripts are running');
+  return withPlaces(host, () => saveStoryPlaced(host));
+}
+
+function saveStoryPlaced(host) {
   const objects = [...(host.objectScripts || [])]
     .filter(([record]) => !record.dead)
     .map(([record, inst]) => [locateObject(host, record), inst])
@@ -259,6 +321,7 @@ function writeStory(host, objects) {
   const out = {
     v: STORY_SAVE_VERSION,
     time: host.time,
+    scriptLead: host.scriptLead || 0,
     serviceTime: host.serviceTime,
     lastLogicTick: host.lastLogicTick,
     storyGoalId: host.storyGoalId,
@@ -302,6 +365,8 @@ function writeStory(host, objects) {
           entries: e.entries,
           battleCount: e.battleCount || 0,
           ...(e.sideFrom ? { sideFrom: e.sideFrom } : {}),
+          ...(e.sideRewards ? { sideRewards: e.sideRewards } : {}),
+          ...(e.sideDialogs ? { sideDialogs: e.sideDialogs } : {}),
           remainingCounts: e.remainingCounts || null,
           timed: host.timedEvents.has(e)
         })
@@ -319,7 +384,13 @@ export async function restoreStory(host, data) {
   const vm = host.vm,
     persist = host.persist;
   if (data.v !== STORY_SAVE_VERSION) throw new Error('this save was written by another version of the story');
+  if (persist.checkCode()) {
+    // the scripts the saved functions come from are read before the save is checked against them
+    for (const chunk of persist.chunksOf(data.lua)) vm.chunkSource(chunk);
+    while (host.pending?.size) await Promise.all([...host.pending.values()]);
+  }
   host.time = data.time;
+  host.scriptLead = +data.scriptLead || 0;
   host.serviceTime = data.serviceTime;
   host.lastLogicTick = data.lastLogicTick;
   host.storyGoalId = data.storyGoalId;
@@ -439,7 +510,9 @@ export async function restoreStory(host, data) {
   for (const sp of data.plots) {
     const plot = [...host.plots.values()].find(p => key(p.name) === key(sp.name) && key(p.owner) === key(sp.owner));
     if (!plot) continue;
+    // a plot a save had switched on stays on, also one an older save loaded late that now reads as suspended
     if (sp.suspended) plot.active = false;
+    else if (plot.active === false) plot.active = true;
     for (const se of sp.events) {
       const e = plot.events.get(key(se.name));
       if (!e) continue;

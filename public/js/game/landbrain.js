@@ -427,12 +427,14 @@ export function loadHintSets() {
 }
 
 const BRAINS = new Map();
-export async function loadBrain(faction = null) {
-  const sets = (faction && (await aiSets(faction))) || SETS,
+// playerTypeName: an AI player type a story script handed the side to (SWITCH_CONTROL) instead of its faction's own
+export async function loadBrain(faction = null, playerTypeName = null) {
+  const named = playerTypeName ? await aiPlayerType(playerTypeName) : null;
+  const sets = named?.sets || (faction && (await aiSets(faction))) || SETS,
     key = sets.join(' ');
   if (!BRAINS.has(key)) BRAINS.set(key, readBrain(FILES, sets));
   const brain = await BRAINS.get(key),
-    p = faction ? await aiPlayer(faction) : null,
+    p = named || (faction ? await aiPlayer(faction) : null),
     hints = (await loadHintSets().catch(() => null))?.get('TEST_HINT_SET') || null;
   return Object.assign(Object.create(brain), { player: p ? { land: p.templates.land, ext: p.ext, adjust: p.adjust } : null, sleep: 1, hints });
 }
@@ -551,7 +553,11 @@ export class Mind extends Reason {
     this.sees = sees;
     const w = world;
     this.friends = w.units.filter(u => !u.dead && u.side >= 0 && w.ally(u.side, side) && !u.bomber);
-    this.foes = w.units.filter(u => !u.dead && u.side >= 0 && !w.ally(u.side, side) && !u.bomber && !u.inside);
+    // the neutral side is no one's enemy (its native wildlife aside, as in world.enemy): FoC's first mission starts its
+    // prisoners neutral, and counting them as Zann's force made the Empire want to retreat and run Burn_Units_Land
+    this.foes = w.units.filter(
+      u => !u.dead && u.side >= 0 && !w.ally(u.side, side) && (u.side !== w.wild || !!u.squad?.native) && !u.bomber && !u.inside
+    );
     const weigh = (u, att) => power(u) * (att ? 1 - (1 - Math.max(0, Math.min(1, u.health / (u.maxHealth || 1)))) * att : 1);
     this.weigh = weigh;
     const sum = (list, c, att = 0, types = null) => list.reduce((n, u) => n + (inCats(u, c) && named(u, types) ? weigh(u, att) : 0), 0);
@@ -783,19 +789,21 @@ export class Mind extends Reason {
           return this.norm(this.sum(own, c, att, types), this.sum(own, null, 0));
         case 'REINFORCEMENTSUNNORMALIZED': {
           // the companies waiting to land, by the units in them that the category and type lists let through
-          // (Need_Heroes_Landed asks for LandHero only)
-          if (!self) return 0;
+          // (Need_Heroes_Landed asks for LandHero only). For Variable_Enemy it is every enemy's waiting companies,
+          // counted in full as the engine does: no fog, and no check that they may land yet.
           let n = 0;
-          for (const ty of w.ready[side] || [])
-            for (const x of ty.list('Company_Units')) {
-              const ut = db.type(x);
-              if (!ut || (types.length && !types.includes(upperName(ut)))) continue;
-              if (c) {
-                const has = ut.categories();
-                if (!c.some(k => has.has(k) || (k === 'HERO' && [...has].some(y => /HERO/.test(y))))) continue;
+          const sides = self ? [side] : w.ready.map((_, s) => s).filter(s => s !== side && s !== w.wild && !w.ally(s, side));
+          for (const s of sides)
+            for (const ty of w.ready[s] || [])
+              for (const x of ty.list('Company_Units')) {
+                const ut = db.type(x);
+                if (!ut || (types.length && !types.includes(upperName(ut)))) continue;
+                if (c) {
+                  const has = ut.categories();
+                  if (!c.some(k => has.has(k) || (k === 'HERO' && [...has].some(y => /HERO/.test(y))))) continue;
+                }
+                n += ut.num('AI_Combat_Power', 30);
               }
-              n += ut.num('AI_Combat_Power', 30);
-            }
           return n;
         }
         case 'TACTICALBUILTSTRUCTURECOUNT':

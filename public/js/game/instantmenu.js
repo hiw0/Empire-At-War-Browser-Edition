@@ -1,8 +1,10 @@
+import { helloRefusal } from './mathcheck.js';
 import { db, factionColor } from '../gamedata.js';
 import { iconUrl } from '../icons.js';
 import { contentNow } from '../content.js';
 import { listingContent, listLocalPref } from './lobbycontent.js';
 import { loadMap, mapTitle, mapHeader, loadMapPreview } from '../ted.js';
+import { validMatchSetup } from './matchdata.js';
 import { PALETTE } from './slotrows.js';
 import { DYNAMIC_SIZES, isDynamic, dynamicSize, resizeDynamic, seedBar, dynamicTurn, shareDynamicMap } from './dynamicmap.js';
 import {
@@ -18,8 +20,12 @@ import {
   entryPoints
 } from './instantbattle.js';
 import { SPECTATOR_TEAM, listingNote } from './lobby.js';
+import { cleanName, rateGate, CHAT_BURST, CHAT_RATE } from '../net.js';
 import { paintCrest } from './spectator.js';
 import { combinedRow } from './combined.js';
+
+// chat lines from each joiner, a few at once and then one every two seconds
+const chatGate = rateGate(CHAT_BURST, CHAT_RATE);
 
 const KEY = 'swr-instant-setup';
 const AI_KINDS = [
@@ -187,20 +193,21 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   };
 
   const humans = () => players.filter(p => p.kind === 'human');
+  const listingMeta = () => ({
+    name: mp.gameName,
+    host: mp.name,
+    map: st.mapFile,
+    mode: 'instant',
+    locked: mp.session.locked,
+    players: humans().length,
+    slots: players.filter(p => p.kind === 'human' || p.kind === 'open').length,
+    version: mp.version,
+    mod: mp.data,
+    content: listingContent(contentNow(), { listLocal: listLocalPref() })
+  });
   const listing = () => {
     if (!net || !host || mp.kind === 'lan') return;
-    net.setListing({
-      name: mp.gameName,
-      host: mp.name,
-      map: st.mapFile,
-      mode: 'instant',
-      locked: !!mp.password,
-      players: humans().length,
-      slots: players.filter(p => p.kind === 'human' || p.kind === 'open').length,
-      version: mp.version,
-      mod: mp.data,
-      content: listingContent(contentNow(), { listLocal: listLocalPref() })
-    });
+    net.setListing(listingMeta());
   };
   const publish = () => {
     if (!net || !host) return;
@@ -409,7 +416,14 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
     } else st.turn = Math.random() * Math.PI * 2;
     changed(null, true);
   });
+  // multiplayer: the host may keep the game listed and open while the battle runs; open seats fight as computer fleets
+  const hotBtn = button('', () => {
+    st.hotjoin = !st.hotjoin;
+    drawOpts();
+    changed(null, true);
+  });
   mapOpts.append(fogBtn, spinBtn);
+  if (net) mapOpts.append(hotBtn);
   const dynOpts = el('div', 'ib-tools ib-mapopts ib-dynopts');
   const sizeBtns = DYNAMIC_SIZES.map(s =>
     button(s.label, () => {
@@ -436,6 +450,8 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   const drawOpts = () => {
     fogBtn.textContent = st.fog ? 'Fog of War: On' : 'Fog of War: Off';
     fogBtn.classList.toggle('on', st.fog);
+    hotBtn.textContent = st.hotjoin ? 'Hot Join: On' : 'Hot Join: Off';
+    hotBtn.classList.toggle('on', !!st.hotjoin);
     const dyn = isDynamic(st.mapFile);
     dynOpts.classList.toggle('hidden', !dyn);
     seeds.update();
@@ -865,7 +881,7 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   };
 
   const drawHost = () => {
-    for (const b of [applyAll, fogBtn, spinBtn, ...sizeBtns]) b.disabled = !host;
+    for (const b of [applyAll, fogBtn, spinBtn, hotBtn, ...sizeBtns]) b.disabled = !host;
     seeds.update();
     budgetIn.disabled = !host;
     if (!typing(budgetIn)) budgetIn.value = st.budget;
@@ -929,7 +945,11 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   let building = false;
   async function launch() {
     if (building) return;
-    const used = teamsUsed();
+    // hot join: every open seat goes into the battle as a computer fleet that a joining player takes over
+    const hot = !!(net && host && st.hotjoin);
+    if (hot) for (const p of players) if (p.kind === 'open' && !watching(p) && !p.army.length) p.army = randomArmy(rosterOf(p), p.budget);
+    const inBattle = p => (p.kind !== 'open' || hot) && !watching(p);
+    const used = [...new Set(players.filter(inBattle).map(p => p.team))].sort((a, b) => a - b);
     if (used.length < 2) {
       error.textContent = 'At least two teams are needed for a battle.';
       return;
@@ -946,9 +966,9 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
       return;
     }
     const index = new Map(used.map((t, k) => [t, k]));
-    const teamFactions = used.map(t => players.find(p => p.team === t && p.kind !== 'open').faction);
+    const teamFactions = used.map(t => players.find(p => p.team === t && inBattle(p)).faction);
     const all = colors();
-    const fleets = players.map((p, i) => ({ p, color: all[i] })).filter(({ p }) => p.kind !== 'open' && !watching(p));
+    const fleets = players.map((p, i) => ({ p, color: all[i] })).filter(({ p }) => inBattle(p));
     const watchers = players.filter(p => p.kind === 'human' && watching(p));
     const setup = {
       mode: 'space',
@@ -963,8 +983,9 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
           ? { human: true, team: index.get(p.team), color, auto: false }
           : p.kind === 'human'
             ? { human: true, peer: p.peer, name: p.name, team: index.get(p.team), color, auto: false }
-            : { human: false, team: index.get(p.team), difficulty: p.kind, color, auto: false }
+            : { human: false, team: index.get(p.team), difficulty: p.kind === 'open' ? 'medium' : p.kind, color, auto: false }
       ),
+      ...(hot ? { hotjoin: true } : {}),
       instant: { turn: entryTurn(), armies: fleets.map(({ p }) => p.army.slice()) },
       ...(players.some(p => p.kind === 'you' && watching(p)) ? { spectate: true } : {}),
       ...(watchers.length ? { spectators: watchers.map(p => p.peer), spectatorNames: watchers.map(p => p.name) } : {})
@@ -987,13 +1008,29 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
         error.textContent = '';
       }
       net.setListing(null);
-      net.lock(true);
+      if (!hot) net.lock(true);
       net.broadcast({ k: 'start', setup });
       mp.started?.({ st: { ...st }, players: JSON.parse(JSON.stringify(players)) });
     }
+    const hotJoin = hot ? hotJoinFor(fleets, teamFactions, used) : null;
     close(true);
     audio?.unlock?.();
-    start(setup);
+    start(setup, hotJoin);
+  }
+
+  // The seats a joining player can take (every player's and open seat's fleet) and how the staging screen shows them.
+  function hotJoinFor(fleets, teamFactions, used) {
+    const seats = [];
+    fleets.forEach(({ p, color }, player) => {
+      if (p.kind !== 'human' && p.kind !== 'open') return;
+      const human = p.kind === 'human';
+      seats.push({ player, peer: human ? p.peer : null, name: human ? p.name : '', was: '', team: p.team, color, faction: p.faction });
+    });
+    const byTeam = [];
+    used.forEach((team, k) => (byTeam[team] = teamFactions[k]));
+    for (let t = 0; t < byTeam.length; t++) byTeam[t] ||= teamFactions[0];
+    const stagingState = { type: 'space', name: mp.gameName, mapFile: st.mapFile, teamFactions: byTeam, credits: 0, popCap: 0, fog: st.fog, preBuilt: true, hotjoin: true };
+    return { seats, version: mp.version, data: mp.data, st: stagingState, meta: mp.kind !== 'lan' ? listingMeta() : null };
   }
 
   if (net && host) {
@@ -1002,17 +1039,15 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
         const i = players.findIndex(p => p.kind === 'human' && p.peer === from),
           s = players[i];
         if (m.k === 'hello') {
-          if (m.version !== mp.version || m.data !== mp.data) {
-            net.send(from, { k: 'refuse', why: "Your game version or game data differs from the host's." });
+          const refusal = helloRefusal(m, mp.data, mp.version);
+          if (refusal) {
+            net.send(from, { k: 'refuse', why: refusal });
             setTimeout(() => net.kick(from), 300);
             return;
           }
-          if (mp.password && m.password !== mp.password) {
-            net.askPassword(from, m.password !== undefined);
-            return;
-          }
+          if (!net.passwordAccepted(from, m)) return;
           if (s) return;
-          const who = String(m.name || 'Player').slice(0, 24);
+          const who = cleanName(m.name);
           const slot = players.find(p => p.kind === 'open' && p.was === who) || players.find(p => p.kind === 'open');
           if (!slot) {
             net.send(from, { k: 'refuse', why: 'The game is full.' });
@@ -1045,7 +1080,7 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
           s.ready = !!m.on && (s.army.length > 0 || watching(s));
           publish();
           draw();
-        } else if (m.k === 'chat') {
+        } else if (m.k === 'chat' && chatGate(from)) {
           const text = String(m.text || '').slice(0, 200);
           if (text) {
             say(s.name, text);
@@ -1070,13 +1105,16 @@ export async function openInstantBattle({ maps, factions, audio, cancel, start, 
   } else if (net) {
     offs.push(
       net.on('message', (from, m) => {
+        if (from !== 0) return;
         if (m.k === 'state' && m.ib) {
           Object.assign(st, m.ib.st);
-          players = m.ib.players;
+          players = Array.isArray(m.ib.players) ? m.ib.players : [];
+          for (const p of players) if (p && typeof p === 'object') for (const k of ['name', 'was']) if (p[k]) p[k] = cleanName(p[k], '');
           draw();
-        } else if (m.k === 'chat') say(m.name, m.text);
+        } else if (m.k === 'chat') say(cleanName(m.name, ''), m.text);
         else if (m.k === 'refuse') close(false, m.why);
         else if (m.k === 'start' && m.setup && players.find(mine)?.ready) {
+          if (!validMatchSetup(m.setup, false, null, net.id) || m.setup.type !== 'instant') return close(false, 'Invalid instant battle settings.');
           close(true);
           audio?.unlock?.();
           start(m.setup);

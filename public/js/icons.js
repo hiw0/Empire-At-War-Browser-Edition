@@ -1,5 +1,5 @@
 import { fetchBinary } from './vfs.js';
-import { decodeTGA as decodePixels, loadTextureCanvas } from './dds.js';
+import { decodeTGA as decodePixels, loadTextureCanvas, textureRGBA } from './dds.js';
 
 const decodeTGA = buf => {
   const p = decodePixels(buf);
@@ -74,7 +74,11 @@ export async function loadIcons() {
   if (new DataView(tga).getUint32(0, true) === 0x20534444) {
     const cv = await loadTextureCanvas('MT_CommandBar.tga').catch(e => console.warn('MT_CommandBar', e));
     if (!cv) return;
-    pixels = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
+    let raw = null;
+    try {
+      raw = textureRGBA(tga);
+    } catch {}
+    pixels = raw && raw.width === cv.width && raw.height === cv.height ? raw : cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
     atlas = cv;
     return;
   }
@@ -83,6 +87,13 @@ export async function loadIcons() {
   atlas.width = img.width;
   atlas.height = img.height;
   atlas.getContext('2d').putImageData(img, 0, 0);
+}
+
+// Which atlas piece a URL from iconUrl / iconAdditiveUrl shows, so art set through a CSS variable can be redrawn from
+// the atlas at the device pixels it lands on.
+const sources = new Map();
+export function iconSource(url) {
+  return (url && sources.get(url)) || null;
 }
 
 export function iconUrl(name) {
@@ -102,6 +113,7 @@ export function iconUrl(name) {
     });
   }
   urls.set(key, url);
+  if (url) sources.set(url, { name: key });
   return url;
 }
 
@@ -135,6 +147,7 @@ export function iconAdditiveUrl(name, tint = null) {
     });
   }
   urls.set(cacheKey, url);
+  if (url) sources.set(url, { name: key, additive: true, tint: t });
   return url;
 }
 
@@ -151,11 +164,153 @@ export function iconOpaque(name) {
   return all;
 }
 
+// A piece of the atlas drawn the way the engine draws it, for the device-pixel rectangle x, y, w, h (fractions allowed):
+// each covered pixel samples the atlas bilinearly at its centre from the full-size level, with straight (not
+// premultiplied) alpha, so the colour stored under the transparent texels around the art filters into its edges, and
+// the result is multiplied by `tint` like the engine's vertex colour. Wrapping at the atlas border matches the
+// engine's sampler. Shrinking averages several such samples per pixel instead of skipping texels. Returns
+// { canvas, x, y } to draw unscaled at whole pixels, or null when the atlas pixels aren't there.
+export function atlasLayer(name, x, y, w, h, tint = null) {
+  const r = name ? rects.get(name.trim().toUpperCase()) : null;
+  if (!r || !pixels) return null;
+  return sampleLayer(pixels, r, x, y, w, h, tint);
+}
+
+// The same for any picture the page holds (a texture outside the atlas), registered with registerPicture.
+const pictureData = new WeakMap();
+export function pictureLayer(canvas, x, y, w, h, tint = null) {
+  if (!canvas?.width || !canvas?.height) return null;
+  let data = pictureData.get(canvas);
+  if (!data) {
+    data = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
+    pictureData.set(canvas, data);
+  }
+  return sampleLayer(data, { x: 0, y: 0, w: canvas.width, h: canvas.height }, x, y, w, h, tint);
+}
+
+// Pictures that are not atlas pieces but can be redrawn the same way: a loose texture (canvas) or a button joined
+// from left, middle and right pieces ({ joined: [{ look, x, w }], w, h } in the button's own units).
+export function registerPicture(url, source) {
+  if (url && source) sources.set(url, source);
+}
+
+function sampleLayer(image, r, x, y, w, h, tint) {
+  if (!(w > 0) || !(h > 0)) return null;
+  const x0 = Math.floor(x),
+    y0 = Math.floor(y),
+    cw = Math.ceil(x + w) - x0,
+    ch = Math.ceil(y + h) - y0;
+  if (cw <= 0 || ch <= 0 || cw * ch > 4e6) return null;
+  const src = image.data,
+    W = image.width,
+    H = image.height,
+    sx = r.w / w,
+    sy = r.h / h,
+    kx = Math.max(1, Math.ceil(sx - 1e-6)),
+    ky = Math.max(1, Math.ceil(sy - 1e-6)),
+    [tr, tg, tb, ta = 1] = tint || [1, 1, 1, 1],
+    out = new ImageData(cw, ch),
+    dst = out.data,
+    acc = [0, 0, 0, 0];
+  const sample = (tx, ty) => {
+    const fx = Math.floor(tx),
+      fy = Math.floor(ty),
+      ax = tx - fx,
+      ay = ty - fy;
+    for (let j = 0; j < 4; j++) {
+      const xx = (((fx + (j & 1)) % W) + W) % W,
+        yy = (((fy + (j >> 1)) % H) + H) % H,
+        f = (j & 1 ? ax : 1 - ax) * (j >> 1 ? ay : 1 - ay),
+        i = (yy * W + xx) * 4;
+      acc[0] += src[i] * f;
+      acc[1] += src[i + 1] * f;
+      acc[2] += src[i + 2] * f;
+      acc[3] += src[i + 3] * f;
+    }
+  };
+  for (let py = 0; py < ch; py++) {
+    const cy = y0 + py + 0.5;
+    if (cy < y || cy >= y + h) continue;
+    for (let px = 0; px < cw; px++) {
+      const cx = x0 + px + 0.5;
+      if (cx < x || cx >= x + w) continue;
+      acc[0] = acc[1] = acc[2] = acc[3] = 0;
+      for (let b = 0; b < ky; b++)
+        for (let a = 0; a < kx; a++)
+          sample(r.x + (cx - x + ((a + 0.5) / kx - 0.5)) * sx - 0.5, r.y + (cy - y + ((b + 0.5) / ky - 0.5)) * sy - 0.5);
+      const n = kx * ky,
+        o = (py * cw + px) * 4;
+      dst[o] = (acc[0] / n) * tr;
+      dst[o + 1] = (acc[1] / n) * tg;
+      dst[o + 2] = (acc[2] / n) * tb;
+      dst[o + 3] = (acc[3] / n) * ta;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  canvas.getContext('2d').putImageData(out, 0, 0);
+  return { canvas, x: x0, y: y0 };
+}
+
+// Tints what a canvas holds the way the engine tints a texture: each pixel's colour times the tint (0-255 per channel),
+// its alpha kept. A multiply blend with a filled rectangle takes the fill colour where the art is partly transparent,
+// which turns black outlines and soft edges the tint's colour.
+export function tintCanvas(ctx, width, height, rgb) {
+  const pixels = ctx.getImageData(0, 0, width, height),
+    d = pixels.data,
+    k = rgb.map(v => Math.max(0, v) / 255);
+  for (let i = 0; i < d.length; i += 4) for (let c = 0; c < 3; c++) d[i + c] *= k[c];
+  ctx.putImageData(pixels, 0, 0);
+}
+
+// A CSS colour as [r, g, b] (0-255), read back through a canvas context so any colour syntax works.
+export function cssRgb(ctx, color) {
+  const before = ctx.fillStyle;
+  ctx.fillStyle = '#000';
+  ctx.fillStyle = color;
+  const v = String(ctx.fillStyle);
+  ctx.fillStyle = before;
+  if (v[0] === '#') return [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16));
+  return (v.match(/[\d.]+/g) || [0, 0, 0]).slice(0, 3).map(Number);
+}
+
 export function iconCanvasRect(name) {
   return name ? rects.get(name.trim().toUpperCase()) : null;
 }
 export function iconAtlas() {
   return atlas;
+}
+
+// Draws a piece of small UI art in one pass at the size it covers on screen. Shrinking takes high-quality smoothing
+// (the canvas default aliases); enlarging keeps the plain smoothing filter. A pre-pass with hard pixels made enlarged
+// art crisper, but it read as over-sharpened next to the original game.
+export function drawIcon(ctx, img, sx, sy, sw, sh, dx, dy, dw, dh) {
+  const t = ctx.getTransform(),
+    scale = Math.hypot(t.a, t.b) || 1,
+    shrink = dw * scale < sw && dh * scale < sh;
+  const before = ctx.imageSmoothingQuality;
+  ctx.imageSmoothingQuality = shrink ? 'high' : 'low';
+  ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+  ctx.imageSmoothingQuality = before;
+}
+
+// An atlas icon drawn once at `w` x `h` CSS pixels at the screen's pixel ratio with drawIcon, cached. Overlays draw
+// it every frame at the same size instead of stretching the atlas themselves.
+const atlasIcons = new Map();
+export function atlasIcon(rect, w, h = w) {
+  const pr = Math.min(devicePixelRatio || 1, 2),
+    key = rect.x + ',' + rect.y + ',' + rect.w + ',' + rect.h + ',' + w + ',' + h + ',' + pr;
+  let cv = atlasIcons.get(key);
+  if (!cv) {
+    if (atlasIcons.size > 2000) atlasIcons.clear();
+    cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.ceil(w * pr));
+    cv.height = Math.max(1, Math.ceil(h * pr));
+    drawIcon(cv.getContext('2d'), atlas, rect.x, rect.y, rect.w, rect.h, 0, 0, cv.width, cv.height);
+    atlasIcons.set(key, cv);
+  }
+  return cv;
 }
 
 export function warmIcons(names) {

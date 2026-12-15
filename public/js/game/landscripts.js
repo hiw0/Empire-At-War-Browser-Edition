@@ -1,12 +1,14 @@
 import { db } from '../gamedata.js';
+import { ScriptProjectile } from './landprojectiles.js';
 import { ScriptHost } from './scripts.js';
-import { costOf, timeOf, isUpgrade, buildsFor } from './land.js';
+import { costOf, timeOf, isUpgrade, buildsFor, isLandProjectile } from './land.js';
 import { Mind, target } from './landbrain.js';
 import { FLAG } from './landgoals.js';
 import { bombingRun, orbitalBombard, garrison, ungarrison, canGarrison } from './landbase.js';
 import { bribeCost, setSide as changeSide } from './landabilities.js';
 import { simRandom } from './simrandom.js';
 import { SPACE_LAYER } from './tacticalcinematics.js';
+import { remember } from './campaignland.js';
 
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const power = q =>
@@ -28,6 +30,22 @@ function march(w, q, x, y, fight = true) {
   q.legs = null;
   w.order(q, o.x, o.y);
   q.march = fight ? { x: o.x, y: o.y } : null;
+}
+
+// A guard order: the squad holds a spot (post) or follows a guarded unit (post.follow), fights what comes within the
+// guard range of it and goes back to it after a chase (World.tickOrders). A structure is guarded from where it stands.
+function guardAt(w, q, x, y, follow = null) {
+  if (later(q, () => guardAt(w, q, x, y, follow))) return;
+  const need = Math.max(1, ...q.members.map(u => u.need || 1)),
+    spot = w.isOpen(x, y, need) ? { x, y } : w.nearestOpen(x, y, need) || w.nearestOpen(x, y);
+  if (!spot) return;
+  q.foe = null;
+  q.march = null;
+  q.leash = null;
+  q.legs = null;
+  q.post = follow ? { x: spot.x, y: spot.y, follow } : { x: spot.x, y: spot.y };
+  const lead = q.members[0];
+  if (lead && Math.hypot(lead.x - spot.x, lead.y - spot.y) > 60) w.order(q, spot.x, spot.y);
 }
 
 class PointThing {
@@ -74,7 +92,7 @@ class PointThing {
   }
 }
 
-class SiteThing {
+export class SiteThing {
   constructor(world, site) {
     this.world = world;
     this.site = site;
@@ -101,6 +119,9 @@ class SiteThing {
   }
   get side() {
     return this.site.base ? this.site.side : this.site.point.side;
+  }
+  get hint() {
+    return this.site.hint || '';
   }
   get player() {
     const w = this.world,
@@ -138,6 +159,13 @@ class LandView {
     this.markersAt = undefined;
     this.markerList = [];
     this.heldPoints = new WeakSet();
+    // Squads a script spawned whose models are still loading. The original makes a spawned unit whole at once, so
+    // the script's own searches find it straight away (Dathomir's intro spawns Tyber Zann, then looks him up with
+    // Find_First_Object in the same step).
+    this.spawned = [];
+  }
+  revealScriptObjects(type) {
+    this.game.revealScriptObjects?.(type);
   }
   scriptMarkers() {
     const w = this.w,
@@ -147,7 +175,7 @@ class LandView {
       const held = this.heldPoints;
       for (const u of w.units) if (u.capturable) held.add(u.capturable);
       const out = w.points.filter(pt => !held.has(pt)).map(pt => this.point(pt));
-      for (const list of w.mapObjects?.values() || []) for (const o of list) if (o?.mapMarker) out.push(o);
+      for (const list of w.mapObjects?.values() || []) for (const o of list) if (o?.mapMarker || o?.mapSite) out.push(o);
       this.markerList = out;
     }
     return this.markerList;
@@ -214,6 +242,10 @@ class LandView {
   }
   recountPop() {}
   removeUnit(q) {
+    if (q instanceof ScriptProjectile) {
+      q.done = q.hidden = true;
+      return;
+    }
     if (q.mapMarker) {
       q.dead = true;
       if (q.prop) {
@@ -253,7 +285,13 @@ class LandView {
   get units() {
     if (this.at !== this.w.time) {
       this.at = this.w.time;
-      this.list = this.w.squads.filter(q => q.members.length && !q.arriving && (q.side >= 0 || !!q.type?.str?.('Lua_Script')));
+      // Neutral objects count too: the engine's object searches see every owner, and story scripts find neutral
+      // characters this way (Find_First_Object("UMP_Chewbacca") on Kessel).
+      this.list = this.w.squads.filter(q => q.members.length && !q.arriving);
+      if (this.spawned.length) {
+        this.spawned = this.spawned.filter(q => !q.dead && q.forming && !this.w.squads.includes(q));
+        this.list.push(...this.spawned);
+      }
     }
     return this.list;
   }
@@ -282,7 +320,7 @@ class LandView {
   }
   site(s) {
     let e = this.points.get(s);
-    if (!e) this.points.set(s, (e = new SiteThing(this.w, s)));
+    if (!e) this.points.set(s, (e = s.thing || new SiteThing(this.w, s)));
     return e;
   }
   openPads(p) {
@@ -368,6 +406,8 @@ class LandView {
       : [];
   }
   cantBuild(b, t, p) {
+    // In the shooter soldiers take the posts: the side's AI does not build on them.
+    if (b.isSite && this.w.shooter) return 'Not available';
     if (b.isSite)
       return !this.w.siteOptions(b.site, p.id).includes(t)
         ? 'Not available'
@@ -377,6 +417,7 @@ class LandView {
     return this.w.cantBuy(b.members[0], t, p.id);
   }
   startBuild(b, t, p) {
+    if (b.isSite && this.w.shooter) return 'Not available';
     return b.isSite ? this.w.startSite(b.site, t, p.id) : this.w.buy(b.members[0], t, p.id);
   }
   ownedCount() {
@@ -419,6 +460,7 @@ class Commander {
         !q.arriving &&
         !q.native &&
         !q.noAI &&
+        !q.loose &&
         !q.members[0].inside &&
         !q.members[0].flies
     );
@@ -499,6 +541,7 @@ export class LandScripts {
       cmd: s.cmd(),
       perceive: (p, name, e) => s.perceive(p, name, e),
       spawnNow: (t, p, at, all) => s.spawnNow(t, p, at, all),
+      spawnFromPool: (t, p, at) => s.spawnFromPool(t, p, at),
       grantUpgrade: (t, p) => game.world.grant(p.id, t),
       targetThing: t => (t.unit && t.unit.squad ? t.unit.squad : t.site ? s.view.site(t.site) : t.point ? s.view.point(t.point) : null)
     }).catch(e => {
@@ -560,6 +603,9 @@ export class LandScripts {
         } else for (const q of l) march(w, q, x, y, !!attack);
       },
       attack: (us, t) => {
+        // A target a script has just spawned is still loading; the original has it whole at once, so the attack
+        // waits for it rather than turning into a walk to its spot (Silri's attack on the governor at Dathomir).
+        if (later(t, () => this.cmd().attack(us, t))) return;
         const all = squads(us).filter(q => !later(q, () => this.cmd().attack([q], t))),
           // an attack on a unit of its own team (a plan sending a task force to a friendly structure) is an attack-move
           // to it: closing on a target it will never shoot would leave the squad pressing into it for good
@@ -573,9 +619,15 @@ export class LandScripts {
           else for (const q of l) w.attack(q, t);
         } else for (const q of l) march(w, q, t.x, t.y, true);
       },
-      guard: (us, t) => {
-        for (const q of squads(us)) {
-          march(w, q, t.x + 25, t.y, true);
+      guard: (us, t, through, spot) => {
+        const list = squads(us),
+          at = t ? { x: t.x, y: t.y } : spot;
+        if (!at || !list.length) return;
+        const follow = t && t.members && !t.structure && !t.isPoint ? t : null,
+          places = list.length > 1 ? w.places(list, at.x, at.y) : null;
+        for (const q of list) {
+          const p = places?.get(q) || at;
+          guardAt(w, q, p.x, p.y, follow);
         }
       },
       stop: us => {
@@ -597,6 +649,7 @@ export class LandScripts {
       },
       hide: (q, on) => {
         q.scriptHidden = on;
+        if (q instanceof ScriptProjectile) q.hidden = w.shotHidden(q);
         for (const u of q.members || []) {
           u.scriptHidden = on;
           if (u.holder) u.holder.visible = !on && !u.inside;
@@ -604,6 +657,7 @@ export class LandScripts {
       },
       face: (q, p) => {
         q.scriptHeading = Math.atan2(p.y - q.y, p.x - q.x);
+        if (q instanceof ScriptProjectile) q.heading = q.scriptHeading;
         if (q.box) q.box = undefined;
         for (const u of q.members || []) {
           u.heading = Math.atan2(p.y - u.y, p.x - u.x);
@@ -614,6 +668,11 @@ export class LandScripts {
         const hostile = !!p && p === w.hostilePlayer,
           side = hostile ? w.wild : w.sidePlayers.indexOf(p);
         if (side < 0) return;
+        if (q instanceof ScriptProjectile) {
+          q.from.side = side;
+          q.player = p;
+          return;
+        }
         if (q.isPoint) {
           const pt = q.point,
             was = pt.side;
@@ -627,6 +686,11 @@ export class LandScripts {
         }
         if (q.mapMarker) {
           q.player = p;
+          return;
+        }
+        if (q.isSite && q.site.base) {
+          q.site.side = side;
+          q.site.options = side < w.factions.length ? buildsFor(q.site.pad, w.factions[side]) : [];
           return;
         }
         if (!q.members) return;
@@ -644,7 +708,7 @@ export class LandScripts {
         for (const u of q.members || []) u.invulnUntil = on ? Infinity : 0;
       },
       teleport: (q, x, y, z) => {
-        if (q.mapMarker) {
+        if (q.mapMarker || q instanceof ScriptProjectile) {
           q.x = x;
           q.y = y;
           if (z !== undefined) q.z = z;
@@ -689,7 +753,13 @@ export class LandScripts {
             u.invulnUntil = 0;
             if (u.inside && u.inside.away) u.inside = null;
             w.hurt(u, u.health + (u.shield || 0) + 1, null);
-          } else w.hurt(u, n, null);
+          } else {
+            // Script damage goes through Make_Invulnerable, as in the engine; the flag stays set.
+            const keep = u.invulnUntil;
+            u.invulnUntil = 0;
+            w.hurt(u, n, null);
+            if (!u.dead) u.invulnUntil = keep;
+          }
         }
       },
       animate: (q, kind, loop, index) => {
@@ -743,6 +813,10 @@ export class LandScripts {
   // With all, every squad the spawn makes (a company can be several), as Spawn_Unit returns them; otherwise the first.
   spawnNow(type, player, at, all = false) {
     const w = this.game.world;
+    if (isLandProjectile(type)) {
+      const shot = w.placeProjectile(type, at, player === w.hostilePlayer ? w.wild : player.id, player);
+      return all ? [shot] : shot;
+    }
     if ([...type.list('Behavior'), ...type.list('LandBehavior')].some(name => /^CAPTURE_POINT$/i.test(name))) {
       // a capture point made by a script (the field base pads EaW-X puts on every reinforcement point) is set up
       // as the map would have placed it, so it can be captured and, if it is a pad, built on
@@ -753,15 +827,39 @@ export class LandScripts {
     const o = w.isOpen(at.x, at.y) ? at : w.nearestOpen(at.x, at.y) || at;
     const hostile = !!player && player === w.hostilePlayer;
     w.spawning = null;
-    w.spawn(type.name, o.x, o.y, 0, hostile ? w.wild : player.id).catch(e => console.warn('script spawn', type.name, e));
+    const done = w.spawn(type.name, o.x, o.y, 0, hostile ? w.wild : player.id).catch(e => console.warn('script spawn', type.name, e));
     const made = w.spawning || [],
       q = made[0],
       by = this.host?.current?.e;
     if (q) q.scriptPosition = { x: o.x, y: o.y, z: at.z, preserveFormation: true };
     if (hostile) for (const s of made) s.native = true;
-    if (q && by && w.onScriptSpawn) w.onScriptSpawn(q, by);
+    if (q && by && w.onScriptSpawn) w.onScriptSpawn(q, by, made);
+    if (made.length && this.view) {
+      this.view.spawned.push(...made);
+      this.view.refresh();
+      done.then(() => this.view.refresh());
+    }
     if (all) return made.slice();
     return q || null;
+  }
+
+  // Spawn_From_Reinforcement_Pool on land. The pool is the side's waiting reinforcements: in a story battle, the
+  // companies that did not land first (Urai Fen at Bespin, where the intro takes him out of the pool beside Tyber).
+  // The company leaves the pool and stands at the spot at once, and the campaign keeps it as that company.
+  spawnFromPool(type, player, at) {
+    const g = this.game,
+      w = g.world,
+      rd = player && w.ready[player.id],
+      same = t => t && t.name.toUpperCase() === type.name.toUpperCase(),
+      i = rd ? rd.findIndex(same) : -1;
+    if (i < 0) return null;
+    rd.splice(i, 1);
+    const book = g.invasionBook,
+      record = book?.waiting.find(r => r.side === player.id && same(r.type));
+    if (record) book.waiting.splice(book.waiting.indexOf(record), 1);
+    const made = this.spawnNow(type, player, at, true) || [];
+    if (record && made.length) remember(book, record.gid, made[0]);
+    return made;
   }
 
   perceive(p, name, e) {
@@ -807,6 +905,9 @@ export class LandScripts {
   }
 
   update(dt) {
+    const world = this.game.world;
+    const first = world.shots.length;
     this.host.update(dt);
+    if (world.shots.length > first) world.stepNewScriptShots(first);
   }
 }

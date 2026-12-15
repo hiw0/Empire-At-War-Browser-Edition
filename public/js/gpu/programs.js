@@ -1,5 +1,6 @@
 import * as THREE from '../../vendor/three/build/three.module.js';
 import { env } from './env.js';
+import { MAX_TEXTURES, MAX_REGISTERS } from '../d3d9/limits.js';
 
 export const PASS_WGSL = `
 struct Pass {
@@ -64,7 +65,8 @@ const MODEL_DEFINES = [
   'SKINNED',
   'INSTSKIN',
   'REFLECT',
-  'SELF_SHADOW'
+  'SELF_SHADOW',
+  'SKYDOME'
 ];
 const LIGHTING_KEYS = [
   'sunDir',
@@ -86,12 +88,7 @@ const LIGHTING_KEYS = [
   'fowSide'
 ];
 
-function modelCode(D, instanced, depth, turned = false) {
-  const L = [];
-  const on = k => !!D[k];
-  L.push(
-    PASS_WGSL,
-    `
+export const MODEL_DRAW_WGSL = `
 struct Draw {
   model: mat4x4f, modelView: mat4x4f,
   colorization: vec4f, tint: vec4f,
@@ -102,13 +99,37 @@ struct Draw {
   ghost: f32, dissolve: f32, time: f32, detailScale: f32,
   instBase: u32, tintBase: u32, boneBase: u32, alphaRef: f32,
 }
+@group(2) @binding(0) var<uniform> D: Draw;
+`;
+
+// Skydome.fx as the original game draws it (SKYDOME_GLSL in model.js); the cloud texture takes the gloss slot and
+// CloudScrollRate and CloudScale the uvScrollRate one.
+const SKYDOME_WGSL = `
+fn skyHarmonic(n: vec3f, d: vec3f) -> f32 {
+  let x = dot(n, d);
+  return 0.25 + 0.5 * x + 0.3125 * (1.5 * x * x - 0.5);
+}
+fn skyIrradiance(n: vec3f) -> vec3f {
+  return 0.5 * (P.sunColor * skyHarmonic(n, P.sunDir) + P.fillColor * skyHarmonic(n, P.fillDir) + P.fillColor2 * skyHarmonic(n, P.fillDir2) + P.ambient);
+}
+fn skydomeColour(base: vec3f, cloud: vec4f, vertexColor: vec4f, normal: vec3f) -> vec3f {
+  let light = clamp(skyIrradiance(-normal) * vertexColor.rgb + D.emissive, vec3f(0.0), vec3f(1.0));
+  return clamp(mix(base, cloud.rgb, cloud.a * vertexColor.a) * light * 2.0, vec3f(0.0), vec3f(1.0));
+}`;
+
+function modelCode(D, instanced, depth, turned = false) {
+  const L = [];
+  const on = k => !!D[k];
+  L.push(
+    PASS_WGSL,
+    MODEL_DRAW_WGSL,
+    `
 @group(1) @binding(0) var mapT: texture_2d<f32>;
 @group(1) @binding(1) var mapS: sampler;
 @group(1) @binding(2) var normalT: texture_2d<f32>;
 @group(1) @binding(3) var normalS: sampler;
 @group(1) @binding(4) var glossT: texture_2d<f32>;
 @group(1) @binding(5) var glossS: sampler;
-@group(2) @binding(0) var<uniform> D: Draw;
 `
   );
   if (on('REFLECT'))
@@ -147,11 +168,13 @@ struct VOut {
   ${on('USE_VCOLOR') ? '@location(6) vColor: vec4f,' : ''}
   ${on('DETAIL') ? '@location(7) vObjPos: vec3f,' : ''}
   ${on('NEBULA') ? '@location(8) vShade: vec3f,' : ''}
+  ${on('SKYDOME') ? '@location(9) vCloudUv: vec2f,' : ''}
 }
 @vertex fn vs(i: VIn) -> VOut {
   var o: VOut;
   o.vUv = i.uv + D.uvScroll;
   ${on('NATIVE_MESH_ADDITIVE') ? 'o.vUv += D.time * D.uvScrollRate;' : ''}
+  ${on('SKYDOME') ? 'o.vCloudUv = vec2f(i.uv.x + D.time * D.uvScrollRate.x, i.uv.y) * D.uvScrollRate.y;' : ''}
   ${
     on('SKINNED')
       ? `let bi = ${on('INSTSKIN') ? 'i.ii' : '0u'};
@@ -223,6 +246,7 @@ fn sunlit(wp: vec3f, n: vec3f) -> f32 {
   let e = min(p.xy, 1.0 - p.xy);
   return mix(1.0, s, smoothstep(0.0, 0.06, min(e.x, e.y)));
 }`);
+  if (on('SKYDOME')) L.push(SKYDOME_WGSL);
   if (on('DETAIL'))
     L.push(`
 fn dHash(p0: vec3f) -> f32 { var p = fract(fma(p0, vec3f(0.3183099), vec3f(0.1))); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
@@ -252,10 +276,12 @@ fn rock(p: vec3f) -> f32 {
   ${on('COLORIZE') ? 'albedo = mix(albedo, albedo * D.colorization.rgb, base.a);' : ''}
 `);
   if (on('UNLIT')) {
+    const skyVertexColor = on('USE_VCOLOR') ? 'v.vColor' : 'vec4f(1.0)';
     L.push(`
   var col = albedo * D.diffuse;
   var a = base.a;
-  ${on('USE_VCOLOR') ? 'col *= v.vColor.rgb; a *= v.vColor.a;' : ''}
+  ${on('SKYDOME') ? `col = skydomeColour(albedo, textureSample(glossT, glossS, v.vCloudUv), ${skyVertexColor}, normalize(v.vNormal)) * D.diffuse; a = ${skyVertexColor}.a;` : ''}
+  ${on('USE_VCOLOR') && !on('SKYDOME') ? 'col *= v.vColor.rgb; a *= v.vColor.a;' : ''}
   let oc = objectTint(D.tint) * objectTint(v.vTint);
   col *= oc.rgb;
   a *= oc.a;
@@ -406,7 +432,8 @@ const model = {
   layout: [...texBinding(0), ...texBinding(2), ...texBinding(4)],
   textures(m) {
     const U = m.uniforms;
-    return [U.map && U.map.value, U.normalMap && U.normalMap.value, U.glossMap && U.glossMap.value];
+    const glossSlot = U.glossMap || U.skyCloudMap;
+    return [U.map && U.map.value, U.normalMap && U.normalMap.value, glossSlot && glossSlot.value];
   },
   params(m, f, o) {
     const U = m.uniforms;
@@ -419,7 +446,8 @@ const model = {
     col3(f, o + 16, U.nebulaWave ? U.nebulaWave.value : U.specular && U.specular.value);
     f[o + 19] = num(U.glow);
     const s = U.uvScroll && U.uvScroll.value,
-      r = U.uvScrollRate && U.uvScrollRate.value;
+      scrollRate = U.uvScrollRate || U.skyCloudScroll,
+      r = scrollRate && scrollRate.value;
     f[o + 20] = s ? s.x : 0;
     f[o + 21] = s ? s.y : 0;
     f[o + 22] = r ? r.x : 0;
@@ -435,6 +463,53 @@ const model = {
     if (m.defines.INSTSKIN) return U.boneTex && U.boneTex.value ? U.boneTex.value.image.data : null;
     return U.boneMatrices && U.boneMatrices.value;
   }
+};
+
+// A mod's own compiled effect, translated (d3d9/material.js). The material carries all of it (its WGSL, constant
+// registers and textures as uniforms), so a renderer in a worker draws it as well: the model's draw block and
+// instances, the registers in a block of their own.
+const d3d9Effect = {
+  name: 'd3d9Effect',
+  match: m => !!(m.isShaderMaterial && m.defines && m.defines.D3D9_EFFECT && m.uniforms && m.uniforms.sw_wgsl),
+  // (the pass lighting: the material's own light directions are in its block)
+  light: () => null,
+  key: (m, instanced) => 'd3d9|' + m.defines.D3D9_EFFECT + (instanced ? '|I' : ''),
+  code: (m, instanced) => (instanced ? m.uniforms.sw_wgslInstanced : m.uniforms.sw_wgsl).value,
+  attributes(m) {
+    const vertex = [
+      ['position', 3, 0],
+      ['normal', 3, 1],
+      ['uv', 2, 2],
+      ['tangent', 3, 3],
+      ['binormal', 3, 4]
+    ];
+    if (m.defines.USE_VCOLOR) vertex.push(['color', 4, 5]);
+    if (m.defines.SKINNED) vertex.push(['skinIndex', 4, 6], ['skinWeight', 4, 7]);
+    return { vertex, instance: [] };
+  },
+  storage: true,
+  modelView: false,
+  bones: m => !!(m.defines && m.defines.SKINNED),
+  boneSource: m => model.boneSource(m),
+  layout: [
+    ...Array.from({ length: MAX_TEXTURES }, (_, slot) => texBinding(slot * 2)).flat(),
+    { binding: MAX_TEXTURES * 2, visibility: 3, buffer: { type: 'uniform' } }
+  ],
+  textures: m => Array.from({ length: MAX_TEXTURES }, (_, slot) => m.uniforms['sw_tex' + slot]?.value || null),
+  block: {
+    size: 2 * MAX_REGISTERS * 16 + 16 + 3 * 16,
+    fill(m, f32) {
+      f32.set(m.uniforms.sw_vc.value, 0);
+      f32.set(m.uniforms.sw_pc.value, MAX_REGISTERS * 4);
+      const scale = m.uniforms.lightScale?.value;
+      f32.set(scale ? [scale.x, scale.y, scale.z, scale.w] : [1, 1, 1, 1], MAX_REGISTERS * 8);
+      ['sunDir', 'fillDir', 'fillDir2'].forEach((key, i) => {
+        const d = m.uniforms[key]?.value;
+        if (d) f32.set([d.x, d.y, d.z, 0], MAX_REGISTERS * 8 + 4 + i * 4);
+      });
+    }
+  },
+  params: model.params
 };
 
 const TERRAIN_SLOTS = 64;
@@ -622,9 +697,10 @@ ${SOFT_WGSL}
   if (i.slot >= 0.0) {
     let row = clamp(i32(i.slot + 0.5), 0, i32(textureDimensions(framesT).y) - 1);
     let fa = textureLoad(framesT, vec2i(0, row), 0); let fb = textureLoad(framesT, vec2i(1, row), 0);
-    let cr = cos(fa.w); let sr = sin(fa.w); let co = cos(fb.x); let so = sin(fb.x);
-    let lx = at.x * co + at.z * so; let lz = at.z * co - at.x * so;
-    at = vec3f(fa.x + cr * lx - sr * at.y, fa.y + sr * lx + cr * at.y, fa.z + lz);
+    let cr = cos(fa.w); let sr = sin(fa.w); let co = cos(fb.x); let so = sin(fb.x); let cq = cos(fb.y); let sq = sin(fb.y);
+    let lx = at.x * co + at.z * so; let rz = at.z * co - at.x * so;
+    let ly = at.y * cq + rz * sq; let lz = rz * cq - at.y * sq;
+    at = vec3f(fa.x + cr * lx - sr * ly, fa.y + sr * lx + cr * ly, fa.z + lz);
   }
   var mv = P.view * vec4f(at, 1.0);
   if (i.dir.w > 0.0) {
@@ -810,11 +886,7 @@ export function simple(spec) {
   };
 }
 
-const decals = simple({
-  name: 'decals',
-  match: m => m.isShaderMaterial && !!m.uniforms && !!m.uniforms.sheet && !!m.uniforms.strip0,
-  params: [['sunDir', 'c3']],
-  textures: ['sheet', 'strip0', 'strip1', 'strip2', 'strip3', 'strip4'],
+const decalAttributes = {
   vertex: () => [
     ['position', 3, 0],
     ['uv', 2, 1]
@@ -823,8 +895,9 @@ const decals = simple({
     ['instanceMatrix', 16, 8],
     ['uvRect', 4, 2],
     ['look', 3, 3]
-  ],
-  code: () => `
+  ]
+};
+const decalVertex = `
 struct VIn { @location(0) position: vec3f, @location(1) uv: vec2f, @location(2) uvRect: vec4f, @location(3) look: vec3f,
   @location(8) im0: vec4f, @location(9) im1: vec4f, @location(10) im2: vec4f, @location(11) im3: vec4f }
 struct VOut { @builtin(position) pos: vec4f, @location(0) vUv: vec2f, @location(1) vLook: vec3f, @location(2) vT: vec3f, @location(3) vB: vec3f, @location(4) vN: vec3f, @location(5) vFlip: f32 }
@@ -836,7 +909,36 @@ struct VOut { @builtin(position) pos: vec4f, @location(0) vUv: vec2f, @location(
   o.vT = normalize(m[0]); o.vB = normalize(m[1]); o.vN = normalize(cross(m[0], m[1]));
   o.pos = glDepth(P.proj * P.view * D.model * im * vec4f(i.position, 1.0));
   return o;
-}
+}`;
+
+const coloredDecals = simple({
+  ...decalAttributes,
+  name: 'coloredDecals',
+  match: material => material.isShaderMaterial && !!material.uniforms?.sheet && !!material.uniforms.ambient,
+  textures: ['sheet'],
+  code: () => decalVertex + `
+@fragment fn fs(v: VOut) -> @location(0) vec4f {
+  let texel = textureSample(sheetT, sheetS, v.vUv);
+  let intensity = floor(clamp(v.vLook.x, 0.0, 1.0) * 255.0) / 255.0;
+  if (v.vLook.z > 0.5) { return vec4f(texel.rgb * intensity, 0.0); }
+  var color = texel.rgb;
+  if (v.vLook.y > 0.5) {
+    let light = P.ambient + P.sunColor * max(0.0, dot(v.vN, P.sunDir))
+      + P.fillColor * max(0.0, dot(v.vN, P.fillDir)) + P.fillColor2 * max(0.0, dot(v.vN, P.fillDir2));
+    color = min(vec3f(1.0), color * 2.0 * clamp(light, vec3f(0.0), vec3f(1.0)));
+  }
+  let alpha = texel.a * intensity;
+  return vec4f(color * alpha, alpha);
+}`
+});
+
+const decals = simple({
+  ...decalAttributes,
+  name: 'decals',
+  match: m => m.isShaderMaterial && !!m.uniforms && !!m.uniforms.sheet && !!m.uniforms.strip0,
+  params: [['sunDir', 'c3']],
+  textures: ['sheet', 'strip0', 'strip1', 'strip2', 'strip3', 'strip4'],
+  code: () => decalVertex + `
 @fragment fn fs(v: VOut) -> @location(0) vec4f {
   let t0 = textureSample(sheetT, sheetS, v.vUv);
   let t1 = textureSample(strip0T, strip0S, v.vUv.yx); let t2 = textureSample(strip1T, strip1S, v.vUv.yx);
@@ -919,12 +1021,15 @@ const skydome = simple({
   ],
   code: () => `
 struct VIn { @location(0) position: vec3f, @location(1) uv: vec2f }
-struct VOut { @builtin(position) pos: vec4f, @location(0) vUv: vec2f }
-@vertex fn vs(i: VIn) -> VOut { var o: VOut; o.vUv = i.uv; o.pos = glDepth(P.proj * D.modelView * vec4f(i.position, 1.0)); return o; }
+struct VOut { @builtin(position) pos: vec4f, @location(0) vUv: vec2f, @location(1) vDir: vec3f }
+@vertex fn vs(i: VIn) -> VOut { var o: VOut; o.vUv = i.uv; o.vDir = (D.model * vec4f(i.position, 1.0)).xyz - P.cameraPosition; o.pos = glDepth(P.proj * D.modelView * vec4f(i.position, 1.0)); return o; }
 @fragment fn fs(v: VOut) -> @location(0) vec4f {
   let base = textureSample(mapT, mapS, v.vUv).rgb;
   let c = textureSample(cloudsT, cloudsS, v.vUv * D.cloudScale + vec2f(D.time * D.cloudRate, 0.0));
-  return vec4f(base + c.rgb * c.a * 0.35, 1.0);
+  var col = base + c.rgb * c.a * 0.35;
+  // the map's fog toward the horizon (see SKY_HAZE in terrain.js)
+  if (P.fogRange.y > 0.0) { col = mix(col, P.fogTint, 1.0 - smoothstep(-0.02, 0.2, normalize(v.vDir).z)); }
+  return vec4f(col, 1.0);
 }`
 });
 
@@ -1167,7 +1272,14 @@ const laserOut = `
   let t = textureSample(mapT, mapS, v.vUv);
   return vec4f(t.rgb * v.vTint * t.a, 1.0);
 }`;
-const laserBeam = simple({
+const laserOverOut = `
+@fragment fn fs(v: VOut) -> @location(0) vec4f {
+  let t = textureSample(mapT, mapS, v.vUv);
+  let c = t.rgb * v.vTint * t.a; let m = max(c.r, max(c.g, c.b));
+  let a = clamp(m * 1.6, 0.0, 1.0);
+  return vec4f(c / max(m, 1e-3) * a, a);
+}`;
+const beamSpec = {
   name: 'laserBeam',
   textures: ['map'],
   params: [
@@ -1191,18 +1303,32 @@ const laserBeam = simple({
   let h = P.view * vec4f(i.center.xyz, 1.0); let f = normalize((P.view * vec4f(i.dir.xyz, 0.0)).xyz);
   let s = i.dir.w * max(0.0, 1.0 + (max(0.0, -h.z) * D.depthSpan.x - D.depthSpan.y) * D.zScale);
   let A = h.xyz + f * i.center.w * 0.5; let B = h.xyz - f * i.center.w * 0.5;
-  let sd = B.xy - A.xy; let sl = length(sd); let p = vec3f(select(vec2f(1.0, 0.0), vec2f(-sd.y, sd.x) / sl, sl > 1e-5), 0.0);
+  // the width runs across the bolt as seen on screen (the two ends projected), or a bolt flying toward or away from
+  // the eye is drawn as a slanted band
+  var sd = B.xy / max(-B.z, 1e-3) - A.xy / max(-A.z, 1e-3); var sl = length(sd);
+  if (sl < 1e-6) { sd = B.xy - A.xy; sl = length(sd); }
+  let p = vec3f(select(vec2f(1.0, 0.0), vec2f(-sd.y, sd.x) / sl, sl > 1e-6), 0.0);
+  // the rounded ends reach out along the bolt as seen on screen, so a climbing or diving bolt keeps full ends
+  let cap = select(f, vec3f(-sd / sl, 0.0), sl > 1e-6);
   let c = i32(i.position.x + 0.5);
-  var P3 = B - f * s; var uv = vec2f(0.0, 1.0);
-  if (c == 0) { P3 = A + f * s; uv = vec2f(1.0, 0.0); } else if (c == 1) { P3 = A + p * s; uv = vec2f(0.5, 0.0); } else if (c == 2) { P3 = A - p * s; uv = vec2f(1.0, 0.5); }
+  var P3 = B - cap * s; var uv = vec2f(0.0, 1.0);
+  if (c == 0) { P3 = A + cap * s; uv = vec2f(1.0, 0.0); } else if (c == 1) { P3 = A + p * s; uv = vec2f(0.5, 0.0); } else if (c == 2) { P3 = A - p * s; uv = vec2f(1.0, 0.5); }
   else if (c == 3) { P3 = B + p * s; uv = vec2f(0.0, 0.5); } else if (c == 4) { P3 = B - p * s; uv = vec2f(0.5, 1.0); }
   o.vUv = i.cell.xy + uv * i.cell.z;
   o.pos = glDepth(P.proj * vec4f(P3, 1.0));
   return o;
 }` +
     laserOut
+};
+const laserBeam = simple(beamSpec);
+// the same bolts painted over the scene (LaserBatch over): for a daytime sky
+const laserBeamOver = simple({
+  ...beamSpec,
+  name: 'laserBeamOver',
+  match: m => m.isShaderMaterial && onlyLaser(m) && m.name === 'laserBeamOver' && m.vertexShader.startsWith(LASER_HEAD),
+  code: () => beamSpec.code().replace(laserOut, laserOverOut)
 });
-const laserKite = simple({
+const kiteSpec = {
   name: 'laserKite',
   textures: ['map'],
   params: [
@@ -1225,7 +1351,10 @@ const laserKite = simple({
   o.vTint = i.tint;
   let h = P.view * vec4f(i.center.xyz, 1.0); let f = (P.view * vec4f(i.dir.xyz, 0.0)).xyz;
   let s = i.dir.w * max(0.0, 1.0 + (max(0.0, -h.z) * D.depthSpan.x - D.depthSpan.y) * D.zScale);
-  let fl = length(f.xy); let back = select(vec2f(0.0, -1.0), -f.xy / fl, fl > 1e-5); let side = vec2f(-back.y, back.x);
+  let fl = length(f.xy);
+  // the bolt's direction on screen, with perspective (f.xy alone skews a bolt moving toward or away from the eye)
+  let sd = f.xy * -h.z + h.xy * f.z; let sl = length(sd);
+  let back = select(select(vec2f(0.0, -1.0), -f.xy / fl, fl > 1e-5), -sd / sl, sl > 1e-5); let side = vec2f(-back.y, back.x);
   let k = max(1.0, i.center.w * fl);
   let c = i32(i.position.x + 0.5);
   var off = -back * s; var uv = vec2f(1.0, 1.0);
@@ -1235,6 +1364,14 @@ const laserKite = simple({
   return o;
 }` +
     laserOut
+};
+const laserKite = simple(kiteSpec);
+// the same bolts painted over the scene (LaserBatch over): for a daytime sky
+const laserKiteOver = simple({
+  ...kiteSpec,
+  name: 'laserKiteOver',
+  match: m => m.isShaderMaterial && onlyLaser(m) && m.name === 'laserKiteOver' && m.vertexShader.startsWith(LASER_HEAD),
+  code: () => kiteSpec.code().replace(laserOut, laserOverOut)
 });
 
 const modelReflect = {
@@ -1296,6 +1433,7 @@ fn bayLit(wp: vec3f, n: vec3f) -> f32 {
 });
 
 export const families = [
+  d3d9Effect,
   model,
   modelReflect,
   terrain,
@@ -1303,6 +1441,7 @@ export const families = [
   basic,
   baySurface,
   decals,
+  coloredDecals,
   shield,
   skydome,
   pills,
@@ -1313,5 +1452,7 @@ export const families = [
   lava,
   ice,
   laserBeam,
-  laserKite
+  laserBeamOver,
+  laserKite,
+  laserKiteOver
 ];

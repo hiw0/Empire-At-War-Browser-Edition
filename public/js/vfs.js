@@ -18,6 +18,24 @@ const keyOf = path => String(path).replace(/[\\/]+/g, '\\').toUpperCase();
 
 const cache = new Map();
 
+// Files the page hands out itself, ahead of the mods and the game: a bonus mission's own plots and scripts. A worker
+// reads them through the page (see spacemirror's answerFile).
+const provided = new Map();
+const uncache = k => {
+  for (const c of [...cache.keys()]) if (keyOf(c.split('|')[0]) === k) cache.delete(c);
+};
+export function provideFile(path, text) {
+  const k = keyOf(path);
+  provided.set(k, new TextEncoder().encode(text).buffer);
+  uncache(k);
+}
+export function clearProvided() {
+  for (const k of provided.keys()) uncache(k);
+  provided.clear();
+}
+export const providedFile = k => provided.get(k);
+export const hasProvided = () => provided.size > 0;
+
 const there = r => r.ok && r.status !== 204;
 
 const base = () => globalThis.SWR_BASE || '';
@@ -58,8 +76,10 @@ function fetchOff(u) {
 function fetchNow(u) {
   if (worker === null) {
     try {
+      // only the page fetches through a worker: a thread such as the battle's is off the page already, and a worker
+      // inside a worker does not start in the desktop app's WebView2
       worker =
-        typeof Worker !== 'undefined' && typeof location !== 'undefined'
+        typeof Worker !== 'undefined' && typeof document !== 'undefined'
           ? new Worker(new URL('./fetchworker.js', import.meta.url), { type: 'module' })
           : false;
       if (worker) {
@@ -95,7 +115,10 @@ export function fetchBinary(path, { language, keep = true } = {}) {
   let p = cache.get(key);
   if (!p) {
     const own = () => fetchOff(url(path, language));
-    p = overlay.then(o => (o ? o.read(keyOf(path), language) : undefined)).then(b => (b !== undefined ? b : own()));
+    const mine = provided.get(keyOf(path));
+    p = mine
+      ? Promise.resolve(mine)
+      : overlay.then(o => (o ? o.read(keyOf(path), language) : undefined)).then(b => (b !== undefined ? b : own()));
     cache.set(key, p);
     open.add(path);
     p.finally(() => open.delete(path)).catch(() => {});
@@ -151,14 +174,29 @@ export async function fetchText(path) {
 }
 
 export const assetUrl = url;
+// A whole media file in memory, as an object URL (null when there is no such file). Streaming a track instead would
+// compete with the asset loads of a battle or galaxy for the service worker, and a stalled read mid-song cut it off.
+// The caller revokes the URL when the track is done.
+const MEDIA_TYPES = { MP3: 'audio/mpeg', WAV: 'audio/wav', OGG: 'audio/ogg' };
 export async function mediaUrl(path) {
   const o = await overlay,
-    b = o ? await o.read(keyOf(path)) : undefined;
-  return b ? URL.createObjectURL(new Blob([b])) : url(path);
+    type = MEDIA_TYPES[String(path).split('.').pop().toUpperCase()] || '';
+  let b = o ? await o.read(keyOf(path)) : undefined;
+  if (b === undefined) {
+    const r = await fetch(url(path)).catch(() => null);
+    b = r && there(r) ? await r.arrayBuffer().catch(() => null) : null;
+  }
+  return b && b.byteLength ? URL.createObjectURL(new Blob([b], { type })) : null;
 }
 export const loadedMods = () => overlay.then(o => (o ? o.names : []));
 export function fetchGameFile(path) {
   return overlay.then(o => (o ? o.readGame(keyOf(path)) : undefined)).then(b => (b !== undefined ? b : fetchOff(url(path))));
+}
+// The original game's copy of a file, without any mod's (undefined or null when the game has none).
+export function fetchBaseFile(path) {
+  return overlay
+    .then(o => (o ? o.readGame(keyOf(path)) : undefined))
+    .then(b => (b !== undefined ? b : fetchOff(url(path).replace(/(\?|$)/, m => (m ? '?base&' : '?base')))));
 }
 export async function modInfo(path) {
   const o = await overlay,

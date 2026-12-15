@@ -9,6 +9,7 @@ import { fetchBinary } from './vfs.js';
 import { planetEnvironment } from './planetlighting.js';
 import { env as gpuEnv } from './gpu/env.js';
 import { skyAtlas } from './skyreflect.js';
+import { loadModEffect, modEffectNow, effectUniforms } from './d3d9/material.js';
 
 const noShadow = new THREE.DepthTexture(1, 1);
 noShadow.compareFunction = THREE.LessEqualCompare;
@@ -39,7 +40,13 @@ export const lighting = {
       return t;
     })()
   },
-  fowSide: { value: 0 }
+  fowSide: { value: 0 },
+  // the land map's cloud shadow texture and where it lies: (drift x, drift y, tile size), tile 0 for none
+  cloudMap: { value: null },
+  cloudAt: { value: new THREE.Vector3(0, 0, 0) },
+  // the map's own lights as the original game hands them to its effects, when the colours above are our own look
+  // rather than the map's (land): { lights: [{ direction, color, specular }] (sun, fill, fill), ambient }, or null
+  mapLights: { value: null }
 };
 export const boltLights = {
   boltAt: { value: Array.from({ length: 16 }, () => new THREE.Vector4()) },
@@ -48,12 +55,12 @@ export const boltLights = {
 };
 gpuEnv.bolts = boltLights;
 const lightingAtStart = Object.fromEntries(
-  Object.entries(lighting).map(([k, u]) => [k, u.value?.isTexture || typeof u.value !== 'object' ? u.value : u.value.clone()])
+  Object.entries(lighting).map(([k, u]) => [k, u.value === null || u.value?.isTexture || typeof u.value !== 'object' ? u.value : u.value.clone()])
 );
 export function resetLighting() {
   for (const [k, v] of Object.entries(lightingAtStart)) {
     const u = lighting[k];
-    if (v?.isTexture || typeof v !== 'object') u.value = v;
+    if (v === null || v?.isTexture || typeof v !== 'object') u.value = v;
     else if (u.value?.constructor === v.constructor) u.value.copy(v);
     else u.value = v.clone();
   }
@@ -81,6 +88,22 @@ const FOW_DIMMED =/^(terrainmeshgloss|terrainmeshbump|batchmeshgloss|batchmeshal
 const ALPHA = /alpha|tree\.fx|grass/;
 const UNLIT = /skydome|nebula/;
 
+// Skydome.fx as the original game draws it: the vertex colour times the map's spherical-harmonic light on the
+// inward normal, plus the material's Emissive, lights the base texture blended toward CloudTexture by the cloud alpha
+// times the vertex alpha, doubled. Sky models keep the sky dark or bright with these vertex colours and alphas.
+const SKYDOME_GLSL = `
+float skyHarmonic(vec3 n, vec3 d) {
+  float x = dot(n, d);
+  return 0.25 + 0.5 * x + 0.3125 * (1.5 * x * x - 0.5);
+}
+vec3 skyIrradiance(vec3 n) {
+  return 0.5 * (sunColor * skyHarmonic(n, sunDir) + fillColor * skyHarmonic(n, fillDir) + fillColor2 * skyHarmonic(n, fillDir2) + ambient);
+}
+vec3 skydomeColour(vec3 base, vec4 cloud, vec4 vertexColor, vec3 normal) {
+  vec3 light = clamp(skyIrradiance(-normal) * vertexColor.rgb + emissive, 0.0, 1.0);
+  return clamp(mix(base, cloud.rgb, cloud.a * vertexColor.a) * light * 2.0, 0.0, 1.0);
+}`;
+
 const VERT = `
 attribute vec3 tangent;
 attribute vec3 binormal;
@@ -103,7 +126,14 @@ attribute vec4 instanceTint;
 uniform vec2 uvScroll;
 #ifdef NATIVE_MESH_ADDITIVE
 uniform vec2 uvScrollRate;
+#endif
+#if defined(NATIVE_MESH_ADDITIVE) || defined(SKYDOME)
 uniform float time;
+#endif
+#ifdef SKYDOME
+// x: the material's CloudScrollRate, y: its CloudScale
+uniform vec2 skyCloudScroll;
+varying vec2 vCloudUv;
 #endif
 #ifdef NEBULA
 uniform vec3 nebulaWave;
@@ -124,6 +154,9 @@ void main() {
   vUv = uv + uvScroll;
 #ifdef NATIVE_MESH_ADDITIVE
   vUv += time * uvScrollRate;
+#endif
+#ifdef SKYDOME
+  vCloudUv = vec2(uv.x + time * skyCloudScroll.x, uv.y) * skyCloudScroll.y;
 #endif
 #ifdef SKINNED
   mat4 skin = boneAt(skinIndex.x) * skinWeight.x + boneAt(skinIndex.y) * skinWeight.y
@@ -173,6 +206,10 @@ uniform sampler2D map;
 uniform sampler2D normalMap;
 #if defined(GLOSSMAP) || defined(SPECGLOW)
 uniform sampler2D glossMap;
+#endif
+#ifdef SKYDOME
+uniform sampler2D skyCloudMap;
+varying vec2 vCloudUv;
 #endif
 uniform vec3 sunDir, sunColor, sunSpecular, fillDir, fillColor, fillDir2, fillColor2, ambient;
 uniform float fillWrap;
@@ -229,6 +266,9 @@ uniform vec4 colorization;
 uniform vec3 emissive, diffuse, specular;
 uniform float shininess, opacity, glow;
 uniform vec4 tint;
+#ifdef SKYDOME
+${SKYDOME_GLSL}
+#endif
 varying vec4 vTint;
 vec3 tinted(vec3 c, vec4 t) { return t.a < 0.0 ? c : mix(c, t.rgb, t.a); }
 vec4 objectTint(vec4 t) { return t.a < 0.0 ? vec4(t.rgb, t.a + 2.0) : vec4(1.0); }
@@ -271,9 +311,18 @@ void main() {
   albedo = skyAt(reflect(normalize(vWorldPos - cameraPosition), normalize(vNormal) * (gl_FrontFacing ? 1.0 : -1.0)));
   base.a = 1.0;
   #endif
+  #ifdef SKYDOME
+  #ifdef USE_VCOLOR
+  vec4 skyVertexColor = vColor;
+  #else
+  vec4 skyVertexColor = vec4(1.0);
+  #endif
+  albedo = skydomeColour(albedo, texture2D(skyCloudMap, vCloudUv), skyVertexColor, normalize(vNormal));
+  base.a = skyVertexColor.a;
+  #endif
   vec3 col = albedo * diffuse;
   float a = base.a;
-  #ifdef USE_VCOLOR
+  #if defined(USE_VCOLOR) && !defined(SKYDOME)
   col *= vColor.rgb; a *= vColor.a;
   #endif
   vec4 oc = objectTint(tint) * objectTint(vTint);
@@ -404,9 +453,12 @@ function makePlanetMaterial(p) {
   const selected = planetEffectInfo().then(effect => {
     const technique = selectEffectTechnique(effect, detail, { validate: t => [0, 2, 3].includes(effectLOD(t.annotations.LOD)) });
     const lod = technique ? effectLOD(technique.annotations.LOD) : detail >= 3 ? 3 : detail >= 2 ? 2 : 0;
-    m.defines = definesFor(lod);
+    // (a planet drawn with a mod's own effect keeps that effect's program)
+    if (!m.userData.modEffect) {
+      m.defines = definesFor(lod);
+      m.needsUpdate = true;
+    }
     m.userData.planetTechnique = technique?.name || '';
-    m.needsUpdate = true;
     return { effect, technique, lod };
   });
   const tex = (name, sampler, stage) => {
@@ -577,7 +629,8 @@ void main() {
 }`;
 export const programSources = { VERT, FRAG, DEPTH_FRAG };
 const depthTwins = new WeakMap();
-export function depthMaterial(m) {
+export function depthMaterial(material) {
+  const m = depthSources.get(material) || material;
   if (!m || !m.isShaderMaterial || !m.userData || !m.userData.depthOk || m.depthWrite === false || m.vertexShader !== VERT) return null;
   let d = depthTwins.get(m);
   if (d && (d.uniforms !== m.uniforms || d.defines !== m.defines)) d = null;
@@ -663,6 +716,7 @@ function makeMaterial(mat, format, teamColor, selfShadow = false) {
   if (shader === 'meshshield.fx') {
     m = makeShieldMaterial(p, format);
     materialCache.set(key, m);
+    useModEffect(m, shader, p, format, teamColor, skinned);
     return m;
   }
   if (shader === 'planet.fx') {
@@ -670,6 +724,7 @@ function makeMaterial(mat, format, teamColor, selfShadow = false) {
     m.userData.additive = false;
     m.userData.alpha = false;
     materialCache.set(key, m);
+    useModEffect(m, shader, p, format, teamColor, skinned, true);
     return m;
   }
   const additive = ADDITIVE.test(shader),
@@ -693,6 +748,8 @@ function makeMaterial(mat, format, teamColor, selfShadow = false) {
   else if (p.GlossTexture && !unlit) defines.GLOSSMAP = 1;
   else if (shader.includes('gloss')) defines.GLOSS = 1;
   if (format.endsWith('C')) defines.USE_VCOLOR = 1;
+  const skydome = shader === 'skydome.fx';
+  if (skydome) defines.SKYDOME = 1;
   if (FOW_DIMMED.test(shader) && p.FowDimAllowed !== 0 && p.FowDimAllowed !== false) defines.FOW_DIM = 1;
   const rocky = !unlit && /asteroid/i.test(p.BaseTexture || '');
   if (rocky) defines.DETAIL = 1;
@@ -738,6 +795,7 @@ function makeMaterial(mat, format, teamColor, selfShadow = false) {
         : {}),
       ...(nebula ? { nebulaWave: { value: new THREE.Vector3(p.DistortionScale ?? 0, p.SFreq ?? 0, p.TFreq ?? 0) } } : {}),
       ...(rocky ? { detailScale: { value: 0.09 } } : {}),
+      ...(skydome ? skydomeUniforms(p) : {}),
       ...(defines.REFLECT ? { skyAtlas } : {}),
       ...(skinned ? { boneMatrices: { value: IDENTITY_BONES } } : {})
     },
@@ -768,6 +826,224 @@ function makeMaterial(mat, format, teamColor, selfShadow = false) {
   if (skinned && !alpha) skinBatchable.add(m);
   materialCache.set(key, m);
   hideWithoutShader(shader, m);
+  useModEffect(m, shader, p, format, teamColor, skinned);
+  return m;
+}
+
+// The cloud layer of Skydome.fx (the shader's defaults where the material leaves CloudScrollRate or CloudScale out).
+function skydomeUniforms(params) {
+  const cloudTexture = params.CloudTexture || params.BaseTexture;
+  return {
+    skyCloudMap: { value: cloudTexture ? loadTexture(cloudTexture) : whiteTexture() },
+    skyCloudScroll: { value: new THREE.Vector2(params.CloudScrollRate ?? 0.0025, params.CloudScale ?? 0.0025) },
+    time: planetClock
+  };
+}
+
+// A mod's changed copy of this shader draws the material as the mod made it (d3d9/material.js); our own program
+// until the effect has loaded, or when it is one the translation does not run.
+function useModEffect(m, shader, params, format, teamColor, skinned, planet = false) {
+  const detail = gfx.shader | 0;
+  // (an effect with a bone palette needs a skinned mesh, and one without it an unskinned one)
+  const fits = compiled => compiled && compiled.skinned === skinned;
+  const compiled = modEffectNow(shader, detail);
+  if (fits(compiled)) applyModEffect(m, compiled, params, format, teamColor, planet);
+  else if (compiled === undefined)
+    loadModEffect(shader, detail).then(loaded => {
+      if (fits(loaded)) applyModEffect(m, loaded, params, format, teamColor, planet);
+    });
+}
+
+// The lights a planet is drawn with: the planets' own (the map's values as they are; the galaxy screens set them), the
+// fog and the rest as our model lighting has them.
+const planetLightSource = {
+  ...planetLighting,
+  mapColourScale: 1,
+  fogRange: lighting.fogRange,
+  fowSide: lighting.fowSide,
+  cloudMap: { value: null },
+  cloudAt: { value: new THREE.Vector3(0, 0, 0) }
+};
+
+// A planet texture at most `cap` texels across, as our planet program loads them (the galaxy map lifts the cap on
+// zoom).
+function cappedTexture(name) {
+  const source = loadTexture(name),
+    cap = planetCap;
+  if (!cap) return source;
+  const texture = capClone(source, cap);
+  texture.userData = { ...source.userData };
+  const ready = Promise.resolve(source.userData.ready).then(() => {
+    texture.copy(source);
+    capCopy(texture, cap);
+    texture.needsUpdate = true;
+    texture.userData.ready = ready;
+  });
+  texture.userData.ready = ready;
+  return texture;
+}
+
+// What our own programs read that a material made for another (a planet) may lack.
+const effectDefaults = () => ({
+  tint: { value: new THREE.Vector4(1, 1, 1, 0) },
+  opacity: { value: 1 },
+  glow: { value: 1 },
+  ghost: { value: 0 },
+  dissolve: { value: 0 },
+  alphaRef: { value: -1 }
+});
+
+// D3DBLEND numbers as three.js factors.
+const BLEND_FACTORS = [
+  null,
+  THREE.ZeroFactor,
+  THREE.OneFactor,
+  THREE.SrcColorFactor,
+  THREE.OneMinusSrcColorFactor,
+  THREE.SrcAlphaFactor,
+  THREE.OneMinusSrcAlphaFactor,
+  THREE.DstAlphaFactor,
+  THREE.OneMinusDstAlphaFactor,
+  THREE.DstColorFactor,
+  THREE.OneMinusDstColorFactor
+];
+
+// D3DCMPFUNC (1 never .. 8 always) and D3DSTENCILOP (1 keep .. 8 decrement) as three.js values.
+const DEPTH_FUNCTIONS = [null, THREE.NeverDepth, THREE.LessDepth, THREE.EqualDepth, THREE.LessEqualDepth, THREE.GreaterDepth, THREE.NotEqualDepth, THREE.GreaterEqualDepth, THREE.AlwaysDepth];
+const STENCIL_FUNCTIONS = [null, THREE.NeverStencilFunc, THREE.LessStencilFunc, THREE.EqualStencilFunc, THREE.LessEqualStencilFunc, THREE.GreaterStencilFunc, THREE.NotEqualStencilFunc, THREE.GreaterEqualStencilFunc, THREE.AlwaysStencilFunc];
+const STENCIL_OPERATIONS = [null, THREE.KeepStencilOp, THREE.ZeroStencilOp, THREE.ReplaceStencilOp, THREE.IncrementStencilOp, THREE.DecrementStencilOp, THREE.InvertStencilOp, THREE.IncrementWrapStencilOp, THREE.DecrementWrapStencilOp];
+// D3DRENDERSTATETYPE
+const RS = { zEnable: 7, zFunc: 23, stencilEnable: 52, stencilFail: 53, stencilZFail: 54, stencilPass: 55, stencilFunc: 56, stencilRef: 57, stencilMask: 58, stencilWriteMask: 59, colorWriteEnable: 168 };
+
+// The depth, colour write and stencil states a pass sets as plain values.
+function applyEffectStates(m, compiled) {
+  const states = compiled.renderStates;
+  const has = number => states.has(number);
+  if (has(RS.zEnable)) m.depthTest = !!states.get(RS.zEnable);
+  if (has(RS.zFunc)) m.depthFunc = DEPTH_FUNCTIONS[states.get(RS.zFunc)] ?? m.depthFunc;
+  if (has(RS.colorWriteEnable)) m.colorWrite = (states.get(RS.colorWriteEnable) & 7) !== 0;
+  if (states.get(RS.stencilEnable)) {
+    m.stencilWrite = true;
+    m.stencilFunc = STENCIL_FUNCTIONS[states.get(RS.stencilFunc) ?? 8] ?? THREE.AlwaysStencilFunc;
+    m.stencilRef = states.get(RS.stencilRef) ?? 0;
+    m.stencilFuncMask = states.get(RS.stencilMask) ?? 0xff;
+    m.stencilWriteMask = states.get(RS.stencilWriteMask) ?? 0xff;
+    m.stencilFail = STENCIL_OPERATIONS[states.get(RS.stencilFail) ?? 1] ?? THREE.KeepStencilOp;
+    m.stencilZFail = STENCIL_OPERATIONS[states.get(RS.stencilZFail) ?? 1] ?? THREE.KeepStencilOp;
+    m.stencilZPass = STENCIL_OPERATIONS[states.get(RS.stencilPass) ?? 1] ?? THREE.KeepStencilOp;
+  }
+}
+
+// How a translated material blends and writes depth: by its pass states (the shader adds our fades for additive
+// and alpha blending, so those keep our usual factors).
+function applyEffectBlend(m, compiled) {
+  const { kind, source, target } = compiled.blend;
+  m.transparent = kind !== 'opaque';
+  m.depthWrite = compiled.depthWrite ?? kind === 'opaque';
+  m.userData.additive = kind === 'additive';
+  m.userData.alpha = kind === 'alpha' || kind === 'custom';
+  if (kind === 'opaque') m.blending = THREE.NoBlending;
+  else if (kind === 'alpha') m.blending = THREE.NormalBlending;
+  else {
+    m.blending = THREE.CustomBlending;
+    m.blendSrc = kind === 'additive' ? THREE.OneFactor : BLEND_FACTORS[source] ?? THREE.OneFactor;
+    m.blendDst = kind === 'additive' ? THREE.OneFactor : BLEND_FACTORS[target] ?? THREE.ZeroFactor;
+  }
+}
+
+// The materials a translated one draws its shadow with: our own program as it was before (much cheaper than the
+// effect, and its depth is the same).
+const depthSources = new WeakMap();
+// The materials of an effect's further passes, drawn after the material's own (buildModel adds them as meshes).
+const extraPassMaterials = new WeakMap();
+
+function applyModEffect(m, compiled, params, format, teamColor, planet = false) {
+  const vertexColor = format.endsWith('C');
+  const lights = planet ? planetLightSource : lighting;
+  const loaded = [];
+  const sources = {
+    white: whiteTexture,
+    black: blackTexture,
+    load: name => {
+      const texture = planet ? cappedTexture(name) : loadTexture(name);
+      loaded.push(texture);
+      return texture;
+    },
+    sky: () => skyAtlas.value,
+    fow: () => lighting.fowMap.value,
+    clouds: () => lighting.cloudMap.value
+  };
+  const ours = m.uniforms;
+  if (compiled.extraPasses?.length && !extraPassMaterials.has(m))
+    extraPassMaterials.set(
+      m,
+      compiled.extraPasses.map(pass => {
+        const copy = THREE.ShaderMaterial.prototype.clone.call(m);
+        applyModEffect(copy, pass, params, format, teamColor, planet);
+        return copy;
+      })
+    );
+  if (m.vertexShader === VERT && !m.defines.SKINNED && !depthSources.has(m)) {
+    const twin = THREE.ShaderMaterial.prototype.clone.call(m);
+    twin.uniforms = { ...twin.uniforms, ghost: ours.ghost, dissolve: ours.dissolve };
+    depthSources.set(m, twin);
+  }
+  const defaults = effectDefaults();
+  m.uniforms = {
+    ...defaults,
+    ...effectUniforms(compiled, params, teamColor, vertexColor, lights, planetClock, sources),
+    ...boltLights,
+    shadowMap: lighting.shadowMap,
+    shadowMatrix: lighting.shadowMatrix,
+    shadowOn: lighting.shadowOn,
+    shadowTexel: lighting.shadowTexel,
+    shadowTint: lighting.shadowTint,
+    ...(ours.boneMatrices ? { boneMatrices: ours.boneMatrices } : {}),
+    ...(ours.boneTex ? { boneTex: ours.boneTex } : {}),
+    tint: ours.tint || defaults.tint,
+    opacity: ours.opacity || defaults.opacity,
+    glow: ours.glow || defaults.glow,
+    ghost: ours.ghost || defaults.ghost,
+    dissolve: ours.dissolve || defaults.dissolve,
+    alphaRef: ours.alphaRef || defaults.alphaRef,
+    // (the object's fade, as the galaxy map sets it: times the effect's LIGHT_SCALE)
+    lightScale: { value: new THREE.Vector4(1, 1, 1, 1) },
+    ...(ours.uvScroll ? { uvScroll: ours.uvScroll } : {}),
+    ...(ours.colorization ? { colorization: ours.colorization } : {}),
+    ...(ours.diffuse ? { diffuse: ours.diffuse } : {}),
+    ...(ours.map ? { map: ours.map } : {}),
+    fogTint: lighting.fogTint,
+    fogRange: lighting.fogRange,
+    sunDir: lights.sunDir,
+    fillDir: lights.fillDir,
+    fillDir2: lights.fillDir2
+  };
+  if (planet) m.userData.ready = Promise.all(loaded.map(texture => texture.userData.ready));
+  m.vertexShader = compiled.glsl.vertexShader;
+  m.fragmentShader = compiled.glsl.fragmentShader;
+  m.defines = {
+    D3D9_EFFECT: compiled.id * 2 + (vertexColor ? 1 : 0),
+    ...(vertexColor ? { USE_VCOLOR: 1 } : {}),
+    ...(m.defines.SKINNED ? { SKINNED: 1 } : {}),
+    ...(m.defines.INSTSKIN ? { INSTSKIN: 1 } : {})
+  };
+  applyEffectBlend(m, compiled);
+  applyEffectStates(m, compiled);
+  m.userData.depthOk = false;
+  m.userData.modEffect = compiled.shader;
+  m.clone = function () {
+    const copy = THREE.ShaderMaterial.prototype.clone.call(this);
+    applyModEffect(copy, compiled, params, format, teamColor, planet);
+    return copy;
+  };
+  m.needsUpdate = true;
+}
+
+// A material drawn with a game effect outside a model (the ground's layers, water, lava and ice): `params` are its material values, by
+// parameter name (a texture by its file name or as a texture); `format` 'NU2C' for a mesh with vertex colours.
+export function gameEffectMaterial(compiled, params, format = 'NU2') {
+  const m = new THREE.ShaderMaterial({ vertexShader: '', fragmentShader: '', uniforms: effectDefaults(), defines: {} });
+  applyModEffect(m, compiled, params, format, null);
   return m;
 }
 
@@ -953,10 +1229,11 @@ function buildGeometry(model, g) {
   if (tan && bin && nrm && uv && !tan.some(v => v !== 0)) ({ tan, bin } = deriveTangents(pos, nrm, uv, indices, n));
   geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  geo.setAttribute('tangent', new THREE.BufferAttribute(tan, 3));
-  geo.setAttribute('binormal', new THREE.BufferAttribute(bin, 3));
+  // a positions-only parse (battle worker) has no other streams
+  if (nrm) geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  if (uv) geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  if (tan) geo.setAttribute('tangent', new THREE.BufferAttribute(tan, 3));
+  if (bin) geo.setAttribute('binormal', new THREE.BufferAttribute(bin, 3));
   if (col) geo.setAttribute('color', new THREE.BufferAttribute(col, 4));
   geo.setIndex(new THREE.BufferAttribute(indices, 1));
   geo.computeBoundingSphere();
@@ -1357,6 +1634,11 @@ export function buildModel(model, { teamColor = null, showHidden = false, alt = 
       }
       if (obj.material.userData.additive) obj.renderOrder = 2;
       else if (obj.material.userData.alpha) obj.renderOrder = 1;
+      (extraPassMaterials.get(obj.material) || []).forEach((material, pass) => {
+        const next = new PartMesh(geo, material);
+        next.renderOrder = obj.renderOrder + pass + 1;
+        obj.add(next);
+      });
       group.add(obj);
       any = true;
       if (!mesh.hidden) {
@@ -1387,6 +1669,7 @@ export function buildModel(model, { teamColor = null, showHidden = false, alt = 
 export async function loadModel(name, opts) {
   const data = await loadALO(name);
   if (!data) return null;
+  if (!data.isParticle) await loadEffectsOf(data);
   return buildModel(data, opts);
 }
 
@@ -1399,9 +1682,19 @@ export async function preloadModels(names, onProgress = () => {}) {
     list.map(async n => {
       const data = await loadALO(n).catch(() => null);
       ready.set(n, data && !data.isParticle ? data : null);
+      if (data && !data.isParticle) await loadEffectsOf(data);
       onProgress(++done, list.length);
     })
   );
+}
+
+// A mod's changed shaders a model draws with, loaded before its materials are made.
+function loadEffectsOf(model) {
+  // (the battle thread builds its models without materials)
+  if (typeof document === 'undefined') return null;
+  const shaders = new Set();
+  for (const mesh of model.meshes || []) for (const sub of mesh.subs || []) if (sub.material?.shader) shaders.add(sub.material.shader);
+  return Promise.all([...shaders].map(shader => loadModEffect(shader, gfx.shader | 0)));
 }
 
 export function getModelData(name) {
@@ -1444,13 +1737,26 @@ export function updateBillboards(inst, camera) {
   for (const { bone, mode } of inst.billboards) {
     bone.parent.getWorldQuaternion(_pq).invert();
     if (mode === 6) {
-      camera.getWorldDirection(_by).negate();
-      _bx.copy(lighting.sunDir.value).addScaledVector(_by, -lighting.sunDir.value.dot(_by));
-      if (_bx.lengthSq() < 1e-6) _bx.set(1, 0, 0).applyQuaternion(camera.quaternion);
-      _bx.normalize();
-      _bz.crossVectors(_bx, _by);
+      // Sun glow, as the engine does it: the quad faces the camera (its Y axis toward the viewer) and sits on the
+      // parent bone, pushed toward the sun by the bone's length times the sun direction with its view-axis part
+      // removed. That vector is not normalized: seen from above with the sun ahead, the push is small and the glow
+      // rings the planet; normalizing it put the glow a full bone length aside, a crescent mostly behind the planet.
+      // The engine's basis is Y toward the camera position, X = camera up x Y and Z = Y x X: a mirror. The glow quad is
+      // flat in its XZ plane with its front on -Y, and D3D does not swap culling for a mirrored matrix, so that front
+      // ends up facing the viewer. Three swaps culling for mirrors, so the same basis would show the back and cull the
+      // glow. Turning Y around instead (a plain rotation with Z still Y x X) puts every vertex of the flat quad in
+      // the same place with its front toward the camera.
+      bone.parent.getWorldPosition(_pin);
+      camera.getWorldPosition(_by).sub(_pin).normalize();
+      _bz.set(0, 1, 0).applyQuaternion(camera.quaternion);
+      _bx.crossVectors(_bz, _by).normalize();
+      _bz.crossVectors(_by, _bx);
+      _by.negate();
       _q.setFromRotationMatrix(_m.makeBasis(_bx, _by, _bz));
       bone.quaternion.copy(_pq).multiply(_q);
+      _by.negate();
+      _bx.copy(lighting.sunDir.value).normalize();
+      _bx.addScaledVector(_by, -_bx.dot(_by));
       bone.position.copy(_bx).applyQuaternion(_pq).multiplyScalar(bone.userData.rest.p.length());
       continue;
     }

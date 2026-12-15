@@ -1,5 +1,5 @@
 import { db } from '../gamedata.js';
-import { locate, recordAt } from './galacticstorysave.js';
+import { locate, recordAt, withPlaces } from './galacticstorysave.js';
 import { strategicProductionKind } from './galacticproduction.js';
 import { GalacticFreeStore } from './galacticfreestore.js';
 
@@ -251,6 +251,10 @@ export function savablePlans(plans) {
 }
 
 export function savePlans(plans, live, rowIndex) {
+  return withPlaces(plans.host, () => savePlansPlaced(plans, live, rowIndex));
+}
+
+function savePlansPlaced(plans, live, rowIndex) {
   const host = plans.host,
     persist = host.persist,
     g = plans.game.galaxy,
@@ -273,7 +277,7 @@ export function savePlans(plans, live, rowIndex) {
   const entryOf = e => ({
     prod: !!e.production,
     ...(e.magic ? { magic: true } : {}),
-    type: e.type.name,
+    type: e.type ? e.type.name : null,
     rec: e.record ? rec(e.record) : null,
     force: e.force,
     fac: e.factory

@@ -100,7 +100,7 @@ export class SquadOrders {
     if (!R) return;
     this.restored = null;
     const T = this.sh.teams.find(T => T.mates.includes(R.lead));
-    if (!this.live(T) || T.side !== this.sh.me) return;
+    if (!this.live(T) || !this.sh.world.ally(T.side, this.sh.me)) return;
     this.take('me', T);
     if (!R.pin) return;
     T.pin = { kind: R.pin.kind, p: R.pin.p, spot: R.pin.spot, fails: 0 };
@@ -115,7 +115,8 @@ export class SquadOrders {
     T.pin = null;
   }
 
-  // The leader's squad: the one he has while it lives and is not far off, else the nearest free team of his side.
+  // The leader's squad: the one he has while it lives and is not far off, else the nearest free team of his side or a
+  // teammate's (co-op players share rides, so they may lead each other's bots too).
   squadFor(key, b) {
     const sh = this.sh,
       side = this.sideOf(key),
@@ -130,7 +131,7 @@ export class SquadOrders {
       bd = ORDERS.reach;
     for (const O of sh.teams) {
       const L = O.lead;
-      if (O === T || O.cmd != null || O.side !== side || !L || L.dead) continue;
+      if (O === T || O.cmd != null || !sh.world.ally(O.side, side) || !L || L.dead) continue;
       const d = Math.hypot(L.x - at.x, L.y - at.y);
       if (d < bd) {
         bd = d;
@@ -148,7 +149,7 @@ export class SquadOrders {
     const sh = this.sh,
       T = sh.from?.squad,
       b = sh.body;
-    if (!this.live(T) || !b || T.side !== sh.me || (T.cmd != null && T.cmd !== 'me') || this.own.get('me') === T) return;
+    if (!this.live(T) || !b || !sh.world.ally(T.side, sh.me) || (T.cmd != null && T.cmd !== 'me') || this.own.get('me') === T) return;
     const at = this.where(b);
     if (Math.hypot(T.lead.x - at.x, T.lead.y - at.y) <= ORDERS.reach) this.take('me', T);
   }

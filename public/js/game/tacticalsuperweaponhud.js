@@ -2,18 +2,14 @@ import { db } from '../gamedata.js';
 import { iconUrl, iconCanvasRect } from '../icons.js';
 import { CommandBar } from './hud.js';
 import { setComponentText } from './componenttext.js';
-import { componentFont, loadComponentFont, paintNativeText } from '../nativefont.js';
-import { fontPixels } from '../fontpolicy.js';
-import { languageRevision } from '../language.js';
+import { VictoryNotice } from './victorynotice.js';
 export class TacticalSuperweaponHUD {
   constructor(game, assets) {
     this.game = game;
     this.elapsed = 0;
     this.clicked = false;
     this.sent = false;
-    const noticeFace = db.constants.str('Win_Lose_Message_Font'),
-      noticePoint = db.constants.num('Win_Lose_Message_Font_Size');
-    if (noticeFace && noticePoint) loadComponentFont(noticeFace, fontPixels(innerHeight, noticePoint));
+    this.notice = new VictoryNotice();
     const root = (this.root = document.createElement('div'));
     root.style.cssText = 'position:fixed;left:50%;bottom:50%;width:0;height:0;transform-origin:0 0;z-index:12;pointer-events:none';
     document.body.appendChild(root);
@@ -28,18 +24,22 @@ export class TacticalSuperweaponHUD {
       comps: assets.comps,
       shell: assets.superweapon.shell
     }));
-    this.button = bar.button('deathstar_switch', { nativeArtwork: true });
+    // the bar's own click path: a story can block the button (DISABLE_EVENT TUTORIAL_CLICK_GUI deathstar_switch, as AotR's
+    // Endor does until Endor may be destroyed) and hears the press (STORY_CLICK_GUI)
+    this.button = bar.button('deathstar_switch', {
+      nativeArtwork: true,
+      onClick: () => {
+        const manager = game.world.tacticalSuperweapons,
+          unit = manager.first(game.human);
+        if (this.clicked || !unit || !manager.ready(unit) || !manager.eligible()) return;
+        this.clicked = true;
+        this.elapsed = 0;
+        game.audio.play(unit.type.str('TSW_SFXEvent_GUI_Bttton_Press'));
+      }
+    });
     this.button.style.pointerEvents = 'auto';
     this.button.style.position = 'absolute';
     this.button.setAttribute('role', 'button');
-    this.button.onclick = () => {
-      const manager = game.world.tacticalSuperweapons,
-        unit = manager.first(game.human);
-      if (this.clicked || !unit || !manager.ready(unit) || !manager.eligible()) return;
-      this.clicked = true;
-      this.elapsed = 0;
-      game.audio.play(unit.type.str('TSW_SFXEvent_GUI_Bttton_Press'));
-    };
     const timer = (this.timer = document.createElement('div'));
     timer.style.cssText = 'position:fixed;left:0;bottom:0;width:0;height:0;transform-origin:0 0;z-index:12;pointer-events:none';
     document.body.appendChild(timer);
@@ -71,50 +71,10 @@ export class TacticalSuperweaponHUD {
     this.sent = false;
   }
   victory(id, won) {
-    this.noticeId = id;
-    this.noticeWon = won;
-    if (!this.notice) {
-      this.notice = document.createElement('div');
-      this.notice.style.cssText = 'position:fixed;pointer-events:none;z-index:12;white-space:pre';
-      this.notice.setAttribute('role', 'status');
-      document.body.appendChild(this.notice);
-    }
-    this.renderNotice();
-  }
-  renderNotice() {
-    if (!this.notice) return;
-    const face = db.constants.str('Win_Lose_Message_Font'),
-      point = db.constants.num('Win_Lose_Message_Font_Size'),
-      text = db.t(this.noticeId),
-      height = fontPixels(innerHeight, point),
-      key = JSON.stringify([face, height, text, this.noticeWon, innerWidth, innerHeight, languageRevision]);
-    if (!face || !point || this.noticeKey === key) return;
-    const font = componentFont(face, height);
-    if (!font) {
-      if (this.noticePending !== key) {
-        this.noticePending = key;
-        loadComponentFont(face, height).then(f => {
-          if (f) this.renderNotice();
-        });
-      }
-      return;
-    }
-    if (!font.has(text)) {
-      font.ensure(text).then(() => this.renderNotice());
-      return;
-    }
-    this.noticeKey = key;
-    const color = db.constants
-      .str(this.noticeWon ? 'Win_Message_Color' : 'Lose_Message_Color')
-      .split(/[\s,]+/)
-      .map(Number);
-    const width = font.measure(text) + Math.floor(innerHeight / 600 + 0.5);
-    this.notice.style.left = Math.floor((innerWidth - width) / 2 + 0.5) - 0.5 + 'px';
-    this.notice.style.top = Math.floor(innerHeight * 0.4 + 0.5) - 0.5 + 'px';
-    paintNativeText(this.notice, text, font, { outline: true, top: color, screenHeight: innerHeight });
+    this.notice.show(db.t(id), won);
   }
   update(dt) {
-    this.renderNotice();
+    this.notice.render();
     const { game, bar, button } = this,
       manager = game.world.tacticalSuperweapons,
       unit = manager.first(game.human),
@@ -173,6 +133,6 @@ export class TacticalSuperweaponHUD {
   destroy() {
     this.root.remove();
     this.timer.remove();
-    this.notice?.remove();
+    this.notice.remove();
   }
 }

@@ -1,4 +1,5 @@
-import { heroAttachRefused } from './heroattach.js';
+import { loadTerrainEffectiveness } from './landtables.js';
+import { typesPresent } from './evaluatetypelist.js';
 import { simRandom } from './simrandom.js';
 import { db, isCategoryList } from '../gamedata.js';
 import { forceKind, placeStartingForce } from './galaxy.js';
@@ -12,14 +13,14 @@ import {
   productionTime,
   productionContext,
   strategicProductionKind,
-  populationCap,
-  populationUsed,
+  aiPopulationRoom,
   groundLevel
 } from './galacticproduction.js';
 import { adjustCredits } from './galacticeconomy.js';
 import { orderMove, blocks, LOGIC_FPS } from './fleets.js';
 import { isRaidForce } from './raid.js';
 import { statusOf, reachList } from './airoute.js';
+import { relation } from './galacticrelation.js';
 import {
   canLand,
   landFriendly,
@@ -222,15 +223,19 @@ export class GalacticPlanning {
   weighted() {
     const types = [],
       kinds = [],
+      order = [],
       add = (name, weight) => {
-        const t = name?.__type || db.type(String(name));
-        (t ? types : kinds).push([t || key(name), +weight || 0]);
+        const t = name?.__type || db.type(String(name)),
+          value = +weight || 0;
+        (t ? types : kinds).push([t || key(name), value]);
+        order.push(t ? { type: t, weight: value } : { category: key(name), weight: value });
       };
     return {
       __wrap: true,
       __name: 'WeightedTypeList',
       __weighted: types,
       __kinds: kinds,
+      __order: order,
       Is_Valid: () => true,
       Add_Type: add,
       Parse: (names, weights) => {
@@ -256,6 +261,8 @@ export class GalacticPlanning {
       WeightedTypeList: { __wrap: true, Create: () => this.weighted() },
       EvaluatePerception: (name, owner, target) =>
         this.ai.evaluate(name, owner?.__faction || inst.ai?.player.faction, target?.__planet || target?.__object?.planet),
+      EvaluateTypeList: (owner, target, list) =>
+        typesPresent(game.galaxy, owner?.__faction || inst.ai?.player.faction, target?.__planet || target?.__object?.planet, list),
       GetCurrentTime: {
         __wrap: true,
         __name: 'GetCurrentTime',
@@ -332,10 +339,14 @@ export class GalacticPlanning {
   snapshot() {
     let live = savablePlans(this),
       plans = null;
-    const rowAt = new Map();
+    const rowAt = new Map(),
+      rows = new Map();
     for (const inst of live) {
-      const id = key(inst.ai.player.faction);
-      rowAt.set(inst, live.filter(i => rowAt.has(i) && key(i.ai.player.faction) === id).length);
+      if (rowAt.has(inst)) continue;
+      const id = key(inst.ai.player.faction),
+        n = rows.get(id) || 0;
+      rowAt.set(inst, n);
+      rows.set(id, n + 1);
     }
     if (live.length) {
       try {
@@ -512,6 +523,7 @@ export class GalacticPlanning {
       const call = this.vm.call(defaults.env, 'Base_Definitions');
       if (!call.ok) throw new Error(call.error || 'Missing Base_Definitions');
       this.autoContrast = await nativeAutoContrast(this.readContrast(defaults.env));
+      this.terrainEffectiveness = await loadTerrainEffectiveness();
     } finally {
       this.vm.free(defaults.env);
     }
@@ -784,7 +796,7 @@ export class GalacticPlanning {
       factories: new Map(),
       contexts: new Map(),
       contextOf: null,
-      room: populationCap(g, owner) - populationUsed(g, owner),
+      room: aiPopulationRoom(g, owner),
       snap: productionSnapshot(g, owner)
     };
     this.poolCache.set(id, cache);
@@ -904,14 +916,22 @@ export class GalacticPlanning {
         force.specs.map(spec => ({ force, spec, n: 0, fit: 0, escort: force.flags.has('ESCORTFORCE') }))
       ),
       candidates = [];
-    const heroes = def.forces.some(f => !f.flags.has('DENYHEROATTACH')),
-      hero = t => t.bool('Is_Named_Hero') || t.bool('Is_Generic_Hero');
+    const hero = t => t.bool('Is_Named_Hero') || t.bool('Is_Generic_Hero'),
+      // DenyHeroAttach keeps heroes out of lines that only fit them by a generic category (a Fighter line and the
+      // Millennium Falcon); a line that names the hero's type or a hero category still takes it (Droids_Team in the
+      // Rebel tech theft, the Black Market and Hack Super Weapon heroes, RaidPlan's LandHero line)
+      asks = (l, t) =>
+        !l.force.flags.has('DENYHEROATTACH') ||
+        !hero(t) ||
+        !!l.spec.types?.includes(t) ||
+        !!l.spec.cats?.some(c => /HERO/i.test(c) && strategicCategories(t).has(String(c).toUpperCase())),
+      // a hero whose own type carries a Lua script joins only magic plans, as in the original game
+      ownScript = t => !!t.str('Lua_Script').trim();
     const existing = cache.entries.filter(
       e =>
         (e.type.bool('Is_Named_Hero') || (def.freeStore && !def.magic)) &&
-        (heroes || !hero(e.type)) &&
         !(hero(e.type) && this.reservations.get(e.record)?.def?.magic) &&
-        !options.refused?.has(e.type) &&
+        !(hero(e.type) && ownScript(e.type) && !def.magic) &&
         (!this.reservations.has(e.record) || options.all)
     );
     for (const e of existing) {
@@ -919,7 +939,9 @@ export class GalacticPlanning {
       const matches = linesOf(def, e.type)
         .map(i => lines[i])
         .filter(
-          l => !forceStages.get(l.force.name) || this.reachSet(controller, forceStages.get(l.force.name), 'FRIENDLY_ONLY').has(e.planet)
+          l =>
+            asks(l, e.type) &&
+            (!forceStages.get(l.force.name) || this.reachSet(controller, forceStages.get(l.force.name), 'FRIENDLY_ONLY').has(e.planet))
         );
       if (matches.length)
         candidates.push({ ...e, production: false, lines: matches, power: strategicPower(e.type), cats: strategicCategories(e.type) });
@@ -1053,7 +1075,16 @@ export class GalacticPlanning {
         if (!first.has(e.type)) first.set(e.type, simRandom());
         const l = open[Math.min(open.length - 1, Math.floor(first.get(e.type) * open.length))];
         if (e.magic) {
-          available.push({ e, l, score: (l.spec.percent ? 1 : 1 - l.n / l.spec.max) + simRandom(), selected: -1, weight: 0, T: null, factory: null, price: 0 });
+          available.push({
+            e,
+            l,
+            score: (l.spec.percent ? 1 : 1 - l.n / l.spec.max) + simRandom(),
+            selected: -1,
+            weight: 0,
+            T: null,
+            factory: null,
+            price: 0
+          });
           continue;
         }
         const factory = e.production ? this.factory(controller, e.type, forceStages.get(l.force.name), target, reach, cache, queues) : null,
@@ -1151,9 +1182,6 @@ export class GalacticPlanning {
     for (const T of [main, escort])
       if (T && picked.length && (!sat(T) || [...T.domains].some(d => T.total[d] > 0 && T.left[d] / T.total[d] > threshold))) return null;
     if (!def.magic && !controller.budget.admits(category, cost, horizon, limit)) return null;
-    const refused = picked.filter(e => !e.production && hero(e.type) && heroAttachRefused(e.type, allCost)).map(e => e.type);
-    if (refused.length && !options.refused) return this.solve(controller, name, target, { ...options, refused: new Set(refused) });
-    if (refused.length) return null;
     if (!def.magic && goal?.buildDelay > 0) {
       const base = picked.reduce((n, e) => n + (e.production ? e.type.num('Build_Time_Seconds', 0) : 0), 0),
         tolerance = base * (controller.adjustment?.build?.galactic ?? 1) * goal.buildDelay;
@@ -1182,7 +1210,10 @@ export class GalacticPlanning {
   start(controller, goal, target, options = {}) {
     const names = this.byGoal.get(key(goal)) || [];
     if (!names.length) return null;
-    const selection = this.solve(controller, names[Math.min(names.length - 1, Math.floor(simRandom() * names.length))], target, { ...options, goal });
+    const selection = this.solve(controller, names[Math.min(names.length - 1, Math.floor(simRandom() * names.length))], target, {
+      ...options,
+      goal
+    });
     if (!selection) return null;
     for (const entries of selection.groups.values())
       for (const e of entries) if (!e.production && this.reservations.has(e.record)) return null;
@@ -1351,7 +1382,11 @@ export class GalacticPlanning {
       fleet.units.push(...units);
       fleets.push(fleet);
       this.game.fleetView?.(fleet)?.catch(error => this.ai.errors.set('Fleet model', error.message));
-      if (stage && stage !== planet && orderMove(g, fleet, stage.index, null, 0, { status: statusOf('FRIENDLY_ONLY') })) {
+      // a stage on the plan's own (unfriendly) target, as the stealthy Rebel tech theft stages, is reached the way the
+      // goal reaches its targets; other stages only through friendly space
+      const ours = stage && relation(owner, stage.politicalOwner ?? stage.owner) === 0,
+        status = statusOf(stage && !ours ? force.inst.gdef?.reach || 'ENEMY_DESTINATION' : 'FRIENDLY_ONLY');
+      if (stage && stage !== planet && orderMove(g, fleet, stage.index, null, 0, { status })) {
         this.tally('moves');
         if (D.on) this.dbg('move', force.inst, 'fleet of ' + group(fleet.units) + ' from ' + planet.name + ' to stage at ' + stage.name);
       }
@@ -1408,7 +1443,8 @@ export class GalacticPlanning {
         for (const p of g.planets)
           for (const u of [...p.garrison, ...p.groundStructures, ...p.orbitalStructures])
             if (u.owner === owner && same(u)) here.push([u, p]);
-        for (const f of g.fleets) if (f.owner === owner) for (const u of f.units) if (same(u)) here.push([u, f.leg ? null : g.planets[f.planet]]);
+        for (const f of g.fleets)
+          if (f.owner === owner) for (const u of f.units) if (same(u)) here.push([u, f.leg ? null : g.planets[f.planet]]);
         const old = here.find(([, p]) => named || p !== at);
         if (old) this.host.despawn(old[0]);
       }
@@ -1702,6 +1738,7 @@ export class GalacticPlanning {
       now = g.time;
     if (now - this.lastDispatch <= 1) return;
     this.lastDispatch = now;
+    this.recoverJobs();
     const pending = [...this.jobs].filter(j => !j.complete && j.entry.production && !j.queue && !j.record);
     for (const p of g.planets)
       for (const kind of ['space', 'ground']) {
@@ -1801,18 +1838,88 @@ export class GalacticPlanning {
     });
     this.trimHistory();
   }
-  failed(queue) {
-    const job = this.queueJobs.get(queue);
-    if (!job) return;
+  // Jobs that can no longer finish where they were planned. Produce_Force waits for every job of its force, and the
+  // build plans (Build_Space_Forces and the like) run one at a time, so one such job would stop that kind of building
+  // for good. A build that has not reached a production queue yet moves to another planet that can take it, or fails
+  // when its planet was lost or can no longer build it and none can; a unit the plan owns (staffed or
+  // built) that sits idle away from the stage gets its move order again, and fails when no route reaches the stage.
+  recoverJobs() {
+    const g = this.game.galaxy;
+    for (const job of [...this.jobs]) {
+      if (job.complete || job.orphan || job.inst.state !== 'run' || job.entry.magic) continue;
+      if (job.queue) continue;
+      if (job.entry.production && !job.record) this.recoverProduction(job);
+      else if (job.record && job.stage && !this.game.busy) this.recoverMove(job, g);
+    }
+  }
+  recoverProduction(job) {
+    const g = this.game.galaxy,
+      inst = job.inst,
+      controller = inst.ai,
+      owner = controller.player.faction,
+      p = job.entry.factory?.planet;
+    const lost = !p || key(p.owner) !== key(owner) || p.background || p.restricted || p.destroyed,
+      why = lost ? 'lost' : aiProductionBlock(g, p.index, owner, job.type);
+    // a full population or a reached build limit clears again; the job waits as before
+    if (!why || why === 'TEXT_PRODUCTION_POP_CAP_REACHED') return;
+    const reach = controller.brain?.defs?.get(key(inst.goal))?.reach || 'ENEMY_DESTINATION',
+      next = this.factory(controller, job.type, job.stage || null, inst.thing || null, reach, this.pool(controller));
+    if (next && next.planet !== p && !aiProductionBlock(g, next.planet.index, owner, job.type)) {
+      job.entry.factory = next;
+      if (D.on) this.dbg('build', inst, job.type.name + ' moves from ' + (p?.name || '?') + ' to ' + next.planet.name);
+      return;
+    }
+    if (D.on) this.dbg('build', inst, job.type.name + ' at ' + (p?.name || '?') + ' cannot be built: ' + why);
+    this.history.push({
+      time: g.time,
+      faction: owner,
+      goal: inst.goal,
+      script: inst.name,
+      type: job.type.name,
+      planet: p?.name,
+      status: 'failed'
+    });
+    this.trimHistory();
+    this.failJob(job);
+  }
+  recoverMove(job, g) {
+    const record = job.record,
+      inst = job.inst;
+    if (record.dead || this.reservations.get(record) !== inst) return this.failJob(job, false);
+    this.refreshLocations();
+    const at = this.where(record);
+    if (!at?.planet || at.structure || at.planet === job.stage) return;
+    const fleet = at.fleet;
+    if (fleet && (fleet.leg || fleet.path?.length || (fleet.dest >= 0 && fleet.dest !== fleet.planet))) return;
+    if (!job.force.units.includes(record)) job.force.units.push(record);
+    if (fleet || !orbitBlockaded(g, at.planet)) this.detach(job.force, job.stage, [record]);
+    const now = this.where(record)?.fleet,
+      moving = now && (now.leg || now.path?.length || now.dest === job.stage.index);
+    if (moving) {
+      job.noRoute = undefined;
+      return;
+    }
+    // a blocked first hop or a blockade can clear; give the route half a minute before the plan is told
+    job.noRoute ??= g.time;
+    if (g.time - job.noRoute < 30) return;
+    if (D.on) this.dbg('move', inst, 'no route from ' + at.planet.name + ' to stage at ' + job.stage.name);
+    this.failJob(job, false);
+  }
+  failJob(job, production = true) {
     job.failed = true;
     job.complete = true;
-    job.queue = null;
-    if (job.force) this.notify(job.force, 'Production_Failed', job.force.wrapper, this.host.type(job.type));
+    if (production && job.force) this.notify(job.force, 'Production_Failed', job.force.wrapper, this.host.type(job.type));
     if (job.inst.restored) {
       this.jobs.delete(job);
       if (![...this.jobs].some(j => j.inst === job.inst && !j.complete)) job.inst.ai.budget.release(job.inst.budget);
     }
     this.ai.invalidate();
+  }
+  failed(queue) {
+    const job = this.queueJobs.get(queue);
+    if (!job) return;
+    job.queue = null;
+    this.failJob(job);
   }
   notify(force, event, ...args) {
     const inst = force.inst;
@@ -1998,7 +2105,8 @@ export class GalacticPlanning {
   moveResources(inst, goal, amount) {
     if (!(Math.abs(amount) >= 0)) return false;
     const other = this.live.find(
-      x => x !== inst && x.ai === inst.ai && x.thing === inst.thing && String(x.goal || '').toUpperCase() === String(goal || '').toUpperCase()
+      x =>
+        x !== inst && x.ai === inst.ai && x.thing === inst.thing && String(x.goal || '').toUpperCase() === String(goal || '').toUpperCase()
     );
     const from = inst.budget,
       to = other?.budget;

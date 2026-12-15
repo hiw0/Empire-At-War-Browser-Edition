@@ -262,6 +262,24 @@ export class GoalSystem {
     while (!steps.next().done);
   }
 
+  // A choice of goals spread over several frames is only half made between them (the plans it drops and the units
+  // it hands over are not settled yet), so a save first runs every such choice to its end.
+  finishSelections() {
+    for (const [side, S] of this.sides) {
+      if (S.phase !== 'select') continue;
+      const E = this.env(side);
+      if (!E || !E.brain || !E.P || !E.cmdr) continue;
+      const { w, brain, cmdr, P } = E;
+      this.now = w.time;
+      this.plans = P;
+      S.selecting ||= this.selectSteps(side, S, cmdr, P);
+      while (!S.selecting.next().done);
+      S.selecting = null;
+      S.phase = 'idle';
+      S.wake = w.time + this.rest(cmdr, brain, P);
+    }
+  }
+
   *selectSteps(side, S, cmdr, P) {
     const E = this.env(side),
       w = E.w,
@@ -324,7 +342,8 @@ export class GoalSystem {
         .sort((a, b) => b.d - a.d);
       if (!fresh.length) {
         for (const p of running)
-          if (!this.isOn(S, p.goal, p.gdef) || (!(p.gd > 0) && p.removable !== false)) {
+          // a goal its template turned off is dropped like an unwanted one: a plan that made itself non-removable stays
+          if ((!this.isOn(S, p.goal, p.gdef) || !(p.gd > 0)) && p.removable !== false) {
             dropped(p, p.gd > 0 ? 'its goal is off' : 'no longer wanted');
             P.stop(p);
           } else if (P.retain?.(p) === false) {
@@ -433,8 +452,11 @@ export class GoalSystem {
         if (keep.length >= cap) break;
         spent = this.exhausted(S, cat);
       }
+      // the weighted draw only takes goals the category's budget can pay for: a budgeted category with nothing left in
+      // it and no share this pass (Tactical_Targeted's is Game.ForceVisibility, 0 while no enemy is seen) starts nothing
+      const broke = share.has(cat) && this.exhausted(S, cat) && !(share.get(cat) > 0);
       while (keep.length < cap && pool.length) {
-        const live = pool.filter(c => c.d > 0 && allowed(c) && !likeIn(keep, c) && !likeIn(others(), c));
+        const live = pool.filter(c => (c.inst || !broke) && c.d > 0 && allowed(c) && !likeIn(keep, c) && !likeIn(others(), c));
         if (!live.length) break;
         const total = live.reduce((a, c) => a + c.d, 0);
         let r = simRandom() * total,

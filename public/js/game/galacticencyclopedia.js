@@ -1,10 +1,10 @@
 import { db } from '../gamedata.js';
 import { fontFamily } from '../fonts.js';
 import { componentFont, loadComponentFont, paintNativeText } from '../nativefont.js';
-import { iconUrl, iconCanvasRect } from '../icons.js';
+import { iconUrl, iconCanvasRect, iconAtlas, drawIcon } from '../icons.js';
 import { loadTextureCanvas } from '../dds.js';
 import { uiBoneTransforms } from './hud.js';
-import { dialogFontPixels, uiTextHeight } from './dialogtext.js';
+import { dialogFontPixels, textPixelRatio, uiTextHeight } from './dialogtext.js';
 import { encyclopediaAbilityIcons } from './nativeabilityicons.js';
 import { Pointers } from './pointers.js';
 
@@ -102,7 +102,8 @@ export class GalacticEncyclopedia {
     return [token(c, 'Blank_Texture_Name'), ...(c?.val('Icon_Alternate_Texture_Name').split(/\s+/) || [])];
   }
   image(name, x = 0, y = 0, { end = false, exclude = false, scale = 1, tint = null } = {}) {
-    const r = iconCanvasRect(name);
+    // an atlas icon, or a picture this panel holds itself: the fleet stack picture, a loose texture warm() loaded
+    const r = iconCanvasRect(name) || (name && this.images.get(name.toUpperCase()));
     if (!r) return null;
     return { image: name, x, y, w: r.w * scale, h: r.h * scale, end, exclude, tint };
   }
@@ -111,6 +112,15 @@ export class GalacticEncyclopedia {
       size = pair(c, 'Size', [41, 14]),
       lines = encyclopediaLines(text, size[0] + extra);
     return lines.map((text, i) => ({ text, kind, x, y, w: 0, h: size[1], end: i < lines.length - 1 || end, tint, align }));
+  }
+  // Where a header puts its picture and its name: the population number pushes both right, and with no picture the
+  // name takes the place the number or the picture would have had.
+  headerSlots(pop, picture) {
+    const C = db.constants,
+      popX = C.num('Encyclopedia_Population_Offset', 11),
+      iconX = C.num('Encyclopedia_Icon_X_Offset', 39),
+      nameX = C.num('Encyclopedia_Name_Offset', 68);
+    return { icon: pop ? iconX : iconX - popX, name: picture ? (pop ? nameX : nameX - popX) : pop ? nameX + popX - iconX : popX };
   }
   headerX(x) {
     return x - pair(this.component('ENCYCLOPEDIA_BACK'), 'Offset', [5, 2])[0];
@@ -152,21 +162,22 @@ export class GalacticEncyclopedia {
       width = pair(back, 'Size', [262, 14])[0],
       padding = pair(back, 'Offset', [5, 2])[0];
     const pop = type.num('Population_Value', 0) > 0 ? -type.num('Population_Value') : type.num('Additional_Population_Capacity', 0),
-      shift = pop ? 0 : -11,
       items = [];
     items.push(this.image(pop ? 'e_topbar.tga' : 'e_topbar2.tga', width / 2 - padding));
     if (pop) items.push(...this.population(pop));
-    items.push(
-      this.image(
+    const picture = this.image(
         type.str('Icon_Name'),
-        C.num('Encyclopedia_Icon_X_Offset', 39) + shift - padding,
+        this.headerSlots(pop, true).icon - padding,
         C.num('Encyclopedia_Icon_Y_Offset', -12),
-        { exclude: true }
-      )
-    );
+        {
+          exclude: true
+        }
+      ),
+      slots = this.headerSlots(pop, !!type.str('Icon_Name').trim());
+    items.push(picture);
     items.push(
       ...this.text(db.t(type.str('Text_ID')) || type.name, 'ENCYCLOPEDIA_HEADER_TEXT', {
-        x: this.headerX(C.num('Encyclopedia_Name_Offset', 68) + shift),
+        x: this.headerX(slots.name),
         extra: 8,
         end: cost === undefined
       })
@@ -177,7 +188,7 @@ export class GalacticEncyclopedia {
       );
     items.push(
       ...this.text(db.t(type.str('Encyclopedia_Unit_Class')), 'ENCYCLOPEDIA_TEXT', {
-        x: C.num('Encyclopedia_Name_Offset', 68) + shift,
+        x: slots.name,
         y: C.num('Encyclopedia_Class_Y_Offset', 5),
         end: false
       })
@@ -243,17 +254,15 @@ export class GalacticEncyclopedia {
       back = this.component('ENCYCLOPEDIA_BACK'),
       width = pair(back, 'Size', [262, 14])[0],
       padding = pair(back, 'Offset', [5, 2])[0],
-      shift = -11,
       items = [];
     items.push(this.image('e_topbar2.tga', width / 2 - padding));
-    items.push(
-      this.image(item.icon, C.num('Encyclopedia_Icon_X_Offset', 39) + shift - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
-        exclude: true
-      })
-    );
+    const picture = this.image(item.icon, this.headerSlots(0, true).icon - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
+      exclude: true
+    });
+    items.push(picture);
     items.push(
       ...this.text(db.t(item.title) || item.name, 'ENCYCLOPEDIA_HEADER_TEXT', {
-        x: this.headerX(C.num('Encyclopedia_Name_Offset', 68) + shift),
+        x: this.headerX(this.headerSlots(0, !!item.icon).name),
         extra: 8
       })
     );
@@ -280,10 +289,12 @@ export class GalacticEncyclopedia {
     this.type = null;
     this.shown = 'fleet:' + data.key;
     const generation = ++this.generation,
-      name = 'FLEETSTACK|' + data.key;
+      name = 'FLEETSTACK|' + data.key,
+      zoom = data.zoom || 1;
+    // the picture is built at its size on screen (zoom); the panel lays it out at its size before scaling
     this.images.set(name.toUpperCase(), {
-      w: data.picture.width,
-      h: data.picture.height,
+      w: data.picture.width / zoom,
+      h: data.picture.height / zoom,
       url: data.picture.toDataURL(),
       canvas: data.picture
     });
@@ -304,7 +315,7 @@ export class GalacticEncyclopedia {
       back = this.component('ENCYCLOPEDIA_BACK'),
       width = pair(back, 'Size', [262, 14])[0],
       padding = pair(back, 'Offset', [5, 2])[0],
-      shift = data.pop > 0 ? 0 : -11,
+      pop = data.pop > 0 ? data.pop : 0,
       items = [];
     items.push(this.image(data.pop > 0 ? 'e_topbar.tga' : 'e_topbar2.tga', width / 2 - padding));
     if (data.pop > 0)
@@ -315,14 +326,11 @@ export class GalacticEncyclopedia {
           { x: this.headerX(C.num('Encyclopedia_Population_Offset', 11)), end: false, tint: [255, 215, 56, 255] }
         )
       );
-    items.push(
-      this.image(name, C.num('Encyclopedia_Icon_X_Offset', 39) + shift - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
-        exclude: true
-      })
-    );
-    items.push(
-      ...this.text(data.title, 'ENCYCLOPEDIA_HEADER_TEXT', { x: this.headerX(C.num('Encyclopedia_Name_Offset', 68) + shift), extra: 8 })
-    );
+    const picture = this.image(name, this.headerSlots(pop, true).icon - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
+      exclude: true
+    });
+    items.push(picture);
+    items.push(...this.text(data.title, 'ENCYCLOPEDIA_HEADER_TEXT', { x: this.headerX(this.headerSlots(pop, true).name), extra: 8 }));
     let cursor = Math.trunc(width - padding);
     for (const [flag, index] of [
       [data.stealth, 0],
@@ -382,21 +390,19 @@ export class GalacticEncyclopedia {
       padding = pair(back, 'Offset', [5, 2])[0],
       items = [];
     const pop = data.type.num('Additional_Population_Capacity', 0),
-      shift = pop ? 0 : -11,
       rgb = data.color.map(c => Math.round(c * 255));
     items.push(this.image(pop ? 'e_topbar.tga' : 'e_topbar2.tga', width / 2 - padding));
     if (pop) items.push(...this.population(pop));
-    if (data.emblem)
-      items.push(
-        this.image(data.emblem, C.num('Encyclopedia_Icon_X_Offset', 39) + shift - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
-          exclude: true
-        })
-      );
-    items.push(
-      ...this.text(data.name, 'ENCYCLOPEDIA_HEADER_TEXT', { x: this.headerX(C.num('Encyclopedia_Name_Offset', 68) + shift), extra: 8 })
-    );
+    const picture =
+        data.emblem &&
+        this.image(data.emblem, this.headerSlots(pop, true).icon - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), { exclude: true }),
+      slots = this.headerSlots(pop, !!data.emblem);
+    if (picture) items.push(picture);
+    items.push(...this.text(data.name, 'ENCYCLOPEDIA_HEADER_TEXT', { x: this.headerX(slots.name), extra: 8 }));
+    // The engine also builds the land loading screen's name from this field, so some mods (Remake Reforged) put a
+    // full-screen loading picture here. Weather icons sit in the header; a picture wider than the panel is no icon.
     const sky = weather && this.image(weather);
-    if (sky) {
+    if (sky && sky.w <= width) {
       sky.x = Math.trunc(width - padding) - Math.trunc(sky.w / 2);
       sky.exclude = true;
       items.push(sky);
@@ -404,7 +410,7 @@ export class GalacticEncyclopedia {
     if (data.corruption)
       items.push(
         ...this.text(data.corruption.text, 'ENCYCLOPEDIA_TEXT', {
-          x: C.num('Encyclopedia_Name_Offset', 68) + shift,
+          x: slots.name,
           y: C.num('Encyclopedia_Class_Y_Offset', 5),
           end: false,
           tint: [...data.corruption.color.map(c => Math.round(c * 255)), 255]
@@ -417,14 +423,18 @@ export class GalacticEncyclopedia {
       : data.type.list(multiplayer ? 'MP_Encyclopedia_Text' : 'Encyclopedia_Text'))
       items.push(...this.text(db.t(id)));
     items.push(this.image('e_line2.tga', Math.trunc(width / 2 - padding) - padding, 0, { end: true }));
+    // The space and land bars draw their icons at one and a half times the art's size, the first half an icon in from
+    // the padding and each next one an icon further right.
     bars.forEach((name, row) => {
       const icon = this.sprite(name),
         [have, max] = row ? data.land : data.space;
       if (!icon || !max) return;
+      const w = icon.w * 1.5;
       for (let i = 0; i < max; i++)
         items.push(
-          this.image(name, i * icon.w + Math.trunc(icon.w / 2) - padding, 0, {
+          this.image(name, w / 2 + i * w, 0, {
             end: i === max - 1,
+            scale: 1.5,
             tint: i < have ? [...rgb, 255] : [...rgb.map(c => c >> 1), 255]
           })
         );
@@ -493,17 +503,13 @@ export class GalacticEncyclopedia {
       back = this.component('ENCYCLOPEDIA_BACK'),
       width = pair(back, 'Size', [262, 14])[0],
       padding = pair(back, 'Offset', [5, 2])[0],
-      shift = -11,
       items = [];
     items.push(this.image('e_topbar2.tga', width / 2 - padding));
-    items.push(
-      this.image(icon, C.num('Encyclopedia_Icon_X_Offset', 39) + shift - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
-        exclude: true
-      })
-    );
-    items.push(
-      ...this.text(title, 'ENCYCLOPEDIA_HEADER_TEXT', { x: this.headerX(C.num('Encyclopedia_Name_Offset', 68) + shift), extra: 8 })
-    );
+    const picture = this.image(icon, this.headerSlots(0, true).icon - padding, C.num('Encyclopedia_Icon_Y_Offset', -12), {
+      exclude: true
+    });
+    items.push(picture);
+    items.push(...this.text(title, 'ENCYCLOPEDIA_HEADER_TEXT', { x: this.headerX(this.headerSlots(0, !!icon).name), extra: 8 }));
     items.push(this.image('e_line.tga', width / 2 - padding, 0, { end: true }));
     items.push(...this.text(body));
     this.show(items, false);
@@ -581,8 +587,9 @@ export class GalacticEncyclopedia {
       hover = token(c, 'Mouse_Over_Texture_Name');
     await this.warm([up, hover]);
     if (!live()) return false;
-    const baseSize = dialogFontPixels(uiTextHeight(), c.num('Font_Point_Size', 7) || 7),
-      textScale = c.num('Scale', 1) || 1,
+    const pr = textPixelRatio(),
+      baseSize = dialogFontPixels(Math.round(uiTextHeight() * pr), c.num('Font_Point_Size', 7) || 7),
+      textScale = (c.num('Scale', 1) || 1) / pr,
       face = c.val('Font_Name') || 'Arial',
       ink = pair(c, 'Text_Color', [255, 255, 255, 255]),
       outline = yes(c.val('Text_Outline')),
@@ -636,8 +643,9 @@ export class GalacticEncyclopedia {
     const c = this.component('TOOLTIP_LEFT_TEXT'),
       back = this.component('TOOLTIP_BACK'),
       ctx = document.createElement('canvas').getContext('2d'),
-      baseSize = dialogFontPixels(uiTextHeight(), c?.num('Font_Point_Size', 7) || 7),
-      textScale = c?.num('Scale', 1) ?? 1,
+      pr = textPixelRatio(),
+      baseSize = dialogFontPixels(Math.round(uiTextHeight() * pr), c?.num('Font_Point_Size', 7) || 7),
+      textScale = (c?.num('Scale', 1) ?? 1) / pr,
       size = baseSize * textScale,
       face = c?.val('Font_Name') || 'Arial';
     const bitmap = await loadComponentFont(face, baseSize);
@@ -736,12 +744,66 @@ export class GalacticEncyclopedia {
         src = canvas.toDataURL();
       }
     }
+    let box = [x - w / 2, -y - h / 2, w, h];
+    const screen = this.screenSrc(name, tint, ...box);
+    if (screen) [src, box] = [screen.url, screen.box];
     if (!src) return;
     const el = document.createElement('img');
     el.src = src;
     el.alt = '';
-    el.style.cssText = `position:absolute;left:${x - w / 2}px;top:${-y - h / 2}px;width:${w}px;height:${h}px;opacity:${(tint[3] ?? 255) / 255};mix-blend-mode:${additive ? 'plus-lighter' : 'normal'}`;
+    el.style.cssText = `position:absolute;left:${box[0]}px;top:${box[1]}px;width:${box[2]}px;height:${box[3]}px;opacity:${(tint[3] ?? 255) / 255};mix-blend-mode:${additive ? 'plus-lighter' : 'normal'}`;
     this.root.appendChild(el);
+  }
+  // The panel is scaled with CSS, which stretched its pictures from their art size with the browser's soft filter.
+  // The engine draws each picture once, as a quad at its exact (fractional) place on screen, filtered bilinearly from
+  // the texture. A picture shown at the art's own proportions is drawn that way here: into a canvas covering the whole
+  // device pixels under the quad, with the quad's fraction of a pixel kept in the draw, and placed so the page maps
+  // canvas pixels one to one onto device pixels. The root sits at (0, innerHeight), zoomed by the overlay scale.
+  screenSrc(name, tint, left, top, w, h) {
+    const scale = this.game.overlayScale(),
+      pr = devicePixelRatio || 1,
+      k = scale * pr;
+    if (!name || !(w > 0) || !(h > 0)) return null;
+    const dx = left * k,
+      dy = (innerHeight + top * scale) * pr,
+      x0 = Math.floor(dx + 1e-6),
+      y0 = Math.floor(dy + 1e-6),
+      cw = Math.max(1, Math.ceil(dx + w * k - 1e-6) - x0),
+      ch = Math.max(1, Math.ceil(dy + h * k - 1e-6) - y0),
+      fx = dx - x0,
+      fy = dy - y0,
+      box = [x0 / k, (y0 / pr - innerHeight) / scale, cw / k, ch / k];
+    const key = [name.toUpperCase(), tint.slice(0, 3).join(','), w, h, k, fx.toFixed(3), fy.toFixed(3)].join('|'),
+      cache = (this.screenUrls ||= new Map());
+    if (cache.has(key)) {
+      const url = cache.get(key);
+      return url && { url, box };
+    }
+    const sprite = this.sprite(name),
+      tinted = tint.slice(0, 3).some(v => v !== 255)
+        ? this.game.tinted(
+            name,
+            tint.slice(0, 3).map(v => v / 255)
+          )
+        : null;
+    let source = null,
+      r = null;
+    if (tinted) [source, r] = [tinted, { x: 0, y: 0, w: tinted.width, h: tinted.height }];
+    else if (tint.slice(0, 3).some(v => v !== 255)) source = null;
+    else if (sprite?.canvas) [source, r] = [sprite.canvas, { x: 0, y: 0, w: sprite.canvas.width, h: sprite.canvas.height }];
+    else if (sprite && 'x' in sprite && iconAtlas()) [source, r] = [iconAtlas(), sprite];
+    let url = null;
+    // stretched pieces too (the panel back and its frames): the engine draws them as one filtered quad as well
+    if (source && r.w > 0 && r.h > 0 && cw * ch <= 4e6) {
+      const cv = document.createElement('canvas');
+      cv.width = cw;
+      cv.height = ch;
+      drawIcon(cv.getContext('2d'), source, r.x, r.y, r.w, r.h, fx, fy, w * k, h * k);
+      url = cv.toDataURL();
+    }
+    if (cache.size > 300) cache.clear();
+    cache.set(key, url);
+    return url && { url, box };
   }
   paint() {
     const screenHeight = uiTextHeight(),
@@ -815,23 +877,32 @@ export class GalacticEncyclopedia {
                   : '-50%';
         text.textContent = item.text;
         text.style.cssText = `position:absolute;left:${ix}px;top:${-iy}px;white-space:pre;line-height:1;transform:translate(${shiftX},-50%);font:${/bold/i.test(c?.val('Font_Name') || '') ? 'bold ' : ''}${font}px ${fontFamily(face)};color:${color(tint)}`;
-        const bitmap = componentFont(c?.val('Font_Name') || 'Arial', dialogFontPixels(uiTextHeight(), c?.num('Font_Point_Size', 7) || 7));
+        const pr = textPixelRatio(),
+          raster = dialogFontPixels(Math.round(uiTextHeight() * pr), c?.num('Font_Point_Size', 7) || 7),
+          bitmap = componentFont(c?.val('Font_Name') || 'Arial', raster);
+        if (!bitmap)
+          loadComponentFont(c?.val('Font_Name') || 'Arial', raster).then(f => {
+            if (f && !this.root.hidden) this.paint();
+          });
         if (bitmap) {
           if (!bitmap.has(item.text))
             bitmap.ensure(item.text).then(() => {
               if (!this.root.hidden) this.paint();
             });
           paintNativeText(text, item.text, bitmap, {
-            scaleX: scale / (c?.num('Scale', 1) ?? 1),
-            scaleY: scale / (c?.num('Scale', 1) ?? 1),
+            scaleX: (scale * pr) / (c?.num('Scale', 1) ?? 1),
+            scaleY: (scale * pr) / (c?.num('Scale', 1) ?? 1),
             top: tint,
-            outline: yes(c?.val('Text_Outline'))
+            outline: yes(c?.val('Text_Outline')),
+            quadScale: c?.num('Scale', 1) ?? 1
           });
         } else if (yes(c?.val('Text_Outline'))) text.style.filter = `url(#${this.game.scriptUI.outline(c.num('Scale', 1))})`;
         this.root.appendChild(text);
       }
     }
-    Object.assign(this.root.style, { left: '0px', top: innerHeight + 'px', transform: `scale(${scale})` });
+    // zoom, not a transform: a transformed panel over the galaxy is painted as a group at its fraction of a device pixel
+    // and filtered again, softening the pictures screenSrc drew one to one. Its own top is zoomed too.
+    Object.assign(this.root.style, { left: '0px', top: innerHeight / scale + 'px', transform: '', zoom: scale });
   }
   hide() {
     this.shown = null;

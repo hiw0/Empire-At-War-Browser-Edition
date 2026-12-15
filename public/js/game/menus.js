@@ -2,19 +2,21 @@ import { expansion } from '../edition.js';
 import { movieSubtitles, setMovieSubtitles } from './subtitles.js';
 import { db } from '../gamedata.js';
 import { openDialog, loadDialogs } from './dialogs.js';
-import { popCapSliders } from './campaignsettings.js';
+import { battlefrontResolver } from './battlefrontresolve.js';
+import { popCapSliders, battlefrontOf, localCraftScale } from './campaignsettings.js';
 import { toMainMenu, loadSaved } from './transit.js';
 import { gfx, storeGfx, presets, shadowReach, SHADOW_RANGE_MAX, SUPERSAMPLE_STEPS, supersampling, frameCap } from '../gfx.js';
 import { particleCap, setParticleCap } from '../particles.js';
 import { PARTICLE_CAP } from '../particlesim.js';
 import { snapshot, snapshotNow, listSaves, putSave, getSave, deleteSave, downloadSave, importSaveFile, shooterNoSave } from './savegame.js';
 import { SCRIPTS_LOST_WARNING } from './tacticalsave.js';
-import { STRATEGIC_FRAMES, STRATEGIC_DEFAULT, strategicIndexOf, strategicMultiplier, saveStrategicIndex } from './galacticspeed.js';
+import { STRATEGIC_FRAMES, STRATEGIC_DEFAULT, TACTICAL_DEFAULT, strategicIndexOf, strategicMultiplier, saveStrategicIndex, tacticalIndex, saveTacticalIndex } from './galacticspeed.js';
 import { inApp } from '../platform.js';
 import '../bugreportui.js';
 import { loadContent, contentDifferences } from '../content.js';
 import { readReplayFile, startReplay, REPLAY_EXT } from './replay.js';
 import { enterFullscreen, exitFullscreen, fullscreen, fullscreenCapture, setFullscreenCapture } from '../pointertrap.js';
+import { rawMouseInput, setRawMouseInput } from '../rawmouse.js';
 import { hardwareMouse, setHardwareMouse } from '../softcursor.js';
 import { EXTRA_FX_NAME, EXTRA_FX_TIP, extraFxOn, setExtraFx } from './extrafx.js';
 import { windowSizes, pickWindowSize } from '../windowsize.js';
@@ -35,6 +37,8 @@ import {
   edgePan,
   scrollSpeed,
   setScrollSpeed,
+  galacticZoomSpeed,
+  setGalacticZoomSpeed,
   setEdgePan,
   mouseCode,
   isMouseAction
@@ -57,11 +61,25 @@ function setInput(id, value) {
 }
 
 const TWEAK_SLIDERS = [
+  { id: 'IDC_TWEAK_SPACE_CAP', input: 'optSpaceCap', label: 'Fighters per side', min: 10, max: 150, step: 5, show: v => String(v), space: true },
+  { id: 'IDC_TWEAK_SPACE_SHIPS', input: 'optSpaceShips', label: 'Frigates per side', min: 0, max: 20, step: 1, show: v => (v > 0 ? String(v) : 'Off'), space: true },
+  { id: 'IDC_TWEAK_SPACE_CAPITALS', input: 'optSpaceCapitals', label: 'Capital ships per side', min: 0, max: 10, step: 1, show: v => (v > 0 ? String(v) : 'Off'), space: true },
+  { id: 'IDC_TWEAK_SPACE_TICKETS', input: 'optSpaceTickets', label: 'Tickets', min: 100, max: 4000, step: 50, show: v => String(v), space: true },
+  { id: 'IDC_TWEAK_SPACE_SENS', input: 'optSpaceSens', label: 'Mouse sensitivity', min: 30, max: 250, step: 5, show: v => `${(v / 100).toFixed(2)}x`, space: true },
+  { id: 'IDC_TWEAK_SPACE_CENTRE', input: 'optSpaceCentre', label: 'Stick centring', min: 0, max: 30, step: 1, show: v => (v ? (v / 10).toFixed(1) : 'Off'), space: true },
+  { id: 'IDC_TWEAK_SPACE_CAM', input: 'optSpaceCam', label: 'Camera distance', min: 60, max: 200, step: 5, show: v => `${(v / 100).toFixed(2)}x`, space: true },
+  { id: 'IDC_TWEAK_SPACE_STICKY', input: 'optSpaceSticky', label: 'Sticky aim strength', min: 0, max: 200, step: 10, show: v => (v ? `${v}%` : 'Off'), space: true },
+  { id: 'IDC_TWEAK_SPACE_SPEED', input: 'optSpaceSpeed', label: 'Fighter speed', min: 50, max: 200, step: 5, show: v => `${v}%`, space: true },
+  { id: 'IDC_TWEAK_SPACE_SIZE', input: 'optSpaceSize', label: 'Fighter size', min: 100, max: 400, step: 25, show: v => `${(v / 100).toFixed(2)}x`, space: true },
+  { id: 'IDC_TWEAK_SPACE_SKILL', input: 'optSpaceSkill', label: 'Enemy pilot skill', min: 0, max: 100, step: 10, show: v => `${v}%`, space: true },
   { id: 'IDC_TWEAK_SHOOTER_CAP', input: 'optShooterCap', label: 'Soldiers per side', min: 10, max: 200, step: 5, show: v => String(v) },
   { id: 'IDC_TWEAK_SHOOTER_TICKETS', input: 'optShooterTickets', label: 'Tickets', min: 50, max: 500, step: 10, show: v => String(v) },
+  { id: 'IDC_TWEAK_SHOOTER_SKY_SHIPS', input: 'optShooterSkyShips', label: 'Sky ships per type', min: 0, max: 8, step: 1, show: v => (v > 0 ? String(v) : 'Off') },
   { id: 'IDC_TWEAK_SHOOTER_CONQUEST', input: 'optShooterConquest', label: 'Conquest tickets per soldier', min: 10, max: 50, step: 5, show: v => `${(v / 10).toFixed(1)}x` },
   { id: 'IDC_TWEAK_SHOOTER_FOCUS', input: 'optShooterFocus', label: 'Aim focus blur', min: 0, max: 100, step: 5, show: v => (v > 0 ? `${v}%` : 'Off') },
-  { id: 'IDC_TWEAK_SHOOTER_BLUR', input: 'optShooterBlur', label: 'Motion blur', min: 0, max: 100, step: 5, show: v => (v > 0 ? `${v}%` : 'Off') }
+  { id: 'IDC_TWEAK_SHOOTER_BLUR', input: 'optShooterBlur', label: 'Motion blur', min: 0, max: 100, step: 5, show: v => (v > 0 ? `${v}%` : 'Off') },
+  { id: 'IDC_TWEAK_AUTOSAVE', input: 'optAutosave', label: 'Galactic autosave every', min: 0, max: 60, step: 1, show: v => (v > 0 ? `${v} min` : 'Off'), gc: true },
+  { id: 'IDC_TWEAK_AUTOSAVE_KEEP', input: 'optAutosaveKeep', label: 'Galactic autosaves kept', min: 1, max: 20, step: 1, show: v => String(v), gc: true }
 ];
 const TWEAK_EXTRA = [
   'IDC_TWEAK_PARTICLE_COUNT_LABEL',
@@ -69,8 +87,22 @@ const TWEAK_EXTRA = [
   'IDC_TWEAK_PARTICLE_COUNT_VALUE',
   ...TWEAK_SLIDERS.flatMap(s => [s.id + '_LABEL', s.id, s.id + '_VALUE'])
 ];
+const SPACE_BATTLEFRONT = { id: 'IDC_TWEAK_SPACE_SHOOTER', input: 'optSpaceShooter', label: 'Battlefront mode (space battles)' };
 const BATTLEFRONT = { id: 'IDC_TWEAK_SHOOTER', input: 'optShooter', label: 'Battlefront mode (land battles)' };
+const SPACE_CHECKS = [
+  { id: 'IDC_TWEAK_SPACE_INVERT', input: 'optSpaceInvert', label: 'Invert mouse' },
+  { id: 'IDC_TWEAK_SPACE_ROLL', input: 'optSpaceRoll', label: 'Mouse left and right rolls' },
+  { id: 'IDC_TWEAK_SPACE_ASSIST', input: 'optSpaceAssist', label: 'Aim assist' },
+  { id: 'IDC_TWEAK_SPACE_OVERLORD', input: 'optSpaceOverlord', label: 'Overlord mode' }
+];
 const BATTLEFRONT_CHECKS = [{ id: 'IDC_TWEAK_SHOOTER_OVERLORD', input: 'optShooterOverlord', label: 'Overlord mode' }];
+// in a multiplayer campaign these two switches are the campaign's: the host sets them for every player
+const CAMPAIGN_BATTLEFRONT = { [BATTLEFRONT.input]: 'land', [SPACE_BATTLEFRONT.input]: 'space' };
+const CAMPAIGN_BATTLEFRONT_TIP = {
+  land: 'Battlefront mode for land battles in this multiplayer campaign, for every player. Takes effect from the next land battle.',
+  space: 'Battlefront mode for space battles in this multiplayer campaign, for every player, with your Fighter size. Takes effect from the next space battle.'
+};
+const CAMPAIGN_BATTLEFRONT_LOCKED = 'Only the host can change this in a multiplayer campaign.';
 const TWEAKS = [
   { id: 'IDC_TWEAK_CAPTURE_BARS', input: 'optCaptureBars', label: 'Show capture progress bars' },
   { id: 'IDC_TWEAK_ALL_UNIT_ICONS', input: 'optAllUnitIcons', label: 'Show unit icon on all units' },
@@ -94,6 +126,8 @@ const FULLSCREEN_MOUSE_TIP =
   'Keeps the mouse inside the game so it cannot slip onto another monitor: in fullscreen, and in the desktop app in a window too. Esc or Alt+Tab frees it.';
 const FRAME_CAP_TIP =
   'Draws the galaxy map and battles at most 60 times a second instead of at the screen refresh rate, which cuts graphics card load on fast monitors and laptops. The battle behind the main menu draws at most 30 times a second either way.';
+const APP_VSYNC_TIP =
+  'Draws at most once per screen refresh, in step with the screen. Off, battles draw as fast as the graphics card allows, which can stutter badly on built-in graphics. Takes effect when the app restarts.';
 const EDGE_PAN_TIP = 'Moving the mouse against the edge of the screen pans the camera, in space and land battles and on the galaxy map.';
 
 // Where the added keyboard rows go on a keyboard options page: the two columns of the page's own key boxes, the
@@ -198,20 +232,34 @@ export class Menus {
     dlg.on('IDC_INGAME_OPTIONS', () => this.options());
     dlg.on('IDC_GAME_OPTIONS_QUIT', () => this.confirm(T('TEXT_QUIT_SURE', 'Quit Current Game?'), () => toMainMenu()));
     dlg.on('IDC_GAME_OPTIONS_RESUME', () => this.pop());
-    if (g.over && g.reopenReport) {
-      const px = (id, k) => parseFloat(dlg.ctl(id)?.style[k]) || 0,
+    // One extra button in the gap above Quit, made from Resume: the battle report once a battle is over, and auto
+    // resolve during a Battlefront battle that offers it.
+    const extraButton = (id, label, onClick) => {
+      const px = (cid, k) => parseFloat(dlg.ctl(cid)?.style[k]) || 0,
         h = px('IDC_GAME_OPTIONS_RESUME', 'height'),
         above = px('IDC_INGAME_OPTIONS', 'top') + px('IDC_INGAME_OPTIONS', 'height'),
         below = px('IDC_GAME_OPTIONS_QUIT', 'top'),
         y = below - above >= h + 8 ? (above + below - h) / 2 : px('IDC_GAME_OPTIONS_RESUME', 'top') + h + 8;
-      if (dlg.clone('IDC_GAME_OPTIONS_RESUME', 'IDC_SWR_BATTLE_REPORT', null, y)) {
-        const label = T('TEXT_BATTLE_REPORT', 'Battle Report');
-        dlg.setText('IDC_SWR_BATTLE_REPORT', label === label.toUpperCase() ? label.toLowerCase().replace(/(^|\s)\S/g, c => c.toUpperCase()) : label);
-        dlg.on('IDC_SWR_BATTLE_REPORT', () => {
+      if (!dlg.clone('IDC_GAME_OPTIONS_RESUME', id, null, y)) return;
+      dlg.setText(id, label === label.toUpperCase() ? label.toLowerCase().replace(/(^|\s)\S/g, c => c.toUpperCase()) : label);
+      dlg.on(id, onClick);
+    };
+    const resolver = !g.over && battlefrontResolver(g);
+    if (g.over && g.reopenReport)
+      extraButton('IDC_SWR_BATTLE_REPORT', T('TEXT_BATTLE_REPORT', 'Battle Report'), () => {
+        this.pop();
+        g.reopenReport();
+      });
+    else if (resolver) {
+      const retreatDialog = (await loadDialogs())?.dialogs.get('IDD_RETREAT_DIALOG'),
+        key = retreatDialog?.controls.find(c => c.id === 'IDC_AUTORESOLVE')?.text,
+        label = (key && (db.text.get(String(key).toUpperCase()) ?? key)) || 'Auto Resolve';
+      extraButton('IDC_SWR_AUTO_RESOLVE', label, () =>
+        this.confirm('Auto resolve this battle now?', () => {
           this.pop();
-          g.reopenReport();
-        });
-      }
+          resolver.autoResolve();
+        })
+      );
     }
     return true;
   }
@@ -253,17 +301,18 @@ export class Menus {
     this.choose(`This replay was recorded with a different setup: ${shown}. It will not play back the same. Play it anyway?`, () => startReplay(replay));
   }
 
-  async choose(text, yes) {
+  // yesLabel/noLabel: the two buttons' text; yesWithoutDialog: whether yes still happens when the dialog is missing
+  async choose(text, yes, { yesLabel = null, noLabel = null, yesWithoutDialog = true } = {}) {
     const dlg = await this.push('IDD_DIALOG_BOX');
     if (!dlg) {
-      yes();
+      if (yesWithoutDialog) yes();
       return;
     }
     dlg.setText('IDC_CAPTION', text);
     for (const id of ['IDC_DIALOG_CLOSE_BUTTON', 'IDC_USER_TEXT_STRING_1', 'IDC_USER_TEXT_STRING_2', 'IDC_USER_TEXT_STRING_3', 'IDC_DIALOG_BOX_BUTTON_CENTER'])
       dlg.show(id, false);
-    dlg.setText('IDC_DIALOG_BOX_BUTTON_LEFT', T('TEXT_BUTTON_YES', 'Yes'));
-    dlg.setText('IDC_DIALOG_BOX_BUTTON_RIGHT', T('TEXT_BUTTON_NO', 'No'));
+    dlg.setText('IDC_DIALOG_BOX_BUTTON_LEFT', yesLabel || T('TEXT_BUTTON_YES', 'Yes'));
+    dlg.setText('IDC_DIALOG_BOX_BUTTON_RIGHT', noLabel || T('TEXT_BUTTON_NO', 'No'));
     dlg.on('IDC_DIALOG_BOX_BUTTON_LEFT', () => {
       this.pop();
       yes();
@@ -640,7 +689,7 @@ export class Menus {
         });
     });
     const c = dlg.def.controls.find(x => x.id === 'IDC_SAVE_GAME_LIST');
-    const down = this.extra(dlg, 'IDC_SAVE_CANCEL_BUTTON', 'Download', c.x + c.w - 150, 38, 150, async () => {
+    const down = this.extra(dlg, 'IDC_SAVE_CANCEL_BUTTON', 'Download', c.x + c.w - 150 * dlg.kx, 38, 150 * dlg.kx, async () => {
       const cur = list.selected();
       const s = cur && (await getSave(cur.key));
       if (s) downloadSave(s);
@@ -689,7 +738,7 @@ export class Menus {
         });
     });
     const c = dlg.def.controls.find(x => x.id === 'IDC_SAVE_GAME_LIST');
-    const down = this.extra(dlg, 'IDC_LOAD_CANCEL_BUTTON', 'Download', c.x + c.w - 150, 38, 150, async () => {
+    const down = this.extra(dlg, 'IDC_LOAD_CANCEL_BUTTON', 'Download', c.x + c.w - 150 * dlg.kx, 38, 150 * dlg.kx, async () => {
       const cur = list.selected();
       const s = cur && (await getSave(cur.key));
       if (s) downloadSave(s);
@@ -716,7 +765,7 @@ export class Menus {
         this.game.message(e.message, 'bad');
       }
     };
-    this.extra(dlg, 'IDC_LOAD_CANCEL_BUTTON', 'Import', c.x + c.w - 310, 38, 150, () => file.click());
+    this.extra(dlg, 'IDC_LOAD_CANCEL_BUTTON', 'Import', c.x + c.w - 310 * dlg.kx, 38, 150 * dlg.kx, () => file.click());
     await refresh();
   }
 
@@ -820,6 +869,33 @@ export class Menus {
     });
   }
 
+  // The Tweaks Battlefront switches on a multiplayer campaign's galaxy map: they show the campaign's setting, and the host's
+  // changes go out as one order, so every player's next battle is set up the same way.
+  campaignBattlefront() {
+    const g = this.game;
+    if (!g.galactic || !g.galaxy || !g.net) return null;
+    const state = battlefrontOf(g.setup),
+      host = !!g.net.host;
+    let sent = { ...state },
+      timer = 0;
+    const send = () => {
+      clearTimeout(timer);
+      if (!host || (state.land === sent.land && state.space === sent.space)) return;
+      sent = { ...state };
+      g.order({ c: 'battlefront', land: state.land, space: state.space, ...(state.space ? { craftScale: localCraftScale() } : {}) });
+    };
+    return {
+      state,
+      host,
+      set(side, on) {
+        state[side] = on;
+        clearTimeout(timer);
+        timer = setTimeout(send, 300);
+      },
+      send
+    };
+  }
+
   async tweaks() {
     const W = 520,
       top = 50,
@@ -830,7 +906,7 @@ export class Menus {
       panelH = VISIBLE * row + 8,
       back = top + panelH + 18,
       shift = (W - 321) / 2;
-    const checks = [...TWEAKS, BATTLEFRONT, ...BATTLEFRONT_CHECKS];
+    const checks = [...TWEAKS, SPACE_BATTLEFRONT, ...SPACE_CHECKS, BATTLEFRONT, ...BATTLEFRONT_CHECKS];
     const checkCtl = (t, x) => ({ kind: 'CONTROL', text: '', id: t.id, cls: 'Button', style: 'BS_AUTOCHECKBOX | WS_TABSTOP', x, y: 0, w: W - 64 - x, h: 23 });
     const sliderCtl = (id, x) => [
       { kind: 'LTEXT', text: '', id: id + '_LABEL', x: 4 + x, y: 0, w: 250 - x, h: 20, style: '' },
@@ -839,10 +915,14 @@ export class Menus {
     ];
     const rows = [
       ...TWEAKS.map(t => ({ ctls: [checkCtl(t, 0)] })),
+      ...TWEAK_SLIDERS.filter(t => t.gc).map(t => ({ ctls: sliderCtl(t.id, 0) })),
       { ctls: sliderCtl('IDC_TWEAK_PARTICLE_COUNT', 0) },
+      { ctls: [checkCtl(SPACE_BATTLEFRONT, 0)] },
+      ...TWEAK_SLIDERS.filter(t => t.space).map(t => ({ ctls: sliderCtl(t.id, indent), sub: SPACE_BATTLEFRONT.input })),
+      ...SPACE_CHECKS.map(t => ({ ctls: [checkCtl(t, indent)], sub: SPACE_BATTLEFRONT.input })),
       { ctls: [checkCtl(BATTLEFRONT, 0)], gap: true },
-      ...BATTLEFRONT_CHECKS.map(t => ({ ctls: [checkCtl(t, indent)], sub: true })),
-      ...TWEAK_SLIDERS.map(t => ({ ctls: sliderCtl(t.id, indent), sub: true }))
+      ...BATTLEFRONT_CHECKS.map(t => ({ ctls: [checkCtl(t, indent)], sub: BATTLEFRONT.input })),
+      ...TWEAK_SLIDERS.filter(t => !t.space && !t.gc).map(t => ({ ctls: sliderCtl(t.id, indent), sub: BATTLEFRONT.input }))
     ];
     const dy = c => (c.cls === 'Button' ? 0 : c.cls === 'msctls_trackbar32' ? 2 : 4);
     const dlg = await this.push('IDD_IN_GAME_OPTIONS_DIALOG', {
@@ -870,21 +950,23 @@ export class Menus {
     const panel = document.createElement('div');
     panel.className = 'dlg-tweaks';
     panel.style.cssText =
-      `position:absolute;left:20px;top:${top}px;width:${W - 40}px;height:${panelH}px;overflow-y:auto;overflow-x:hidden;` +
+      `position:absolute;left:${20 * dlg.kx}px;top:${top}px;width:${(W - 40) * dlg.kx}px;height:${panelH}px;overflow-y:auto;overflow-x:hidden;` +
       'box-sizing:border-box;background:rgba(0,0,0,0.35);border:1px solid rgba(140,170,200,0.35);scrollbar-width:thin;scrollbar-color:rgba(160,190,220,0.6) transparent';
     const inner = document.createElement('div');
-    inner.style.cssText = 'position:relative;left:8px;top:4px';
+    inner.style.cssText = `position:relative;left:${8 * dlg.kx}px;top:4px`;
     panel.appendChild(inner);
     dlg.el.appendChild(panel);
     const rule = document.createElement('div');
-    rule.style.cssText = `position:absolute;left:0;width:${W - 64}px;height:0;border-top:1px solid rgba(140,170,200,0.35)`;
+    rule.style.cssText = `position:absolute;left:0;width:${(W - 64) * dlg.kx}px;height:0;border-top:1px solid rgba(140,170,200,0.35)`;
     inner.appendChild(rule);
     for (const r of rows) for (const c of r.ctls) if (dlg.ctl(c.id)) inner.appendChild(dlg.ctl(c.id));
+    const campaign = this.campaignBattlefront();
+    const campaignSide = input => (campaign && CAMPAIGN_BATTLEFRONT[input]) || null;
+    const switchedOn = input => (campaignSide(input) ? campaign.state[campaignSide(input)] : !!$(input)?.checked);
     const layout = () => {
-      const on = !!$(BATTLEFRONT.input)?.checked;
       let y = 0;
       for (const r of rows) {
-        const shown = !r.sub || on;
+        const shown = !r.sub || switchedOn(r.sub);
         if (r.gap) {
           y += gap;
           rule.style.top = y - gap / 2 - 2 + 'px';
@@ -901,12 +983,28 @@ export class Menus {
     };
     for (const t of checks) {
       const input = $(t.input),
-        c = dlg.ctl(t.id);
+        c = dlg.ctl(t.id),
+        side = campaignSide(t.input);
       dlg.setText(t.id, t.label);
+      if (side) {
+        dlg.check(t.id, campaign.state[side], on => {
+          campaign.set(side, on);
+          layout();
+        });
+        if (c) {
+          c.title = campaign.host ? CAMPAIGN_BATTLEFRONT_TIP[side] : CAMPAIGN_BATTLEFRONT_LOCKED;
+          // greyed but still hoverable, so the reason shows
+          if (!campaign.host) {
+            c.onclick = c.onkeydown = null;
+            c.style.filter = 'grayscale(1) brightness(0.6)';
+          }
+        }
+        continue;
+      }
       if (input?.parentElement?.title && c) c.title = input.parentElement.title;
       dlg.check(t.id, !!input?.checked, on => {
         setInput(t.input, on);
-        if (t === BATTLEFRONT) layout();
+        if (t === BATTLEFRONT || t === SPACE_BATTLEFRONT) layout();
       });
     }
     layout();
@@ -940,7 +1038,10 @@ export class Menus {
         range / s.step + 1
       );
     }
-    dlg.on('IDC_OK_IN_GAME', () => this.pop());
+    dlg.on('IDC_OK_IN_GAME', () => {
+      campaign?.send();
+      this.pop();
+    });
   }
 
   async audio() {
@@ -997,15 +1098,26 @@ export class Menus {
   }
 
   async video() {
-    const win = (await loadDialogs())?.dialogs.get('IDD_VIDEO_OPTIONS_DIALOG')?.controls.find(c => c.id === 'IDC_WINDOWED_MODE');
-    const dlg = await this.push(
-      'IDD_VIDEO_OPTIONS_DIALOG',
-      win ? { extra: [checkBox('IDC_FULLSCREEN_MOUSE_CAPTURE', win.x, win.y + 22, win.w + 40, win.h)] } : undefined
-    );
+    const controls = (await loadDialogs())?.dialogs.get('IDD_VIDEO_OPTIONS_DIALOG')?.controls,
+      win = controls?.find(c => c.id === 'IDC_WINDOWED_MODE'),
+      wide = controls?.find(c => c.id === 'IDC_WIDESCREEN'),
+      vsync = inApp() ? await appVsync() : null;
+    // the desktop app's VSync sits under Widescreen, as Capture the mouse sits under Windowed Mode
+    const extra = [
+      ...(win ? [checkBox('IDC_FULLSCREEN_MOUSE_CAPTURE', win.x, win.y + 22, win.w + 40, win.h)] : []),
+      ...(win ? [checkBox('IDC_RAW_MOUSE_INPUT', win.x, win.y + 44, win.w + 40, win.h)] : []),
+      ...(vsync && wide ? [checkBox('IDC_APP_VSYNC', wide.x, wide.y + 22, wide.w, wide.h)] : [])
+    ];
+    const dlg = await this.push('IDD_VIDEO_OPTIONS_DIALOG', extra.length ? { extra } : undefined);
     if (!dlg) return;
+    if (vsync && wide) this.appVsyncBox(dlg, vsync);
     const was = { ...gfx },
       wasCapture = fullscreenCapture(),
+      wasRawInput = rawMouseInput(),
       wasHardware = hardwareMouse();
+    dlg.setText('IDC_RAW_MOUSE_INPUT', 'Raw Mouse Input');
+    const rawInputBox = dlg.ctl('IDC_RAW_MOUSE_INPUT');
+    if (rawInputBox) rawInputBox.title = 'Use mouse movement without system acceleration in all modes, including direct control, where supported. Applies on the next mouse capture.';
     dlg.setText('IDC_FULLSCREEN_MOUSE_CAPTURE', 'Capture the mouse');
     const captureBox = dlg.ctl('IDC_FULLSCREEN_MOUSE_CAPTURE');
     if (captureBox) captureBox.title = FULLSCREEN_MOUSE_TIP;
@@ -1091,6 +1203,7 @@ export class Menus {
           apply();
         });
       dlg.check('IDC_FULLSCREEN_MOUSE_CAPTURE', fullscreenCapture(), setFullscreenCapture);
+      dlg.check('IDC_RAW_MOUSE_INPUT', rawMouseInput(), setRawMouseInput);
       dlg.check('IDC_HARDWARE_MOUSE', hardwareMouse(), setHardwareMouse);
       dlg.check('IDC_VSYNC_ENABLED', frameCap() > 0, on => {
         gfx.fpsCap = on ? 60 : 0;
@@ -1114,8 +1227,29 @@ export class Menus {
       Object.assign(gfx, was);
       apply();
       if (fullscreenCapture() !== wasCapture) setFullscreenCapture(wasCapture);
+      if (rawMouseInput() !== wasRawInput) setRawMouseInput(wasRawInput);
       if (hardwareMouse() !== wasHardware) setHardwareMouse(wasHardware);
       this.pop();
+    });
+  }
+
+  // The desktop app's VSync box: saved at once, used from the next start of the app, which it offers to do now.
+  appVsyncBox(dlg, vsync) {
+    const label = saved => (saved === vsync.running ? 'VSync' : 'VSync (after a restart)');
+    dlg.setText('IDC_APP_VSYNC', label(vsync.vsync));
+    const box = dlg.ctl('IDC_APP_VSYNC');
+    if (box) box.title = APP_VSYNC_TIP;
+    dlg.check('IDC_APP_VSYNC', vsync.vsync, async on => {
+      const saved = await setAppVsync(on);
+      if (!saved) return;
+      vsync.vsync = saved.vsync;
+      dlg.setText('IDC_APP_VSYNC', label(saved.vsync));
+      if (saved.vsync === saved.running) return;
+      this.choose(
+        'VSync changes when the app restarts. Restart now? A battle or galaxy in progress ends without being saved.',
+        restartApp,
+        { yesLabel: 'Restart now', noLabel: 'Later', yesWithoutDialog: false }
+      );
     });
   }
 
@@ -1237,19 +1371,36 @@ export class Menus {
       below = after && def.controls.filter(c => c.y > after.y && c.cls === 'Button').sort((a, b) => a.y - b.y)[0],
       room = after && below ? below.y - after.y : 0,
       at = after ? after.y + room : 0,
+      // ours: a galactic zoom speed row under the scroll speed one, spaced like the two game speed rows
+      speedRow = def?.controls.find(c => c.id === 'IDC_SCROLL_SPEED_SLIDER'),
+      speedText = def?.controls.find(c => c.id === 'IDC_SCROLL_SPEED'),
+      speedGap = (def?.controls.find(c => c.id === 'IDC_STRATEGIC_GAME_SPEED_SLIDER')?.y ?? 0) - (def?.controls.find(c => c.id === 'IDC_GAME_SPEED_SLIDER')?.y ?? 0),
+      zoomRoom = speedRow && speedText && speedGap > 0 ? speedGap : 0,
+      zoomAt = speedRow ? speedRow.y + speedRow.h + 1 : 0,
+      grow = room + zoomRoom,
+      shift = y => (zoomRoom && y >= zoomAt ? zoomRoom : 0) + (room && y >= at ? room : 0),
+      ours = new Set(['IDC_EDGE_PAN', 'IDC_GALACTIC_ZOOM_SPEED_SLIDER', 'IDC_GALACTIC_ZOOM_SPEED']),
       dlg = await this.push(
         'IDD_GAMEPLAY_OPTIONS_DIALOG',
-        room
+        grow
           ? {
-              size: { w: def.w, h: def.h + room },
-              extra: [checkBox('IDC_EDGE_PAN', after.x, at, after.w, after.h)],
+              size: { w: def.w, h: def.h + grow },
+              extra: [
+                ...(room ? [checkBox('IDC_EDGE_PAN', after.x, at + zoomRoom, after.w, after.h)] : []),
+                ...(zoomRoom
+                  ? [
+                      { ...speedRow, id: 'IDC_GALACTIC_ZOOM_SPEED_SLIDER', y: speedRow.y + zoomRoom },
+                      { ...speedText, id: 'IDC_GALACTIC_ZOOM_SPEED', text: '', y: speedText.y + zoomRoom }
+                    ]
+                  : [])
+              ],
               adjust: c =>
-                c.id === 'IDC_EDGE_PAN'
+                ours.has(c.id)
                   ? null
-                  : c.kind === 'GROUPBOX' && c.y < at && c.y + c.h > at
-                    ? { ...c, h: c.h + room }
-                    : c.y >= at
-                      ? { ...c, y: c.y + room }
+                  : c.kind === 'GROUPBOX' && c.y < zoomAt && c.y + c.h > zoomAt
+                    ? { ...c, h: c.h + grow }
+                    : shift(c.y)
+                      ? { ...c, y: c.y + shift(c.y) }
                       : null
             }
           : undefined
@@ -1258,6 +1409,7 @@ export class Menus {
     dlg.setText('IDC_EDGE_PAN', 'Pan the camera at the screen edges');
     const edgeBox = dlg.ctl('IDC_EDGE_PAN');
     if (edgeBox) edgeBox.title = EDGE_PAN_TIP;
+    dlg.setText('IDC_GALACTIC_ZOOM_SPEED', 'Galactic Zoom Speed');
     let simplified = false;
     try {
       simplified = localStorage.getItem('swr-simplified-faction-colors') === '1';
@@ -1278,7 +1430,7 @@ export class Menus {
       } catch {}
     };
     const strategic = !!g.galactic,
-      was = { speed: g.speed, auto: $('optAutofire').checked, simplified, autoResolve, delayed, both: bothButtonsRotate(), edge: edgePan(), scroll: scrollSpeed() };
+      was = { speed: g.speed, tactical: tacticalIndex(), auto: $('optAutofire').checked, simplified, autoResolve, delayed, both: bothButtonsRotate(), edge: edgePan(), scroll: scrollSpeed(), zoom: galacticZoomSpeed() };
     const setDelayed = on => {
       delayed = on;
       g.delayTooltips = on;
@@ -1306,19 +1458,30 @@ export class Menus {
           STRATEGIC_FRAMES.length,
           !g.speedLocked?.()
         );
+      // battles: the engine's five steps, saved for the next battle too
+      else
+        dlg.slider(
+          'IDC_GAME_SPEED_SLIDER',
+          strategicIndexOf(g.speed) / (STRATEGIC_FRAMES.length - 1),
+          v => {
+            const i = Math.round(v * (STRATEGIC_FRAMES.length - 1));
+            saveTacticalIndex(i);
+            g.setSpeed?.(strategicMultiplier(i));
+          },
+          STRATEGIC_FRAMES.length
+        );
       dlg.check('IDC_ABILITIES_DEFAULT_TO_AUTOFIRE', $('optAutofire').checked, on => setInput('optAutofire', on));
       dlg.check('IDC_SIMPLIFIED_FACTION_COLORS', simplified, setSimplified);
       dlg.check('IDC_DELAY_TOOLTIPS', delayed, setDelayed);
       dlg.check('IDC_BOTH_MOUSE_BUTTONS_ROTATE', bothButtonsRotate(), setBothButtonsRotate);
       dlg.check('IDC_EDGE_PAN', edgePan(), setEdgePan);
       dlg.slider('IDC_SCROLL_SPEED_SLIDER', scrollSpeed(), setScrollSpeed);
+      dlg.slider('IDC_GALACTIC_ZOOM_SPEED_SLIDER', galacticZoomSpeed(), setGalacticZoomSpeed);
       if (g.galactic) dlg.check('IDC_AUTORESOLVE', autoResolve, setAutoResolve);
     };
     show();
     for (const id of [
-      // battles have no speed slider (ours): they start at normal speed and fast forward doubles it
-      'IDC_GAME_SPEED_SLIDER',
-      ...(strategic ? [] : ['IDC_STRATEGIC_GAME_SPEED_SLIDER']),
+      ...(strategic ? ['IDC_GAME_SPEED_SLIDER'] : ['IDC_STRATEGIC_GAME_SPEED_SLIDER']),
       'IDC_ALTERNATE_MOUSE_CONTROLS',
       'IDC_ABSOLUTE_SCROLLING',
       ...(g.galactic ? [] : ['IDC_AUTORESOLVE']),
@@ -1343,6 +1506,9 @@ export class Menus {
       if (strategic) {
         g.setSpeed?.(was.speed);
         saveStrategicIndex(strategicIndexOf(was.speed));
+      } else {
+        saveTacticalIndex(was.tactical);
+        if (g.speed !== was.speed) g.setSpeed?.(was.speed);
       }
       setInput('optAutofire', was.auto);
       setSimplified(was.simplified);
@@ -1350,6 +1516,7 @@ export class Menus {
       setBothButtonsRotate(was.both);
       setEdgePan(was.edge);
       setScrollSpeed(was.scroll);
+      setGalacticZoomSpeed(was.zoom);
       if (g.galactic) setAutoResolve(was.autoResolve);
       this.pop();
     });
@@ -1357,6 +1524,9 @@ export class Menus {
       if (strategic) {
         g.setSpeed(strategicMultiplier(STRATEGIC_DEFAULT));
         saveStrategicIndex(STRATEGIC_DEFAULT);
+      } else {
+        saveTacticalIndex(TACTICAL_DEFAULT);
+        g.setSpeed?.(strategicMultiplier(TACTICAL_DEFAULT));
       }
       setInput('optAutofire', true);
       difficulty = 'medium';
@@ -1366,8 +1536,26 @@ export class Menus {
       setBothButtonsRotate(false);
       setEdgePan(false);
       setScrollSpeed(0.5);
+      setGalacticZoomSpeed(0.5);
       if (g.galactic) setAutoResolve(false);
       show();
     });
   }
+}
+
+// The desktop app's VSync setting: { vsync: saved in settings.json, running: what this run of the app started with }
+async function appVsync() {
+  return fetch('api/vsync')
+    .then(response => (response.ok ? response.json() : null))
+    .catch(() => null);
+}
+
+async function setAppVsync(on) {
+  return fetch('api/vsync?set=' + (on ? 'on' : 'off'), { method: 'POST', headers: { 'x-swr': '1' } })
+    .then(response => (response.ok ? response.json() : null))
+    .catch(() => null);
+}
+
+function restartApp() {
+  fetch('api/restart', { method: 'POST', headers: { 'x-swr': '1' } }).catch(() => {});
 }

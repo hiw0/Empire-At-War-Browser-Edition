@@ -1,6 +1,8 @@
 import * as THREE from 'three';
-import { lighting } from '../model.js';
+import { lighting, gameEffectMaterial } from '../model.js';
 import { loadDDS, loadTexture } from '../dds.js';
+import { gfx } from '../gfx.js';
+import { loadModEffect, loadGameEffect, alphaBlendedEffect, CHANGING_VALUES } from '../d3d9/material.js';
 
 export const CELL = 20;
 const TILE = 512;
@@ -232,14 +234,37 @@ export function heightAt(t, x, y) {
     b = h[iy * n + ix + 1],
     c = h[(iy + 1) * n + ix],
     d = h[(iy + 1) * n + ix + 1];
-  const v = (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy,
-    L = t.padTop;
+  let v = (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+  const L = t.padTop,
+    D = t.dig;
+  // craters: a finer grid of height changes on top of the map's grid
+  if (D) {
+    const ex = Math.min(D.m - 1.001, Math.max(0, x / D.cell)),
+      ey = Math.min(D.m - 1.001, Math.max(0, y / D.cell)),
+      ei = ex | 0,
+      ej = ey | 0,
+      ux = ex - ei,
+      uy = ey - ej,
+      k = ej * D.m + ei,
+      g = D.a;
+    v += (g[k] * (1 - ux) + g[k + 1] * ux) * (1 - uy) + (g[k + D.m] * (1 - ux) + g[k + D.m + 1] * ux) * uy;
+  }
   if (L && x >= 0 && y >= 0) {
     const i = (x / L.cell) | 0,
       j = (y / L.cell) | 0;
     if (i < L.w && j < L.w) {
       const top = L.a[j * L.w + i];
-      if (top > v) return top;
+      if (top > v) v = top;
+    }
+  }
+  // Battlefront: rock faces that can be walked on (hills and ramps of rock), as ground
+  const K = t.rockTop;
+  if (K && x >= 0 && y >= 0) {
+    const i = (x / K.cell) | 0,
+      j = (y / K.cell) | 0;
+    if (i < K.w && j < K.w) {
+      const top = K.a[j * K.w + i];
+      if (top > v) v = top;
     }
   }
   return v;
@@ -256,6 +281,13 @@ export function fogTexture(t) {
   t.fogSeen = new Uint8Array(m * m);
   return tex;
 }
+// How many fog cells the edge of a sight circle takes to fade from clear to fogged. Our own guess, matched by eye
+// to the original game's soft fog edges.
+const FOG_FEATHER = 1.5;
+
+// Paints the land fog texture: ground a side sees now is clear, ground it saw before is dimmed (fading back over
+// `regrow` seconds) and ground it never saw is dark. Each circle's edge is feathered across FOG_FEATHER cells, so
+// the fog follows a moving unit smoothly instead of stepping a whole cell at a time.
 export function paintFog(t, eyes, remember = true, dt = 0, regrow = 6) {
   const tex = fogTexture(t),
     d = tex.image.data,
@@ -266,31 +298,311 @@ export function paintFog(t, eyes, remember = true, dt = 0, regrow = 6) {
   if (!eyes) {
     d.fill(255);
     light.fill(1);
-    if (remember) seen.fill(1);
+    if (remember) seen.fill(255);
     tex.needsUpdate = true;
     return;
   }
   const fall = regrow > 0 ? dt / regrow : 1;
-  for (let i = 0; i < light.length; i++) if (light[i] > 0) light[i] = Math.max(0, light[i] - fall);
+  if (fall > 0) for (let i = 0; i < light.length; i++) if (light[i] > 0) light[i] = Math.max(0, light[i] - fall);
+  const halfFeather = FOG_FEATHER / 2,
+    // soldiers of one squad stand within a cell of each other: eyes on the same half cell with the same range
+    // paint the same circle, so each is painted once
+    painted = (t.fogPainted ||= new Set());
+  painted.clear();
   for (const [x, y, r] of eyes) {
     const cx = x / cell,
       cy = y / cell,
       cr = r / cell,
-      r2 = cr * cr;
-    for (let j = Math.max(0, Math.floor(cy - cr)); j <= Math.min(m - 1, Math.ceil(cy + cr)); j++)
-      for (let i = Math.max(0, Math.floor(cx - cr)); i <= Math.min(m - 1, Math.ceil(cx + cr)); i++)
-        if ((i - cx) ** 2 + (j - cy) ** 2 <= r2) {
-          light[j * m + i] = 1;
-          seen[j * m + i] = 1;
-        }
+      key = (Math.round(cx * 2) * 4096 + Math.round(cy * 2)) * 4096 + Math.round(cr * 8);
+    if (painted.has(key)) continue;
+    painted.add(key);
+    const outer = cr + halfFeather,
+      outer2 = outer * outer,
+      inner = cr - halfFeather,
+      inner2 = inner > 0 ? inner * inner : -1;
+    for (let j = Math.max(0, Math.floor(cy - outer)); j <= Math.min(m - 1, Math.ceil(cy + outer)); j++) {
+      const dy2 = (j - cy) ** 2,
+        row = j * m;
+      for (let i = Math.max(0, Math.floor(cx - outer)); i <= Math.min(m - 1, Math.ceil(cx + outer)); i++) {
+        const dd = (i - cx) ** 2 + dy2;
+        if (dd >= outer2) continue;
+        const k = row + i,
+          cover = dd <= inner2 ? 1 : (outer - Math.sqrt(dd)) / FOG_FEATHER;
+        if (cover > light[k]) light[k] = cover;
+        const seenLevel = Math.round(cover * 255);
+        if (seenLevel > seen[k]) seen[k] = seenLevel;
+      }
+    }
   }
-  for (let i = 0; i < d.length; i++) d[i] = seen[i] ? 150 + Math.round(105 * light[i]) : 0;
+  for (let i = 0; i < d.length; i++) d[i] = Math.round((150 * seen[i]) / 255 + 105 * light[i]);
   tex.needsUpdate = true;
+}
+
+// The ground round the map, so its edge is not a cliff into nothing (ours: the battlefield's edge was where the
+// scene ended). The map's heights and textures carry on mirrored across each edge, so the ground runs on without a
+// seam, on grid lines (in cells past the edge) `near` of them one cell apart, then each `grow` times further than
+// the last out to `reach`, and a last line at `horizon`. Heights are averaged over each line's spacing (no
+// sparkle far off) and level out to the map's mean height from `flat` of `reach` to `reach`.
+const APRON = { near: 6, grow: 1.28, reach: 700, horizon: 2000, flat: 0.55 };
+
+function apronLines() {
+  const out = [];
+  let d = 0,
+    s = 1;
+  for (let k = 0; d < APRON.reach; k++) {
+    d += Math.max(1, Math.round(s));
+    out.push(d);
+    if (k >= APRON.near) s *= APRON.grow;
+  }
+  out.push(APRON.horizon);
+  return out;
+}
+
+// The ring's grid (cached on the terrain): its lines on each axis (cells), and at each crossing the height,
+// shade and the map cell it mirrors.
+export function apronGrid(t) {
+  if (t.apron) return t.apron;
+  const n = t.size,
+    N = n - 1,
+    H = t.heights,
+    L = apronLines(),
+    axis = [...L.slice().reverse().map(d => -d), ...Array.from({ length: n }, (_, i) => i), ...L.map(d => N + d)],
+    m = axis.length,
+    P = 2 * N,
+    mir = i => {
+      i = ((Math.round(i) % P) + P) % P;
+      return i > N ? P - i : i;
+    },
+    gap = k => Math.max(k > 0 ? axis[k] - axis[k - 1] : 1, k < m - 1 ? axis[k + 1] - axis[k] : 1);
+  let mean = 0;
+  for (let i = 0; i < H.length; i++) mean += H[i];
+  mean /= H.length;
+  const h = new Float32Array(m * m),
+    shade = new Float32Array(m * m),
+    cell = new Int32Array(m * m);
+  for (let j = 0; j < m; j++)
+    for (let i = 0; i < m; i++) {
+      const x = axis[i],
+        y = axis[j],
+        out = Math.max(0, -x, x - N, -y, y - N),
+        k = j * m + i,
+        c = mir(y) * n + mir(x);
+      cell[k] = c;
+      shade[k] = t.shade ? Math.min(1, t.shade[c] / 254) : 1;
+      if (!out) {
+        h[k] = H[c];
+        continue;
+      }
+      // averaged over the spacing round it (a few samples a side)
+      const wx = gap(i),
+        wy = gap(j),
+        sx = Math.min(5, wx),
+        sy = Math.min(5, wy);
+      let sum = 0;
+      for (let b = 0; b < sy; b++)
+        for (let a = 0; a < sx; a++) {
+          const px = x + (sx > 1 ? (a / (sx - 1) - 0.5) * wx : 0),
+            py = y + (sy > 1 ? (b / (sy - 1) - 0.5) * wy : 0);
+          sum += H[mir(py) * n + mir(px)];
+        }
+      const z = sum / (sx * sy),
+        f = Math.min(1, Math.max(0, (out - APRON.flat * APRON.reach) / ((1 - APRON.flat) * APRON.reach))),
+        e = f * f * (3 - 2 * f);
+      h[k] = z + (mean - z) * e;
+    }
+  return (t.apron = { axis, m, N, h, shade, cell });
+}
+
+// The ring of ground as a mesh, drawn with the map's own ground material (so both renderers draw it alike).
+function buildApron(t, slot, material) {
+  const { axis, m, N, h, shade, cell } = apronGrid(t);
+  const normals = new Float32Array(m * m * 3);
+  for (let j = 0; j < m; j++)
+    for (let i = 0; i < m; i++) {
+      const i0 = Math.max(0, i - 1),
+        i1 = Math.min(m - 1, i + 1),
+        j0 = Math.max(0, j - 1),
+        j1 = Math.min(m - 1, j + 1),
+        nx = -(h[j * m + i1] - h[j * m + i0]) / ((axis[i1] - axis[i0]) * CELL),
+        ny = -(h[j1 * m + i] - h[j0 * m + i]) / ((axis[j1] - axis[j0]) * CELL),
+        len = Math.hypot(nx, ny, 1),
+        o = (j * m + i) * 3;
+      normals[o] = nx / len;
+      normals[o + 1] = ny / len;
+      normals[o + 2] = 1 / len;
+    }
+  const quads = [];
+  for (let j = 0; j < m - 1; j++)
+    for (let i = 0; i < m - 1; i++) if (!(axis[i] >= 0 && axis[i + 1] <= N && axis[j] >= 0 && axis[j + 1] <= N)) quads.push(j * m + i);
+  const tris = quads.length * 2,
+    pos = new Float32Array(tris * 9),
+    nor = new Float32Array(tris * 9),
+    lay = new Float32Array(tris * 12),
+    cor = new Float32Array(tris * 6),
+    sh = new Float32Array(tris * 3);
+  let v = 0;
+  for (const a of quads) {
+    const b = a + 1,
+      c = a + m,
+      d = c + 1,
+      L = quadLayers(t, slot, [cell[a], cell[b], cell[c], cell[d]]),
+      i0 = a % m,
+      j0 = (a / m) | 0;
+    for (const k of [a, b, d, a, d, c]) {
+      const i = k % m,
+        j = (k / m) | 0,
+        o = v * 3;
+      pos[o] = axis[i] * CELL;
+      pos[o + 1] = axis[j] * CELL;
+      pos[o + 2] = h[k];
+      nor[o] = normals[k * 3];
+      nor[o + 1] = normals[k * 3 + 1];
+      nor[o + 2] = normals[k * 3 + 2];
+      lay.set(L, v * 4);
+      cor[v * 2] = i - i0;
+      cor[v * 2 + 1] = j - j0;
+      sh[v] = shade[k];
+      v++;
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setAttribute('layers', new THREE.BufferAttribute(lay, 4));
+  geo.setAttribute('corner', new THREE.BufferAttribute(cor, 2));
+  geo.setAttribute('shade', new THREE.BufferAttribute(sh, 1));
+  geo.computeBoundingSphere();
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.frustumCulled = false;
+  mesh.name = 'GroundApron';
+  return mesh;
 }
 
 function quadLayers(t, slot, quad) {
   const any = quad.find(i => slot.has(t.layerIndex[i]));
   return quad.map(i => slot.get(t.layerIndex[slot.has(t.layerIndex[i]) ? i : any]) ?? 0);
+}
+
+// The ground drawn with a mod's own terrain effect, as the original game draws it: a pass per layer in layer order,
+// each over the cells that layer touches, blended by the layer's blend texture (opaque at the vertices of that layer,
+// and at the cells whose lowest layer it is, so the first layer drawn covers the cell), then the fog of war pass.
+// Layer values as the game sets them: its textures, texture axes (diffuseTexU / V), material colours and shininess.
+function effectGround(t, normals, effect, fogEffect, used) {
+  const n = t.size,
+    count = n * n,
+    h = t.heights;
+  const position = new Float32Array(count * 3),
+    normal = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    position[i * 3] = (i % n) * CELL;
+    position[i * 3 + 1] = ((i / n) | 0) * CELL;
+    position[i * 3 + 2] = h[i];
+    normal.set(normals.subarray(i * 3, i * 3 + 3), i * 3);
+  }
+  // (the vertex streams translated effects take; the terrain effects read only position and normal)
+  const attributes = {
+    position: new THREE.BufferAttribute(position, 3),
+    normal: new THREE.BufferAttribute(normal, 3),
+    uv: new THREE.BufferAttribute(new Float32Array(count * 2), 2),
+    tangent: new THREE.BufferAttribute(new Float32Array(count * 3), 3),
+    binormal: new THREE.BufferAttribute(new Float32Array(count * 3), 3)
+  };
+  const geometryOf = () => {
+    const geometry = new THREE.BufferGeometry();
+    for (const [name, attribute] of Object.entries(attributes)) geometry.setAttribute(name, attribute);
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(((n - 1) * CELL) / 2, ((n - 1) * CELL) / 2, 0), n * CELL);
+    return geometry;
+  };
+  const group = new THREE.Group();
+  const layers = used.filter(i => !t.layers[i].hole);
+  const passIndex = new Map(layers.map((layer, k) => [layer, k]));
+  const passes = layers.map((layer, k) => {
+    const blend = new THREE.DataTexture(new Uint8Array(count * 4), n, n, THREE.RGBAFormat);
+    blend.magFilter = blend.minFilter = THREE.LinearFilter;
+    blend.wrapS = blend.wrapT = THREE.ClampToEdgeWrapping;
+    blend.colorSpace = THREE.NoColorSpace;
+    const L = t.layers[layer],
+      [U, V] = texturePlanes(L);
+    const material = gameEffectMaterial(alphaBlendedEffect(effect), {
+      diffuseTexture: L.texture,
+      normalTexture: L.bump || '',
+      blendTexture: blend,
+      diffuseTexU: U,
+      diffuseTexV: V,
+      blendTexScale: [1 / (CELL * n), 1 / (CELL * n)],
+      blendTexOffset: [0.5 / n, 0.5 / n],
+      materialDiffuse: [...(L.diffuse || [1, 1, 1]), 1],
+      materialSpecular: [...(L.specular || [1, 1, 1]), 1],
+      shininess: L.shininess ?? 32
+    });
+    // (each layer over the ones before it by its blend alpha)
+    // (drawn among the opaque objects, ahead of them: blending set outright, as "normal" blending is off there)
+    material.transparent = false;
+    material.blending = THREE.CustomBlending;
+    material.blendSrc = THREE.SrcAlphaFactor;
+    material.blendDst = THREE.OneMinusSrcAlphaFactor;
+    material.depthWrite = true;
+    material.depthFunc = THREE.LessEqualDepth;
+    const geometry = geometryOf();
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -100 + k;
+    group.add(mesh);
+    return { blend, geometry };
+  });
+  let fogGeometry = null;
+  if (fogEffect) {
+    fogGeometry = geometryOf();
+    const fog = new THREE.Mesh(fogGeometry, gameEffectMaterial(fogEffect, {}));
+    fog.frustumCulled = false;
+    fog.renderOrder = -50;
+    group.add(fog);
+  }
+  // The blend textures and each layer's cells, from the layer of every vertex (again after paving).
+  const passOf = new Int32Array(count);
+  const rebuild = () => {
+    for (const pass of passes) pass.blend.image.data.fill(0);
+    const opaque = (pass, vertex) => passes[pass].blend.image.data.fill(255, vertex * 4, vertex * 4 + 4);
+    for (let i = 0; i < count; i++) {
+      const pass = passIndex.get(t.layerIndex[i]);
+      passOf[i] = pass === undefined ? -1 : pass;
+      if (pass !== undefined) opaque(pass, i);
+    }
+    const cells = passes.map(() => []),
+      all = [];
+    const corner = [0, 0, 0, 0];
+    const push = (list, a, n1) => list.push(a, a + 1, a + n1 + 1, a, a + n1 + 1, a + n1);
+    for (let y = 0; y < n - 1; y++)
+      for (let x = 0; x < n - 1; x++) {
+        const a = y * n + x;
+        corner[0] = passOf[a];
+        corner[1] = passOf[a + 1];
+        corner[2] = passOf[a + n];
+        corner[3] = passOf[a + n + 1];
+        let lowest = -1;
+        for (let k = 0; k < 4; k++) {
+          const pass = corner[k];
+          if (pass < 0) continue;
+          if (lowest < 0 || pass < lowest) lowest = pass;
+          // (each layer once per cell)
+          let seen = false;
+          for (let j = 0; j < k; j++) if (corner[j] === pass) seen = true;
+          if (!seen) push(cells[pass], a, n);
+        }
+        if (lowest < 0) continue;
+        opaque(lowest, a);
+        opaque(lowest, a + n);
+        push(all, a, n);
+      }
+    passes.forEach((pass, k) => {
+      pass.geometry.setIndex(new THREE.BufferAttribute(Uint32Array.from(cells[k]), 1));
+      pass.blend.needsUpdate = true;
+    });
+    if (fogGeometry) fogGeometry.setIndex(new THREE.BufferAttribute(Uint32Array.from(all), 1));
+  };
+  rebuild();
+  group.userData.repave = rebuild;
+  return group;
 }
 
 export async function buildTerrain(t) {
@@ -420,14 +732,22 @@ export async function buildTerrain(t) {
       shadowTexel: lighting.shadowTexel
     }
   });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.frustumCulled = false;
+  lighting.cloudMap.value = mat.uniforms.clouds.value;
+  lighting.cloudAt.value.copy(cloudAt);
+  // (a mod's own terrain effect draws the ground; the apron round the map stays ours)
+  const detail = gfx.shader | 0;
+  const effect = await loadModEffect('Terrain/TerrainRenderBump.fx', detail);
+  const ground = effect ? effectGround(t, normals, effect, await loadGameEffect('Terrain/TerrainFogOfWar.fx', detail), used) : null;
+  const mesh = ground || new THREE.Mesh(geo, mat);
+  if (!ground) mesh.frustumCulled = false;
+  mesh.add(buildApron(t, slot, mat));
   const drift = C.drift || [0, 0, 0];
   mesh.userData.tick = dt => {
     cloudAt.x += drift[0] * dt;
     cloudAt.y += drift[1] * dt;
+    lighting.cloudAt.value.copy(cloudAt);
   };
-  t.paint = { slot, triAt, geo };
+  t.paint = { slot, triAt, geo, repave: ground ? ground.userData.repave : null };
   return mesh;
 }
 
@@ -457,6 +777,7 @@ export function paveTerrain(t, cells, layer) {
     }
   }
   lay.needsUpdate = true;
+  if (P.repave) P.repave();
 }
 
 const WATER_VERT = `
@@ -592,7 +913,119 @@ function mirrorOf(level) {
   };
 }
 
-export function buildWater(t) {
+// The scene under the water as the camera sees it (what a mod water effect bends by its refraction).
+function underOf() {
+  const target = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: true });
+  target.texture.minFilter = target.texture.magFilter = THREE.LinearFilter;
+  target.texture.colorSpace = THREE.NoColorSpace;
+  const size = new THREE.Vector2();
+  return {
+    target,
+    render(renderer, camera, draw) {
+      renderer.getDrawingBufferSize(size);
+      const w = Math.max(4, size.x >> 1),
+        h = Math.max(4, size.y >> 1);
+      if (target.width !== w || target.height !== h) target.setSize(w, h);
+      const was = renderer.getRenderTarget();
+      renderer.setRenderTarget(target);
+      renderer.state.buffers.depth.setMask(true);
+      renderer.clear();
+      draw(camera);
+      renderer.setRenderTarget(was);
+    }
+  };
+}
+
+// A texture's axes sliding as the game slides them: turned by the ripple's turn, `tile` across, moving at its speed
+// toward its heading (plus `aside`). U and V are the two rows the effects take, filled in place.
+function slideAxes(ripple, aside, time, U, V) {
+  const across = 1 / ripple.tile,
+    heading = ripple.heading + aside;
+  U[0] = Math.cos(ripple.turn) * across;
+  U[1] = Math.sin(ripple.turn) * across;
+  U[2] = 0;
+  U[3] = ripple.speed * Math.cos(heading) * time;
+  V[0] = 0;
+  V[1] = Math.cos(ripple.turn) * across;
+  V[2] = 0;
+  V[3] = ripple.speed * Math.sin(heading) * time;
+}
+
+// Water, lava or ice drawn with a mod's own effect, fed as the original game feeds it: the map's textures, colours,
+// bends and ripples (the first ripple slides the base texture, the second the crust or bump), the reflection and
+// the scene under the water, and a vertex colour whose alpha fades the water toward the shore.
+function effectWater(w, geo, effect, ripple, time, images) {
+  const count = geo.attributes.position.count,
+    depth = geo.attributes.depth.array;
+  const fade = w.fade ? 1 / w.fade : 0.1,
+    clamp = x => Math.min(1, Math.max(0, x));
+  const color = new Float32Array(count * 4),
+    normal = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    color.set([1, 1, 1, clamp(w.least + (1 - w.least) * clamp(depth[i] * fade))], i * 4);
+    normal[i * 3 + 2] = 1;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(color, 4));
+  geo.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  geo.setAttribute('tangent', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  geo.setAttribute('binormal', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  const file = name => (name ? (/\.\w+$/.test(name) ? name : name + '.tga') : '');
+  const [first, second, third] = w.textures.map(file);
+  const tint = w.tint,
+    reflect = w.reflect;
+  const params = { [CHANGING_VALUES]: true };
+  const slides = [];
+  const slide = (name, which, aside = 0) => {
+    const U = (params[name + 'TexU'] = [0, 0, 0, 0]),
+      V = (params[name + 'TexV'] = [0, 0, 0, 0]);
+    slides.push(() => slideAxes(ripple(which), aside, time.value, U, V));
+  };
+  if (w.mode === 1) {
+    Object.assign(params, {
+      Bump0Texture: first,
+      Bump1Texture: first,
+      BaseTexture: second,
+      ReflectionDistortionScale: [w.bend * 0.02, w.bend * 0.02],
+      RefractionDistortionScale: [w.bendUnder * 0.02, w.bendUnder * 0.02],
+      WaterColor: [...tint, w.tintAlpha],
+      WaterReflectC: [...tint.map(c => c * reflect), 1],
+      WaterRefractC: [...tint.map(c => c * (1 - reflect)), 1],
+      reflection: images.reflection,
+      refraction: images.refraction
+    });
+    slide('Base', 0);
+    slide('Bump0', 0, Math.PI / 4);
+    slide('Bump1', 0, -Math.PI / 4);
+  } else if (w.mode === 2) {
+    Object.assign(params, { BaseTexture: first, CrustTexture: second, CrustBumpTexture: third, CrustSpecular: [...tint, 1] });
+    slide('Base', 0);
+    slide('Crust', 1);
+  } else {
+    Object.assign(params, {
+      IceTexture: first,
+      BumpTexture: second,
+      IceDiffuse: [...tint, 1],
+      IceReflectionDistortion: w.bend,
+      reflection: images.reflection
+    });
+    slide('Base', 0);
+    slide('Bump', 1);
+  }
+  const slideAll = () => {
+    for (const update of slides) update();
+  };
+  slideAll();
+  const mesh = new THREE.Mesh(geo, gameEffectMaterial(effect, params, 'NU2C'));
+  mesh.renderOrder = 1;
+  mesh.userData.slide = slideAll;
+  mesh.userData.values = params;
+  return mesh;
+}
+
+const WATER_EFFECTS = { 1: 'Terrain/TerrainWater.fx', 2: 'Terrain/TerrainLava.fx', 3: 'Terrain/TerrainIce.fx' };
+
+export async function buildWater(t) {
   const w = t.water;
   if (!w || !w.mode) return null;
   const n = t.size,
@@ -611,6 +1044,21 @@ export function buildWater(t) {
         depth.push(level - h[i]);
       }
     }
+  // and over the ground round the map (see apronGrid)
+  {
+    const { axis, m, N, h: ah } = apronGrid(t);
+    for (let j = 0; j < m - 1; j++)
+      for (let i = 0; i < m - 1; i++) {
+        if (axis[i] >= 0 && axis[i + 1] <= N && axis[j] >= 0 && axis[j + 1] <= N) continue;
+        const a = j * m + i,
+          ids = [a, a + 1, a + m + 1, a, a + m + 1, a + m];
+        if (!ids.some(k => ah[k] < level)) continue;
+        for (const k of ids) {
+          pos.push(axis[k % m] * CELL, axis[(k / m) | 0] * CELL, level);
+          depth.push(level - ah[k]);
+        }
+      }
+  }
   if (!pos.length) return null;
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -630,6 +1078,22 @@ export function buildWater(t) {
   const shore = { value: new THREE.Vector2(w.fade > 0 ? 1 / w.fade : 0.1, w.least) };
   const light = { sunDir: lighting.sunDir, sunColor: lighting.sunColor, ambient: lighting.ambient };
   const group = new THREE.Group();
+  let glass = null,
+    under = null,
+    sliding = null;
+  const effect = await loadModEffect(WATER_EFFECTS[w.mode] || WATER_EFFECTS[3], gfx.shader | 0);
+  if (effect) {
+    const reads = semantic => [effect, ...effect.extraPasses].some(pass => [...pass.pixel.samplers.values()].some(s => s.semantic === semantic));
+    if (reads('REFLECTION')) glass = mirrorOf(level);
+    if (reads('REFRACTION')) under = underOf();
+    const ripples = [0, 1].map(i => {
+      const r = layer(i);
+      return { tile: r.x, turn: r.y, speed: r.z, heading: r.w };
+    });
+    const mesh = effectWater(w, geo, effect, i => ripples[i], time, { reflection: glass?.target.texture, refraction: under?.target.texture });
+    sliding = mesh.userData.slide;
+    group.add(mesh);
+  }
   const add = (fragmentShader, uniforms, more = {}) => {
     const m = new THREE.Mesh(
       geo,
@@ -644,8 +1108,9 @@ export function buildWater(t) {
     group.add(m);
     return m;
   };
-  let glass = null;
-  if (w.mode === 1) {
+  if (effect) {
+    // (drawn by the mod's effect above)
+  } else if (w.mode === 1) {
     const k = Math.min(1, Math.max(0, w.reflect));
     glass = mirrorOf(level);
     add(
@@ -695,9 +1160,10 @@ export function buildWater(t) {
   let turn = 0;
   group.userData.tick = dt => {
     time.value += dt;
+    if (sliding) sliding();
   };
   group.userData.mirror = (renderer, camera, draw) => {
-    if (!glass) return;
+    if (!glass && !under) return;
     frustum.setFromProjectionMatrix(pv.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     if (!frustum.intersectsBox(geo.boundingBox)) {
       turn = 0;
@@ -705,22 +1171,28 @@ export function buildWater(t) {
     }
     if (turn++ & 1) return;
     group.visible = false;
-    glass.render(renderer, camera, draw);
+    if (glass) glass.render(renderer, camera, draw);
+    if (under) under.render(renderer, camera, draw);
     group.visible = true;
   };
   return group;
 }
 
 const SKY_VERT = `
-  varying vec2 vUv;
-  void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+  varying vec2 vUv; varying vec3 vDir;
+  void main() { vUv = uv; vDir = (modelMatrix * vec4(position, 1.0)).xyz - cameraPosition; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+// With the map's fog on, the sky goes to the fog's colour toward the horizon (below SKY_HAZE of up, all of it at
+// the horizon): the ground far off is all fog, and met the sky in a hard line (ours).
+const SKY_HAZE = 0.2;
 const SKY_FRAG = `
-  uniform sampler2D map, clouds; uniform float cloudScale, cloudRate, time;
-  varying vec2 vUv;
+  uniform sampler2D map, clouds; uniform float cloudScale, cloudRate, time; uniform vec3 fogTint; uniform vec2 fogRange;
+  varying vec2 vUv; varying vec3 vDir;
   void main() {
     vec3 base = texture2D(map, vUv).rgb;
     vec4 c = texture2D(clouds, vUv * cloudScale + vec2(time * cloudRate, 0.0));
-    gl_FragColor = vec4(base + c.rgb * c.a * 0.35, 1.0);
+    vec3 col = base + c.rgb * c.a * 0.35;
+    if (fogRange.y > 0.0) col = mix(col, fogTint, 1.0 - smoothstep(-0.02, ${SKY_HAZE}, normalize(vDir).z));
+    gl_FragColor = vec4(col, 1.0);
   }`;
 
 export function skyMaterial(params) {
@@ -736,6 +1208,8 @@ export function skyMaterial(params) {
       clouds: { value: loadTexture(params.CloudTexture || params.BaseTexture || '') },
       cloudScale: { value: params.CloudScale ?? 1 },
       cloudRate: { value: params.CloudScrollRate ?? 0 },
+      fogTint: lighting.fogTint,
+      fogRange: lighting.fogRange,
       time
     }
   });

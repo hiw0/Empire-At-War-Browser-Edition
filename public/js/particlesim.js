@@ -104,7 +104,8 @@ class Batch {
   }
 }
 
-const _v = [0, 0, 0];
+const _v = [0, 0, 0],
+  _t = [0, 0, 0];
 
 export function basisOf(e) {
   const b = [];
@@ -214,6 +215,9 @@ class System {
     this.dead = false;
     this.visible = true;
     this.f = { x: 0, y: 0, z: 0, rot: 0, roll: 0, scale: 1, vx: 0, vy: 0, bright: 1, dx: 0, dy: 0, dz: 0, lr: 0, ll: 0, lt: 0, ...f };
+    this.previousX = this.f.x;
+    this.previousY = this.f.y;
+    this.previousZ = this.f.z;
     this.emitters = def.emitters
       .filter(e => !e.heat || sim.heatOn)
       .map(e => ({
@@ -228,7 +232,9 @@ class System {
       }));
     for (const s of this.emitters) s.trailState = s.e.trail ? this.emitters.find(o => o.e === s.e.trail) : null;
     for (const s of this.emitters) if (s.e.weather) for (let i = emitterPoolSize(s.e); i > 0 && sim.total <= sim.cap; i--) this.spawnWeather(s);
-    for (const s of this.emitters) if (s.e.skipTime > 0) for (let t = 0; t <= s.e.skipTime; t += 0.1) this.stepEmitter(s, 0.1);
+    // the effect starts already run for its longest skip time, every emitter together, in steps of a tenth of a second
+    const skip = Math.max(0, ...this.emitters.map(s => s.e.skipTime || 0));
+    for (let t = 0; t < skip - 1e-6; t += 0.1) for (const s of this.emitters) this.stepEmitter(s, 0.1);
   }
 
   spawnWeather(s) {
@@ -294,7 +300,7 @@ class System {
     parts.length = n;
   }
 
-  spawn(s, age, at) {
+  spawn(s, age, at, frameRemaining = 0) {
     const e = s.e,
       f = this.f,
       sc = f.scale * this.scale;
@@ -445,9 +451,38 @@ class System {
       p.vy = vy;
       p.vz = vz;
     } else {
-      p.x = f.x + cr * lx - sr * ly;
-      p.y = f.y + sr * lx + cr * ly;
-      p.z = f.z + lz;
+      const ro = f.roll || 0,
+        pi = f.pitch || 0;
+      if (ro || pi) {
+        const co = Math.cos(ro),
+          so = Math.sin(ro),
+          cq = Math.cos(pi),
+          sq = Math.sin(pi),
+          tilt = (x, y, z, o) => {
+            const ax = x * co + z * so,
+              az = z * co - x * so;
+            o[0] = ax;
+            o[1] = y * cq + az * sq;
+            o[2] = az * cq - y * sq;
+            return o;
+          };
+        tilt(lx, ly, lz, _t);
+        lx = _t[0];
+        ly = _t[1];
+        lz = _t[2];
+        tilt(vx, vy, vz, _t);
+        vx = _t[0];
+        vy = _t[1];
+        vz = _t[2];
+        tilt(rx, ry, rz, _t);
+        rx = _t[0];
+        ry = _t[1];
+        rz = _t[2];
+      }
+      // Emit along the distance travelled during this frame so fast trails stay continuous.
+      p.x = f.x + (this.previousX - f.x) * frameRemaining + cr * lx - sr * ly;
+      p.y = f.y + (this.previousY - f.y) * frameRemaining + sr * lx + cr * ly;
+      p.z = f.z + (this.previousZ - f.z) * frameRemaining + lz;
       p.vx = cr * vx - sr * vy;
       p.vy = sr * vx + cr * vy;
       p.vz = vz;
@@ -463,6 +498,10 @@ class System {
   stepEmitter(s, dt) {
     const e = s.e,
       f = this.f;
+    // past its freeze time an emitter stops for good: no new particles, and the ones it has keep their age and
+    // place (the galaxy's star field is made this way, a second of stars run ahead and then held still)
+    if (s.frozen) return;
+    if (e.freezeTime > 0 && s.time + dt > e.freezeTime) s.frozen = true;
     s.time += dt;
     if (e.weather) return this.stepWeather(s, dt);
     if (this.emitting && !e.slave) {
@@ -470,7 +509,8 @@ class System {
         const n = (e.burst ? e.perBurst : 1) * (e.emitMode === 3 && this.points ? this.points.length : 1);
         const age = Math.min(s.time - s.next, e.lifetime * 0.9) - dt;
         const dens = this.density * (e.burst && n <= 2 ? 1 : this.sim.detail);
-        for (let i = 0; i < n; i++) if (dens >= 1 || Math.random() < dens) this.spawn(s, age);
+        const frameRemaining = !s.bursts || e.objectSpace || e.burst ? 0 : Math.max(0, Math.min(1, (s.time - s.next) / dt));
+        for (let i = 0; i < n; i++) if (dens >= 1 || Math.random() < dens) this.spawn(s, age, null, frameRemaining);
         s.bursts++;
         s.next += e.emitMode === 3 && !e.burst ? Math.max(e.interval, Math.min(0.25, e.lifetime)) : e.interval;
       }
@@ -536,11 +576,23 @@ class System {
       t.trailAcc -= emit;
       if (emit) {
         const cr = Math.cos(f.rot),
-          sr = Math.sin(f.rot);
+          sr = Math.sin(f.rot),
+          co = Math.cos(f.roll || 0),
+          so = Math.sin(f.roll || 0),
+          cq = Math.cos(f.pitch || 0),
+          sq = Math.sin(f.pitch || 0);
         for (const p of parts) {
-          const wx = p.world ? p.x : f.x + cr * p.x - sr * p.y,
-            wy = p.world ? p.y : f.y + sr * p.x + cr * p.y,
-            wz = p.world ? p.z : f.z + p.z;
+          let wx = p.x,
+            wy = p.y,
+            wz = p.z;
+          if (!p.world) {
+            const lx = p.x * co + p.z * so,
+              rz = p.z * co - p.x * so,
+              ly = p.y * cq + rz * sq;
+            wx = f.x + cr * lx - sr * ly;
+            wy = f.y + sr * lx + cr * ly;
+            wz = f.z + rz * cq - p.y * sq;
+          }
           for (let k = 0; k < emit; k++) this.spawn(t, 0, [wx, wy, wz]);
         }
       }
@@ -557,6 +609,9 @@ class System {
       const e = s.e;
       if (this.emitting && !e.slave && (!e.burst || e.nBursts === 0 || s.bursts < e.nBursts)) pending = true;
     }
+    this.previousX = this.f.x;
+    this.previousY = this.f.y;
+    this.previousZ = this.f.z;
     if (!live && !pending) this.dead = true;
   }
 
@@ -567,7 +622,9 @@ class System {
       sr = Math.sin(f.rot),
       sc = f.scale * this.scale;
     const co = Math.cos(f.roll || 0),
-      so = Math.sin(f.roll || 0);
+      so = Math.sin(f.roll || 0),
+      cq = Math.cos(f.pitch || 0),
+      sq = Math.sin(f.pitch || 0);
     const slot = this.slot;
     for (const s of this.emitters) {
       const e = s.e;
@@ -582,6 +639,12 @@ class System {
         fadeA = e.blend === 2 || e.blend === 5 || e.blend === 7,
         stretch = e.stretch ? e.stretchFactor : 0,
         sk = e.maxSpeed > 0 ? 1 / (e.maxSpeed * (wx ? 1 : sc)) : 1e6;
+      // a particle that inherits its emitter's motion moves with it, and is stretched by that motion too
+      // (a projectile's glow drawn out into a streak along its flight)
+      const inherit = stretch && e.inherit ? e.inheritFraction : 0,
+        ivx = inherit * (f.vx || 0),
+        ivy = inherit * (f.vy || 0),
+        ivz = inherit * (f.vz || 0);
       if (wx) weatherOrigin(e, f, _o);
       for (let pi = 0; pi < s.parts.length && pi < cap; pi++) {
         const p = s.parts[pi];
@@ -604,9 +667,11 @@ class System {
           if (slot >= 0) at = slot;
           else {
             const lx = p.x * co + p.z * so,
-              lz = p.z * co - p.x * so;
-            x = f.x + cr * lx - sr * p.y;
-            y = f.y + sr * lx + cr * p.y;
+              rz = p.z * co - p.x * so,
+              ly = p.y * cq + rz * sq,
+              lz = rz * cq - p.y * sq;
+            x = f.x + cr * lx - sr * ly;
+            y = f.y + sr * lx + cr * ly;
             z = f.z + lz;
           }
         }
@@ -629,20 +694,30 @@ class System {
         );
         if (stretch && added) {
           let vx = p.vx + p.rx,
-            vy = p.vy + p.ry;
+            vy = p.vy + p.ry,
+            vz = p.vz + p.rz;
           if (!p.world) {
-            const t = vx;
-            vx = cr * t - sr * vy;
-            vy = sr * t + cr * vy;
+            // into the world the way the particle's place was: roll, pitch, then heading (a climbing shot's glow
+            // streaks along its climb, not flat along the ground)
+            const ax = vx * co + vz * so,
+              az = vz * co - vx * so,
+              ay = vy * cq + az * sq;
+            vz = az * cq - vy * sq;
+            vx = cr * ax - sr * ay;
+            vy = sr * ax + cr * ay;
+          } else {
+            vx += ivx;
+            vy += ivy;
+            vz += ivz;
           }
-          batch.stretchLast(vx * sk, vy * sk, (p.vz + p.rz) * sk, stretch);
+          batch.stretchLast(vx * sk, vy * sk, vz * sk, stretch);
         }
       }
     }
   }
 }
 
-export const FRAME = 23;
+export const FRAME = 24;
 export function emitterPoolSize(e) {
   const L = e.weather ? 1 : e.lifetime,
     rate = e.burst ? e.perBurst / Math.max(1e-6, e.burstDelay) : e.perSecond,
@@ -665,6 +740,7 @@ export class ParticleSim {
     this.total = 0;
     this.heatOn = false;
     this.heatScene = false;
+    this.ownModes = new Set();
     this.detail = 1;
     this.cap = PARTICLE_CAP.def;
     this.wind = null;
@@ -672,14 +748,21 @@ export class ParticleSim {
 
   batch(e) {
     let b = e._batch;
-    if (b && b.heat === (e.heat && this.heatScene)) return b.batch;
-    const additive = e.blend === 1 || e.blend === 4,
-      heat = e.heat && this.heatScene;
+    const heat = e.heat && this.heatScene,
+      // (a blend mode whose effect the mod brings is drawn with that effect)
+      own = !heat && this.ownModes.has(e.blend);
+    if (b && b.heat === heat && b.own === own) return b.batch;
+    const additive = e.blend === 1 || e.blend === 4;
     const stretch = !!e.stretch && !heat;
-    const key = e.texture.toUpperCase() + (heat ? '|H' : additive ? '|A' : '|B') + (e.noDepth ? 'N' : '') + (stretch ? 'S' : '');
+    const key =
+      e.texture.toUpperCase() + (heat ? '|H' : own ? '|M' + e.blend : additive ? '|A' : '|B') + (e.noDepth ? 'N' : '') + (stretch ? 'S' : '');
     let batch = this.batches.get(key);
-    if (!batch) this.batches.set(key, (batch = new Batch(key, { key, texture: e.texture, additive, noDepth: !!e.noDepth, heat: !!heat, stretch })));
-    e._batch = { heat, batch };
+    if (!batch)
+      this.batches.set(
+        key,
+        (batch = new Batch(key, { key, texture: e.texture, additive, noDepth: !!e.noDepth, heat: !!heat, stretch, mode: own ? e.blend : null }))
+      );
+    e._batch = { heat, own, batch };
     return batch;
   }
 
@@ -722,6 +805,7 @@ export class ParticleSim {
       s.density = frames[i + 10];
       s.near = frames[i + 21] !== 0;
       f.energy = frames[i + 22];
+      f.pitch = frames[i + 23];
       if (frames[i + 11] !== 1) s.emitting = false;
     }
     for (const b of this.batches.values()) b.count = 0;

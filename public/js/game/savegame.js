@@ -1,3 +1,4 @@
+import { matchesSnapshot } from './matchdata.js';
 import { db } from '../gamedata.js';
 import { buildListFor, spaceHealthMultiplier } from './sim.js';
 import { useAbility, refreshMods } from './abilities.js';
@@ -220,6 +221,7 @@ function spaceSnapshot(game, name) {
       order: order(s.order),
       f: s.fighters.map(body)
     };
+    if (s.mapIndex !== undefined) o.m = s.mapIndex;
     if (s.alone) o.alone = 1;
     const fl = scriptFlags(s);
     if (fl) o.fl = fl;
@@ -266,6 +268,7 @@ function spaceSnapshot(game, name) {
   const campaign = setup.campaign && game.campaignBook ? spaceCampaign(game, ref) : undefined;
   const thingRef = u => (u.squad ? (r => (r ? r + '.' + u.squad.fighters.indexOf(u) : null))(ref(u.squad)) : ref(u));
   const { scripts, lost } = trySaveBattleScripts(game, thingRef);
+  const players = setup.players.map(p => ({ human: !!p.human, team: p.team, color: p.color, difficulty: p.difficulty, ...(p.faction ? { faction: p.faction } : {}) }));
   return {
     format: 'sw-revival-save',
     version: SAVE_VERSION,
@@ -284,7 +287,9 @@ function spaceSnapshot(game, name) {
       ...(setup.spectate ? { spectate: true } : {}),
       ...(setup.combined ? { combined: { land: setup.combined.land } } : {}),
       teamFactions: setup.teamFactions.slice(),
-      players: setup.players.map(p => ({ human: !!p.human, team: p.team, color: p.color, difficulty: p.difficulty }))
+      players,
+      // a sandbox battle loads as a sandbox again
+      ...(game.sandbox ? game.sandbox.setupForSave(players) : {})
     },
     mode: 'space',
     summary: {
@@ -308,6 +313,7 @@ function spaceSnapshot(game, name) {
         ...(p.manualSpan ? { manual: [p.manualStart, p.manualSpan] } : {})
       })),
       entities: ents.map(e => (e.isSquad ? squad(e) : unit(e))),
+      ...(game.sandbox ? { sandbox: game.sandbox.saveState(ref) } : {}),
       ...(w.carried && w.carried.length
         ? { carried: w.carried.map(c => ({ p: c.owner.id, type: c.type.name, company: c.company.name })) }
         : {}),
@@ -430,7 +436,10 @@ export function validate(s) {
 export function restore(game, save) {
   const snap = upgrade(save).battle;
   const w = game.world;
-  const P = id => w.players.find(p => p.id === id) || null;
+  // a squadron the map puts down for the neutral side (AotR Zhar's Tydirium shuttle) is saved with its owner -1: it
+  // has to come back, or the battle thread starts without it
+  const P = id =>
+    w.players.find(p => p.id === id) || (id === w.neutral?.id ? w.neutral : (w.bystanders || []).find(p => p.id === id)) || null;
   const missing = [];
 
   const upgradeStation = w.upgradeStation;
@@ -542,6 +551,11 @@ export function restore(game, save) {
     if (o.carry) w.carry?.(o.carry, p, e);
     if (o.flag) e.flagship = true;
     if (o.riders?.length) (w.flagshipRiders ||= new Map()).set(e, o.riders.map(n => db.type(n)).filter(Boolean));
+    if (e.isSquad && o.m !== undefined) {
+      // a squadron the map placed keeps its place, so the mission's Find_Hint still finds it
+      e.mapIndex = o.m;
+      w.mapObjects?.set(o.m, [e]);
+    }
     if (e.isSquad) {
       while (e.fighters.length > o.f.length) {
         const f = e.fighters.pop();
@@ -749,15 +763,104 @@ export function restoreView(game, save, refs) {
 
 const OWN = expansion() ? '' : '-eaw';
 const LS = 'swr-save' + OWN + ':';
+let root = null,
+  syncWorks = null;
 async function dir() {
   try {
     if (!navigator.storage || !navigator.storage.getDirectory) return null;
-    const root = await navigator.storage.getDirectory();
+    root = await navigator.storage.getDirectory();
     const d = await root.getDirectoryHandle('saves' + OWN, { create: true });
-    return 'createWritable' in FileSystemFileHandle.prototype ? d : null;
+    return (await canWrite(d)) ? d : null;
   } catch {
     return null;
   }
+}
+
+// WebKit without createWritable (the Linux desktop app's WebKitGTK, older Safari) can still write from a
+// worker through a sync access handle; without either, saves go to localStorage, which holds only a few MB.
+async function canWrite(d) {
+  if ('createWritable' in FileSystemFileHandle.prototype) return true;
+  if (typeof Worker === 'undefined' || !root?.resolve) return false;
+  syncWorks ??= syncWrite(d, '.probe', new Uint8Array(1)).then(
+    () => d.removeEntry('.probe').then(() => true, () => true),
+    e => {
+      console.warn('saves: no worker file writes, using localStorage:', e?.message || e);
+      return false;
+    }
+  );
+  return syncWorks;
+}
+
+async function syncWrite(d, name, data) {
+  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const open = await root.resolve(d);
+  if (!open) throw new Error('The saves folder is not in the browser storage');
+  const w = new Worker(new URL('../opfswriter.js', import.meta.url), { type: 'module' }),
+    waiting = new Map();
+  let next = 0;
+  const fail = e => {
+    for (const p of waiting.values()) p.rej(e);
+    waiting.clear();
+  };
+  w.onmessage = ({ data: m }) => {
+    const p = waiting.get(m.id);
+    waiting.delete(m.id);
+    if (!p) return;
+    if (!m.error) p.res();
+    else
+      p.rej(
+        Object.assign(
+          new Error(m.error.replace(/^QuotaExceededError: /, '')),
+          /^QuotaExceededError/.test(m.error) ? { name: 'QuotaExceededError' } : {}
+        )
+      );
+  };
+  w.onerror = e => {
+    e.preventDefault();
+    fail(new Error(e.message || 'The writer stopped'));
+  };
+  const ask = (msg, transfer = []) =>
+    new Promise((res, rej) => {
+      const id = ++next;
+      waiting.set(id, { res, rej });
+      w.postMessage({ ...msg, id }, transfer);
+    });
+  try {
+    await ask({ open, name });
+    const chunk = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await ask({ at: 0, chunk }, [chunk]);
+  } finally {
+    await ask({ close: true }).catch(() => {});
+    w.terminate();
+  }
+}
+
+// saves kept in localStorage before the folder could be written stay listed until they are saved over or deleted
+const lsGet = id => {
+  try {
+    return localStorage.getItem(LS + id);
+  } catch {
+    return null;
+  }
+};
+const lsDrop = id => {
+  try {
+    localStorage.removeItem(LS + id);
+  } catch {}
+};
+function lsList(skip = new Set()) {
+  const out = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k.startsWith(LS) && !skip.has(k.slice(LS.length))) {
+        try {
+          out.push(meta(k.slice(LS.length), JSON.parse(localStorage.getItem(k))));
+        } catch {}
+      }
+    }
+  } catch {}
+  return out;
 }
 const meta = (id, s) => ({
   id,
@@ -777,7 +880,7 @@ const PEER_SAVE_MAX = 128 * 1024 * 1024;
 const TOO_LARGE = 'The saved game is too large.';
 async function unpackCapped(blob, limit) {
   const reader = blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader(),
-    text = new TextDecoder(),
+    text = new TextDecoder('utf-8', { fatal: true }),
     parts = [];
   let size = 0;
   for (;;) {
@@ -795,9 +898,20 @@ async function unpackCapped(blob, limit) {
 
 // One write at a time per slot (across tabs where the browser has Web Locks): two overlapping
 // saves could otherwise each delete the payload the other one just wrote.
+// A page in a frame (the multiplayer galaxy) queues here instead: Chromium kept every multiplayer battle frame closed
+// before such a lock alive for good, about 1 GB each on big mods. Its autosaves use slots of their own (see
+// galacticautosave.js), so no other tab writes them.
 const slotQueue = new Map();
+const topPage = () => {
+  try {
+    return window.top === window;
+  } catch {
+    return false;
+  }
+};
 function inSlot(id, fn) {
-  if (typeof navigator !== 'undefined' && navigator.locks?.request) return navigator.locks.request('swr-save' + OWN + ':' + id, fn);
+  if (typeof navigator !== 'undefined' && navigator.locks?.request && (typeof window === 'undefined' || topPage()))
+    return navigator.locks.request('swr-save' + OWN + ':' + id, fn);
   const run = (slotQueue.get(id) || Promise.resolve()).then(fn, fn);
   const tail = run.catch(() => {});
   slotQueue.set(id, tail);
@@ -840,18 +954,8 @@ export async function listSaves() {
         if (p && p.file.size && (!p.packed || canPack())) out.push(meta(id, JSON.parse(await readPayload(p))));
       } catch {}
     }
-  } else {
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k.startsWith(LS)) {
-          try {
-            out.push(meta(k.slice(LS.length), JSON.parse(localStorage.getItem(k))));
-          } catch {}
-        }
-      }
-    } catch {}
-  }
+    out.push(...lsList(new Set(out.map(m => m.id))));
+  } else out.push(...lsList());
   return out.sort((a, b) => (a.saved < b.saved ? 1 : -1));
 }
 
@@ -859,7 +963,9 @@ async function writeFile(d, name, data) {
   const existed = !!(await d.getFileHandle(name).catch(() => null));
   let w = null;
   try {
-    w = await (await d.getFileHandle(name, { create: true })).createWritable();
+    const h = await d.getFileHandle(name, { create: true });
+    if (!('createWritable' in h)) return await syncWrite(d, name, data);
+    w = await h.createWritable();
     await w.write(data);
     await w.close();
   } catch (error) {
@@ -885,6 +991,7 @@ export async function putSave(snap, id = null) {
         await d.removeEntry(id + (packed ? '.json' : '.swz')).catch(() => {});
         await writeFile(d, id + '.meta', JSON.stringify(meta(id, snap))).catch(() => {});
       });
+      lsDrop(id);
     } catch (error) {
       if (error?.name === 'QuotaExceededError')
         throw new Error(
@@ -910,8 +1017,8 @@ export async function getSave(id) {
     let text;
     if (d) {
       const p = await inSlot(id, () => payload(d, id));
-      text = p ? await readPayload(p) : null;
-    } else text = localStorage.getItem(LS + id);
+      text = p ? await readPayload(p) : lsGet(id);
+    } else text = lsGet(id);
     return text ? upgrade(JSON.parse(text)) : null;
   } catch {
     return null;
@@ -924,11 +1031,7 @@ export async function deleteSave(id) {
     await inSlot(id, async () => {
       for (const ext of ['.json', '.swz', '.meta']) await d.removeEntry(id + ext).catch(() => {});
     });
-  else {
-    try {
-      localStorage.removeItem(LS + id);
-    } catch {}
-  }
+  lsDrop(id);
 }
 
 export function downloadSave(snap) {
@@ -958,7 +1061,8 @@ export async function packSave(snap) {
 }
 
 export async function unpackSave(p, limit = PEER_SAVE_MAX) {
-  if (!p || typeof p !== 'object') throw new Error('The saved game could not be read.');
+  if (!p || typeof p !== 'object' || Array.isArray(p) || (p.json !== undefined && p.gz !== undefined))
+    throw new Error('The saved game could not be read.');
   if (typeof p.json === 'string' && p.json) {
     if (p.json.length > limit) throw new Error(TOO_LARGE);
     return upgrade(JSON.parse(p.json));
@@ -969,6 +1073,16 @@ export async function unpackSave(p, limit = PEER_SAVE_MAX) {
     bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return upgrade(JSON.parse(await unpackCapped(new Blob([bytes]), limit)));
+}
+
+// Diagnostic reports share the compression format but are never restored as games.
+export async function unpackMatchSave(packed, setup) {
+  const snapshot = await unpackSave(packed);
+  if (!Number.isInteger(snapshot?.version) || snapshot.version < 1) throw new Error('Invalid multiplayer save version.');
+  const reason = validate(snapshot);
+  if (reason) throw new Error(reason);
+  if (!matchesSnapshot(snapshot, setup)) throw new Error('The saved game does not match this multiplayer game.');
+  return snapshot;
 }
 
 export async function importSaveFile(file) {

@@ -24,7 +24,6 @@ mod vfs;
 use fonts::NativeFonts;
 use setup::{Settings, Source};
 use std::path::{Path, PathBuf};
-#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -32,12 +31,17 @@ use std::sync::{Arc, Mutex, RwLock};
 static CURSOR_GRAB: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static TASKBAR_FULL: AtomicBool = AtomicBool::new(false);
+// whether this run started the webview without its frame limit and vsync (settings.json "uncapped")
+static STARTED_UNCAPPED: AtomicBool = AtomicBool::new(false);
 use tauri::http::{Request, Response};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use vfs::{Game, View};
 
 const TAURI_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --force_high_performance_gpu";
+// WebView2 hands out at most one animation frame per screen refresh: without its limit (settings.json "uncapped": true)
+// a battle can draw past the refresh rate, while the page's own frame gates still hold the menu backdrop and the
+// "Limit frame rate" option
 const UNCAPPED: &str = "--disable-frame-rate-limit --disable-gpu-vsync";
 // the page needs inline and eval'd script (its own pages, Lua glue); it may reach any https or wss lobby
 // (custom ones too) and GitHub's release feed, but it can't be framed or post forms elsewhere
@@ -67,7 +71,7 @@ struct State {
     foc: Option<Arc<Opened>>,
     eaw: Option<Option<Arc<Opened>>>,
     sources: Vec<Source>,
-    local: Vec<String>,
+    local: Vec<PathBuf>,
 }
 
 impl State {
@@ -82,15 +86,16 @@ impl State {
     }
 }
 
-fn canonical(p: &Path) -> Option<String> {
-    let c = std::fs::canonicalize(p)
-        .ok()?
-        .to_string_lossy()
-        .to_lowercase();
-    Some(c.strip_prefix(r"\\?\").map(String::from).unwrap_or(c))
+fn canonical(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
 }
 
-fn workshop_names(ids: &[String]) -> serde_json::Map<String, serde_json::Value> {
+fn inside_roots(p: &Path, roots: &[PathBuf]) -> bool {
+    canonical(p).is_some_and(|path| roots.iter().any(|root| path.starts_with(root)))
+}
+
+/// `fresh` asks Steam again for titles it already gave, so a renamed workshop item shows its new name
+fn workshop_names(ids: &[String], fresh: bool) -> serde_json::Map<String, serde_json::Value> {
     let mut names = serde_json::Map::new();
     for id in ids {
         if let Some(n) = steam::workshop_item(id).and_then(|f| steam::info_name(&f)) {
@@ -103,7 +108,7 @@ fn workshop_names(ids: &[String]) -> serde_json::Map<String, serde_json::Value> 
         .cloned()
         .collect();
     if !ask.is_empty() {
-        for (id, t) in steam::workshop_titles(&ask, &setup::data_dir().join("workshop-titles.json"))
+        for (id, t) in steam::workshop_titles(&ask, &setup::data_dir().join("workshop-titles.json"), fresh)
         {
             if ask.contains(&id) {
                 names.insert(id, t.into());
@@ -335,13 +340,7 @@ impl Server {
 
     fn may_read(&self, p: &Path) -> bool {
         let st = self.state.read().unwrap();
-        canonical(p).is_some_and(|c| {
-            st.local.iter().any(|r| {
-                c == *r
-                    || c.strip_prefix(r.as_str())
-                        .is_some_and(|rest| rest.starts_with(['\\', '/']))
-            })
-        })
+        inside_roots(p, &st.local)
     }
 
     fn game_for(&self, q: &[(String, String)]) -> Option<Arc<Opened>> {
@@ -388,7 +387,7 @@ impl Server {
         })
     }
 
-    fn local_mods(&self) -> Vec<serde_json::Value> {
+    fn local_mods(&self, fresh: bool) -> Vec<serde_json::Value> {
         let sources = self.state.read().unwrap().sources.clone();
         let versions = steam::workshop_versions();
         let mut found: Vec<setup::Found> = vec![];
@@ -404,7 +403,7 @@ impl Server {
             .filter(|(_, n)| n.is_none())
             .filter_map(|(f, _)| f.workshop.clone())
             .collect();
-        let titles = workshop_names(&ids);
+        let titles = workshop_names(&ids, fresh);
         found
             .into_iter()
             .zip(own)
@@ -477,9 +476,18 @@ impl Server {
                     });
                 }
             }
+            // looks for mod folders again (a new Steam library, a workshop folder that came back)
+            "/rescan" => self.change(|_| {}),
             _ => return Err("not found".into()),
         }
         Ok(())
+    }
+
+    // only the one key: no rescan of the game and mod folders, as a full settings change does
+    fn set_uncapped(&self, uncapped: bool) {
+        let mut st = self.state.write().unwrap();
+        st.settings.uncapped = uncapped;
+        st.settings.save();
     }
 
     fn channel(&self, set: Option<&str>) -> Result<serde_json::Value, String> {
@@ -515,7 +523,9 @@ impl Server {
             || p == "/api/update/install"
             || p == "/api/pick-folder"
             || p == "/api/save-report"
-            || (p == "/api/channel" && arg("set").is_some());
+            || (p == "/api/channel" && arg("set").is_some())
+            || (p == "/api/vsync" && arg("set").is_some())
+            || p == "/api/restart";
         if changes
             && (req.method() != tauri::http::Method::POST || req.headers().get("x-swr").is_none())
         {
@@ -652,13 +662,39 @@ impl Server {
                         .collect()
                 })
                 .unwrap_or_default();
-            return json(&workshop_names(&ids));
+            return json(&workshop_names(&ids, false));
         }
         if p == "/api/channel" {
             return match self.channel(arg("set").as_deref()) {
                 Ok(info) => json(&info),
                 Err(error) => text(400, &error),
             };
+        }
+        // the Video options' VSync box: what settings.json holds and what this run started with (the webview takes
+        // the switch only when the app starts)
+        if p == "/api/vsync" {
+            if let Some(set) = arg("set") {
+                let vsync = match set.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return text(400, "set=on or set=off"),
+                };
+                self.set_uncapped(!vsync);
+            }
+            let saved = self.state.read().unwrap().settings.uncapped;
+            return json(&serde_json::json!({
+                "vsync": !saved,
+                "running": !STARTED_UNCAPPED.load(Ordering::Relaxed),
+            }));
+        }
+        if p == "/api/restart" {
+            let app = app.clone();
+            // answer the page first, then start the app again
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                app.restart();
+            });
+            return json(&serde_json::json!({ "restarting": true }));
         }
         if p == "/api/app" {
             let i = app.package_info();
@@ -704,7 +740,7 @@ impl Server {
             return json(&list);
         }
         if p == "/api/localmods" {
-            return json(&self.local_mods());
+            return json(&self.local_mods(arg("fresh").as_deref() == Some("1")));
         }
         if let Some(what) = p.strip_prefix("/api/setup") {
             return match self.set(what, arg) {
@@ -897,7 +933,8 @@ impl Server {
                                 Some(serde_json::json!([
                                     e.file_name().to_string_lossy(),
                                     m.is_dir(),
-                                    if m.is_dir() { 0 } else { m.len() }
+                                    if m.is_dir() { 0 } else { m.len() },
+                                    e.path().to_string_lossy()
                                 ]))
                             })
                             .collect();
@@ -980,6 +1017,7 @@ pub fn run() {
         .then(|| here.join("..").join("..").join("Star Wars Empire at War"))
         .filter(|d| setup::is_game(d));
     let settings = Settings::load();
+    STARTED_UNCAPPED.store(settings.uncapped, Ordering::Relaxed);
     let flags = format!(
         "{TAURI_ARGS}{}",
         if settings.uncapped {
@@ -1192,5 +1230,35 @@ fn mark_fullscreen(h: isize, on: bool) {
                 let _ = list.MarkFullscreenWindow(HWND(h as _), on);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod local_path_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_containment_rejects_siblings_and_traversal() {
+        let base = std::env::temp_dir().join(format!("eaw-path-test-{}", std::process::id()));
+        let root = base.join("Mods avec espaces");
+        let sibling = base.join("Mods avec espaces-other");
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let roots = vec![canonical(&root).unwrap()];
+        assert!(inside_roots(&root.join("Data"), &roots));
+        assert!(!inside_roots(&sibling, &roots));
+        assert!(!inside_roots(&root.join("..").join("Mods avec espaces-other"), &roots));
+        assert!(!inside_roots(&root.join("missing"), &roots));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, root.join("escape")).unwrap();
+            assert!(!inside_roots(&root.join("escape"), &roots));
+            let case_sibling = base.join("mods avec espaces");
+            if !case_sibling.exists() {
+                std::fs::create_dir(&case_sibling).unwrap();
+                assert!(!inside_roots(&case_sibling, &roots));
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -11,6 +11,11 @@ const world = {
   transports: [],
   ally: (a, b) => a === b,
   nearestOpen: (x, y) => ({ x, y }),
+  isOpen: () => true,
+  inPlay: () => true,
+  placeZone: () => 0,
+  clear: () => true,
+  placeWay: () => 0,
   reinforce: (side, name, x, y, face, landed, opts) => {
     calls.push({ side, name, x, y, face, hold: opts.hold, at: world.time + opts.hold, cargo: opts.cargo });
     return Promise.resolve(null);
@@ -89,6 +94,9 @@ W.step();
 assert.equal(calls.filter(c => c.side === 1).length, 1, 'it launches with the next wave');
 calls.length = 0;
 
+// the post fallback on its own: shuttles still parked from the waves above (one may sit toward the middle when the
+// vehicle drew the pad by the edge) would otherwise rule out the post's own spot
+W.flights.clear();
 sh.points = () => [];
 world.points = [{ x: 500, y: 500, side: 0 }];
 W.add({ side: 0, who: 'bot', unit: foot, company: foot, done: () => {} });

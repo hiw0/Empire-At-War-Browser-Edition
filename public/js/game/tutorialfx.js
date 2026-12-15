@@ -54,7 +54,9 @@ export class TutorialFx {
     const inst = await loadModel(ARROW).catch(() => null);
     if (!inst || this.disposed || !this.arrows.includes(entry)) return null;
     entry.inst = inst;
-    const a = await loadALA(animName(ARROW, 'IDLE')).catch(() => null);
+    const a = await Promise.resolve()
+      .then(() => loadALA(animName(ARROW, 'IDLE')))
+      .catch(() => null);
     if (a) entry.anim = new AnimState(inst, a, { loop: true });
     this.scene().add(inst.root);
     return entry;
@@ -142,7 +144,7 @@ export class TutorialFx {
       file = fx?.str('Space_Model_Name') || fx?.str('Land_Model_Name') || 'W_HILIGHT_FX.ALO';
     const inst = await loadModel(file).catch(() => null);
     if (!inst) return;
-    const a = await loadALA(animName(file, 'IDLE')).catch(() => null);
+    const a = await Promise.resolve(loadALA(animName(file, 'IDLE'))).catch(() => null);
     const holder = parent || scene;
     if (!holder) return;
     if (position) inst.root.position.set(position.x, position.y, position.z + z);

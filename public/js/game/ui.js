@@ -1,15 +1,16 @@
-import { FAST_FORWARD } from './galacticspeed.js';
+import { stepSpeed } from './galacticspeed.js';
 import * as THREE from 'three';
 import { db, selectionBoxColors } from '../gamedata.js';
 import { getModelData, buildModel } from '../model.js';
 import { BeaconView } from './beacons.js';
-import { iconUrl, iconCanvasRect, iconAtlas, iconOpaque } from '../icons.js';
+import { iconUrl, iconCanvasRect, iconAtlas, drawIcon } from '../icons.js';
 import { nativeAbilityIcon } from './nativeabilityicons.js';
 import { loadTextureCanvas } from '../dds.js';
 import { buildCost, buildTime, isUpgradeType, isSquadronType, isCompanyType, companySpaceUnits, spacePop, reinforcePop, hiddenInJump, directState } from './sim.js';
 import { ids } from './commands.js';
 import { CommandBar } from './hud.js';
-import { pressed, held, groupKey, withKey, bothButtonsRotate, keysOf, keyName, edgePan, mouseBind, scrollScale } from './keybinds.js';
+import { pressed, held, groupKey, withKey, bothButtonsRotate, keysOf, keyName, edgePan, mouseBind, scrollScale, fastScrollFactor } from './keybinds.js';
+import { ControlGroups, drawGroupBadge } from './controlgroups.js';
 
 const ORDER_KEYS = [
   ['ATTACK_MOVE', 'attackmove'],
@@ -26,7 +27,9 @@ import { ArcView } from './directview.js';
 import { ChaseView } from './chaseview.js';
 import { TrackCam, TRACK_LOOK } from './trackcam.js';
 import { playerSpecial, specialTargets } from './superweapon.js';
-import { spaceBarWidth } from './healthbars.js';
+import { showsHealthBar } from './healthbars.js';
+import { grabBarArt, grabIconSize, grabHealthWidth, drawSquadronHealth, GrabIconStamps } from './grabicon.js';
+import { escapeStoryCutscene } from './cutsceneskip.js';
 // game and mod text goes into markup escaped, so a unit name can't carry HTML
 const html = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
@@ -193,7 +196,7 @@ export class UI {
     this.player = game.human;
     this.selection = [];
     this.radar = new Radar();
-    this.groups = new Map();
+    this.groups = new ControlGroups();
     this.keys = new Set();
     this.mouse = { x: 0, y: 0, inside: false };
     this.drag = null;
@@ -263,6 +266,8 @@ export class UI {
     this.r.chase = null;
     if (this.bar) this.bar.destroy();
     this.game.superweaponHUD?.destroy();
+    this.game.pauseShell?.dispose();
+    this.game.pauseShell = null;
   }
 
   wheel(e) {
@@ -426,7 +431,8 @@ export class UI {
     }
     if (this.panDrag) {
       const k = (this.r.rig.dist / this.r.height) * 1.1;
-      this.r.rig.pan(-(e.clientX - this.panDrag.x) * k, (e.clientY - this.panDrag.y) * k);
+      // the middle drag moves the camera the way the mouse goes
+      this.r.rig.pan((e.clientX - this.panDrag.x) * k, -(e.clientY - this.panDrag.y) * k);
       this.panDrag.x = e.clientX;
       this.panDrag.y = e.clientY;
     }
@@ -533,10 +539,10 @@ export class UI {
   keyDown(e) {
     if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
     const game = this.game;
+    const storyEscape = () => (game.scripts ? game.scripts.storyEscape() : !!game.storyEscape?.());
     if (
       e.code === 'Escape' &&
-      (game.controlsLocked || game.tacticalCinematics?.on || game.tacticalMovies?.active) &&
-      (game.scripts ? game.scripts.storyEscape() : !!game.storyEscape?.())
+      escapeStoryCutscene(game, storyEscape)
     ) {
       e.preventDefault();
       return;
@@ -615,13 +621,13 @@ export class UI {
       game.togglePause();
       return;
     }
-    // Two battle speeds (ours): normal and fast forward, as the fast forward button.
+    // The speed keys step through the Game Speed slider's five rates (ours).
     if (pressed(e, 'SPEED_UP')) {
-      game.setSpeed(FAST_FORWARD);
+      game.setSpeed(stepSpeed(game.speed, 1));
       return;
     }
     if (pressed(e, 'SPEED_DOWN')) {
-      game.setSpeed(1);
+      game.setSpeed(stepSpeed(game.speed, -1));
       return;
     }
     if (pressed(e, 'STOP')) {
@@ -997,6 +1003,23 @@ export class UI {
     if (this.placing && !this.placing.list.length) this.cancelPlacing();
   }
 
+  // A placement for another tool (the sandbox): the same ghosts, formation, wheel turning and drag line as calling in
+  // reinforcements, without the reinforcement pool, unit cap or reinforcement zones. onPlace gets the spots and facing
+  // of a click and returns whether to stay on for another.
+  startCustomPlacing(types, onPlace) {
+    this.cancelPlacing();
+    const pl = (this.placing = { list: [], ghosts: [], slots: [], dragging: false, ok: false, x: 0, y: 0, heading: 0, turned: false, why: '', onPlace });
+    for (const type of types) {
+      pl.list.push(type);
+      pl.ghosts.push(this.r.makeGhost(ghostModels(type)));
+    }
+    pl.slots = formation(
+      pl.ghosts.map(g => Math.max(40, g.radius || 0)),
+      30
+    );
+    this.hudTimer = 0;
+  }
+
   addPlacing(type) {
     const pl = this.placing;
     if (!pl || pl.dragging) {
@@ -1072,7 +1095,7 @@ export class UI {
     pl.ok = true;
     pl.ghosts.forEach((gh, i) => {
       const p = at[i],
-        why = this.world.cantReinforce(this.player, p.x, p.y, gh.radius || 0, pl.list[i], heading) || '';
+        why = pl.onPlace ? '' : this.world.cantReinforce(this.player, p.x, p.y, gh.radius || 0, pl.list[i], heading) || '';
       if (why && !pl.why) pl.why = why;
       gh.set(p.x, p.y, heading, !why);
     });
@@ -1095,6 +1118,15 @@ export class UI {
     if (!pl.ok) {
       this.game.message(pl.why || 'Cannot call reinforcements there', 'bad');
       this.game.audio.play('GUI_Bad_Sound');
+      return;
+    }
+    if (pl.onPlace) {
+      const keep = pl.onPlace(
+        pl.list.map((type, i) => ({ type, x: pl.at[i].x, y: pl.at[i].y })),
+        pl.face
+      );
+      pl.press = null;
+      if (!keep) this.cancelPlacing();
       return;
     }
     let r = null;
@@ -1790,7 +1822,8 @@ export class UI {
       });
       this.beaconView.update(w.beacons.live(w.time).filter(b => b.owner.team === this.player.team));
     }
-    const pan = rig.dist * 0.9 * dt * scrollScale();
+    // space Battlefront keeps Shift for its own controls, so its deploy overview pans at the normal pace
+    const pan = rig.dist * 0.9 * dt * scrollScale() * (this.game.spaceShooter ? 1 : fastScrollFactor(k));
     let px = 0,
       py = 0;
     if (held(k, 'SCROLL_LEFT')) px -= 1;
@@ -1805,6 +1838,8 @@ export class UI {
       if (m.y < edge) py += 1;
       else if (m.y > this.r.height - edge) py -= 1;
     }
+    // a story's SCROLL_LOCK holds the camera still
+    if (this.game.scrollLocked) px = py = 0;
     if (this.direct) {
       px = py = 0;
       this.driveDirect();
@@ -1855,6 +1890,7 @@ export class UI {
       pointers.set(
         tacticalPointer({
           turning: !!this.turnDrag,
+          scrolling: !!this.panDrag,
           direct: this.direct ? (this.world.directBears(this.direct, this.direct.direct?.target) ? 'in' : 'out') : null,
           box: this.drag?.box,
           armed: this.armed,
@@ -1869,7 +1905,7 @@ export class UI {
     if (this.placing) this.updatePlacing();
     if (this.moveDrag) this.updateMoveDrag();
     this.r.updateSelection(this.game.endScreen || this.track?.on ? [] : this.selection, this.player);
-    this.r.fogPlacing = !!this.placing;
+    this.r.fogPlacing = !!this.placing && !this.placing.onPlace;
     this.hudTimer -= dt;
     if (this.hudTimer <= 0) {
       this.hudTimer = 0.15;
@@ -1933,8 +1969,8 @@ export class UI {
     const unit = Math.min(this.r.height / 768, this.r.width / 1024);
     const iconSize = Math.max(22, Math.round(28 * unit));
     const gb = this.grabBar(),
-      grab = gb && gb.blank ? Math.max(16, Math.round(gb.blank.w * gb.scale * unit)) : 0;
-    const grabHealth = gb && gb.health ? Math.max(10, Math.round(gb.health.w * gb.healthScale * unit)) : 0;
+      grab = grabIconSize(gb, unit);
+    const grabHealth = grabHealthWidth(gb, unit);
     this.overlayFrame = (this.overlayFrame || 0) + 1;
     this.logicFramesShown = this.logicFramesSince();
     for (const s of this.world.selectablesInto((this.shown ||= []))) {
@@ -1971,18 +2007,24 @@ export class UI {
         g.globalAlpha = 1;
       }
       if (!s.isPad) {
-        const w = overlayBarWidth(s, hasIcon, r, size, grabHealth),
-          x = p.x - w / 2,
-          y = hasIcon ? p.y + size / 2 + 9 : p.y - r - 9;
-        // As in the original game, only the selection and the unit under the cursor show health and shield bars,
-        // full health or not; GUI_Hide_Health_Bar hides a selected unit's bars until the cursor is on it.
-        const showsBars = s === this.hover || (s.selected && !s.type.bool('GUI_Hide_Health_Bar'));
-        if (showsBars) {
-          g.fillStyle = 'rgba(0,0,0,0.6)';
-          g.fillRect(x - 1, y - 1, w + 2, 5);
-          const f = s.healthFrac;
-          g.fillStyle = f > 0.5 ? '#5fe067' : f > 0.25 ? '#f2c744' : '#ff5a4d';
-          g.fillRect(x, y, w * f, 3);
+        const squadronBar = s.isSquad && hasIcon && gb?.health;
+        const w = Math.round(overlayBarWidth(s, hasIcon, r, size, grabHealth)),
+          centerX = squadronBar ? Math.trunc(p.x) + squadronBar.offsetX * unit : p.x,
+          x = Math.round(centerX - w / 2),
+          y = squadronBar ? Math.trunc(p.y) - squadronBar.offsetY * unit : Math.round(hasIcon ? p.y + size / 2 + 9 : p.y - r - 9);
+        const showHealth = showsHealthBar(s, s.selected, s === this.hover, hasIcon);
+        if (showHealth) {
+          const fraction = s.healthFrac;
+          if (squadronBar) {
+            drawSquadronHealth(g, iconAtlas(), squadronBar, centerX, y, unit, fraction);
+          } else {
+            g.fillStyle = 'rgba(0,0,0,0.6)';
+            g.fillRect(x - 1, y - 1, w + 2, 5);
+            g.fillStyle = fraction > 0.5 ? '#5fe067' : fraction > 0.25 ? '#f2c744' : '#ff5a4d';
+            g.fillRect(x, y, Math.round(w * fraction), 3);
+          }
+          const groupNumber = this.groups.numberOf(s);
+          if (groupNumber !== undefined) drawGroupBadge(g, groupNumber, x - 3, squadronBar ? y : y + 1.5, 10, true);
         }
         if (!enemy && s.player.id >= 0) {
           const a = shownAbility(s.abilities),
@@ -1991,7 +2033,7 @@ export class UI {
           if (rect) {
             const z = Math.round(size * 0.8),
               top = hasIcon ? p.y - size / 2 - z - 3 : y - z - 8;
-            g.drawImage(iconAtlas(), rect.x, rect.y, rect.w, rect.h, Math.round(p.x - z / 2), Math.round(top), z, z);
+            g.drawImage(this.atlasStamp(name, rect, z), Math.round(p.x - z / 2), Math.round(top), z, z);
           }
         }
         if (hasIcon && s.carrier && !enemy && s.player.id >= 0) {
@@ -2004,17 +2046,17 @@ export class UI {
             g.drawImage(iconAtlas(), rect.x, rect.y, rect.w, rect.h, fx, Math.round(y + 3 - fh), fw, fh);
           }
         }
-        if (showsBars && !s.isSquad && s.maxShield > 0) {
+        if (showHealth && !s.isSquad && s.maxShield > 0 && (s.selected || !s.type.bool('GUI_Hide_Health_Bar'))) {
           g.fillStyle = 'rgba(0,0,0,0.6)';
           g.fillRect(x - 1, y - 6, w + 2, 4);
           g.fillStyle = '#4fb3ff';
-          g.fillRect(x, y - 5, w * (s.shieldBarDown ? 0 : Math.max(0, s.shield / s.maxShield)), 2);
+          g.fillRect(x, y - 5, Math.round(w * (s.shieldBarDown ? 0 : Math.max(0, s.shield / s.maxShield))), 2);
         }
         if (s.construction) {
           g.fillStyle = 'rgba(0,0,0,0.6)';
           g.fillRect(x - 1, y + 5, w + 2, 4);
           g.fillStyle = '#ffd76a';
-          g.fillRect(x, y + 6, w * (1 - s.construction.left / s.construction.total), 2);
+          g.fillRect(x, y + 6, Math.round(w * (1 - s.construction.left / s.construction.total)), 2);
         }
         if (s === this.hover && this.game.setup.net && owner && owner !== me) {
           const ty = hasIcon ? p.y - size / 2 - 5 : y - 10;
@@ -2167,29 +2209,8 @@ export class UI {
   }
 
   grabBar() {
-    if (this._grab !== undefined) return this._grab;
-    const c = this.game.hudAssets?.comps?.get('ST_GRAB_BAR'),
-      tex = k => (c?.val(k) || '').trim().split(/\s+/).filter(Boolean)[0] || '';
-    const rgba = (c?.val('Color') || '')
-        .trim()
-        .split(/[\s,]+/)
-        .map(Number),
-      hb = this.game.hudAssets?.comps?.get('ST_HEALTH_BAR');
-    const health = hb && iconCanvasRect((hb.val('Bar_Texture_Name') || '').trim().split(/\s+/)[0] || '');
-    return (this._grab = c
-      ? {
-          blank: iconCanvasRect(tex('Blank_Texture_Name')),
-          selected: iconCanvasRect(tex('Selected_Texture_Name')),
-          over: iconCanvasRect(tex('Mouse_Over_Texture_Name')),
-          lit: new Set(
-            ['Blank_Texture_Name', 'Selected_Texture_Name', 'Mouse_Over_Texture_Name'].filter(k => iconOpaque(tex(k))).map(k => k[0])
-          ),
-          scale: c.num('Scale', 1),
-          alpha: rgba.length >= 4 && Number.isFinite(rgba[3]) ? rgba[3] / 255 : 1,
-          health,
-          healthScale: hb ? hb.num('Scale', 1) : 1
-        }
-      : null);
+    if (this._grab === undefined) this._grab = grabBarArt(this.game.hudAssets?.comps);
+    return this._grab;
   }
 
   drawUnitIcon(g, s, x, y, enemy, size) {
@@ -2237,74 +2258,25 @@ export class UI {
     return true;
   }
 
-  iconStamp(name, rect, color, size, mode, alpha, selected, pad, s) {
-    const key = name + '|' + color + '|' + size + '|' + mode + '|' + alpha;
-    const stamps = this.iconStamps || (this.iconStamps = new Map());
+  // An atlas icon at `size` CSS pixels at the screen's pixel ratio, drawn once with drawIcon and cached.
+  atlasStamp(name, rect, size) {
+    const key = name + '|' + size;
+    const stamps = (this.atlasStamps ||= new Map());
     let stamp = stamps.get(key);
     if (!stamp) {
-      const pr = Math.min(devicePixelRatio, 2),
-        dim = size + pad * 2;
+      const pr = Math.min(devicePixelRatio, 2);
       stamp = document.createElement('canvas');
-      stamp.width = Math.ceil(dim * pr);
-      stamp.height = Math.ceil(dim * pr);
-      const c = stamp.getContext('2d');
-      c.scale(pr, pr);
-      const art = (r, x, y, w, h, ctx = c) => ctx.drawImage(iconAtlas(), r.x, r.y, r.w, r.h, x, y, w, h);
-      const bar = this.grabBar();
-      const tinted = (r, inset = 0) => {
-        const n = size - inset * 2;
-        const t = document.createElement('canvas');
-        t.width = t.height = Math.ceil(n * pr);
-        const tc = t.getContext('2d');
-        tc.scale(pr, pr);
-        art(r, 0, 0, n, n, tc);
-        tc.globalCompositeOperation = 'multiply';
-        tc.fillStyle = color;
-        tc.fillRect(0, 0, n, n);
-        tc.globalCompositeOperation = 'destination-in';
-        art(r, 0, 0, n, n, tc);
-        c.drawImage(t, pad + inset, pad + inset, n, n);
-      };
-      c.globalAlpha = alpha * (bar ? bar.alpha : 1);
-      const lit = r => {
-        c.globalCompositeOperation = 'lighter';
-        art(r, pad, pad, size, size);
-        c.globalCompositeOperation = 'source-over';
-      };
-      if (bar) {
-        if (bar.blank) {
-          if (bar.lit.has('B')) lit(bar.blank);
-          else tinted(bar.blank);
-        }
-        const inset = Math.round((size * 7) / 60);
-        tinted(rect, inset);
-      } else {
-        c.fillStyle = 'rgba(4,10,20,0.55)';
-        c.fillRect(pad, pad, size, size);
-        c.lineWidth = 1.75;
-        c.strokeStyle = color;
-        c.beginPath();
-        c.roundRect(pad - 0.5, pad - 0.5, size + 1, size + 1, 3.5);
-        c.stroke();
-        art(rect, pad, pad, size, size);
-      }
-      c.globalAlpha = 1;
-      const top = bar && (mode === 2 ? bar.selected : mode === 1 ? bar.over : null);
-      if (top && bar.lit.has(mode === 2 ? 'S' : 'M')) lit(top);
-      else if (top) art(top, pad, pad, size, size);
-      else if (mode && !bar) {
-        c.lineWidth = 3;
-        c.strokeStyle = mode === 2 ? '#ffd421' : color;
-        c.beginPath();
-        c.roundRect(pad - 1.5, pad - 1.5, size + 3, size + 3, 4.5);
-        c.stroke();
-      }
-      if (stamps.size > 400) {
-        stamps.clear();
-        this.stampGen = (this.stampGen || 0) + 1;
-      }
+      stamp.width = stamp.height = Math.ceil(size * pr);
+      drawIcon(stamp.getContext('2d'), iconAtlas(), rect.x, rect.y, rect.w, rect.h, 0, 0, stamp.width, stamp.height);
       stamps.set(key, stamp);
     }
+    return stamp;
+  }
+
+  iconStamp(name, rect, color, size, mode, alpha, selected, pad, s) {
+    const stamps = (this.grabStamps ||= new GrabIconStamps()),
+      stamp = stamps.stamp(this.grabBar(), name, rect, color, size, mode, alpha, pad);
+    this.stampGen = stamps.generation;
     let seen = this.iconSeen.get(s);
     if (!seen) this.iconSeen.set(s, (seen = {}));
     seen.stamp = stamp;

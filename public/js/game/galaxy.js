@@ -13,6 +13,9 @@ import { unitNameFor, unitNamesState, restoreUnitNames } from './unitnames.js';
 let orbitListener = null;
 export function onOrbit(fn) {
   orbitListener = fn;
+  return () => {
+    if (orbitListener === fn) orbitListener = null;
+  };
 }
 export function enteredOrbit(planet, owner, units, raid = false) {
   if (planet) orbitListener?.(planet, owner, units || [], raid);
@@ -233,15 +236,30 @@ export function startingGalaxy(data, campaign) {
     if (p && type?.bool('Build_Requires_Initial_Placement')) (p.specialProduction ||= []).push(type.name.toUpperCase());
   }
   const fleets = [];
-  const startingForces = c.tuples('Starting_Forces').map(([f, pl, typeName]) => ({ f, at: at(pl), typeName }));
-  for (const [f, pl, typeName] of planets.flatMap((_, i) => startingForces.filter(e => e.at === i).map(e => [e.f, i, e.typeName]))) {
+  const startingForces = c.tuples('Starting_Forces').map(([f, pl, typeName], order) => ({ f, at: at(pl), typeName, order }));
+  // Forces are placed planet by planet, but a script listing them (Find_All_Objects_Of_Type) sees them in the order
+  // the campaign file gives them; `born` keeps that order.
+  // The first faction listed at a planet owns it; later factions' forces there are guests (a smuggler on an enemy world
+  // in Tutorial_Four, TR's Independent era marker on every From the Ground Up start planet).
+  // Ships and fighter squadrons sit in orbit and claim no planet: a faction whose only starting forces at a planet are
+  // ships is a guest there, and with no other claim the planet stays neutral. TR's Custom GC places every faction
+  // marker as one of the player's ships, and the original starts those maps with every planet neutral.
+  const claimed = new Set();
+  for (const [f, pl, typeName, order] of planets.flatMap((_, i) =>
+    startingForces.filter(e => e.at === i).map(e => [e.f, i, e.typeName, e.order])
+  )) {
     const p = planets[pl],
       type = db.type(typeName),
       fac = db.faction(f);
     if (!p || !type || !fac) continue;
     p.forces.push({ faction: fac.name, type });
-    p.owner = fac.name;
-    placeStartingForce(p, fac.name, type, fleets, 0);
+    const orbitOnly = ['starship', 'squadron'].includes(forceKind(type));
+    if (!claimed.has(pl) && !orbitOnly) {
+      claimed.add(pl);
+      p.owner = fac.name;
+    }
+    const record = placeStartingForce(p, fac.name, type, fleets, 0);
+    if (record) record.born = order;
   }
   const factions = new Set([...credits.keys(), ...ai.keys(), ...home.keys()]);
   const players = [...factions]
@@ -353,12 +371,14 @@ export function snapshotGalaxy(g) {
           ...(x.detectNext ? { detectNext: { ...x.detectNext } } : {}),
           ...(Number.isInteger(x.guiIndex) ? { guiIndex: x.guiIndex } : {}),
           ...(x.speedScale ? { speedScale: x.speedScale } : {}),
-          ...(x.noAI ? { noAI: true } : {})
+          ...(x.noAI ? { noAI: true } : {}),
+          ...(Number.isInteger(x.viewer) ? { viewer: x.viewer } : {})
         }
       ]);
   return {
     campaign: g.campaign.name,
     ...(g.humans ? { humans: g.humans.slice() } : {}),
+    ...(g.interfaceViews ? { interfaceViews: structuredClone(g.interfaceViews) } : {}),
     time: g.time || 0,
     ...(g.nextId ? { nextId: g.nextId } : {}),
     unitNames: unitNamesState(),
@@ -379,9 +399,11 @@ export function snapshotGalaxy(g) {
     autoReveal: g.autoReveal,
     ...(g.campaignAutoResolve !== undefined ? { campaignAutoResolve: g.campaignAutoResolve } : {}),
     ...(g.groundAutoResolve !== undefined ? { groundAutoResolve: !!g.groundAutoResolve } : {}),
+    ...(g.storyBonus ? { storyBonus: g.storyBonus } : {}),
     ...(g.randomEvents !== undefined ? { randomEvents: !!g.randomEvents } : {}),
     ...(g.landPopCap ? { landPopCap: g.landPopCap } : {}),
     ...(g.spacePopCap ? { spacePopCap: g.spacePopCap } : {}),
+    ...(g.storyFogOff ? { storyFogOff: true } : {}),
     aiPathfinders: !!g.aiPathfinders,
     ...(g.diplomacy ? { diplomacy: { ...g.diplomacy } } : {}),
     visibility: g.visibility
@@ -422,6 +444,7 @@ export function snapshotGalaxy(g) {
       builtCounts: { ...p.builtCounts },
       blackMarket: (p.blackMarket || []).slice(),
       ...(p.abilityOverrides ? { abilityOverrides: { ...p.abilityOverrides } } : {}),
+      ...(p.reinforcementsDisabled ? { reinforcementsDisabled: true } : {}),
       ...(p.blackMarketTutorial ? { blackMarketTutorial: true } : {}),
       ...(p.sabotageTutorial ? { sabotageTutorial: true } : {}),
       corruptionMissions: (p.corruptionMissions || Array(8).fill(0)).slice()
@@ -511,11 +534,13 @@ export function snapshotGalaxy(g) {
           ...(u.nid ? { nid: u.nid } : {}),
           ...(u.unitName ? { unitName: u.unitName } : {}),
           ...(u.raiding ? { raiding: true } : {}),
+          ...(u.owner ? { owner: u.owner } : {}),
           ...(u.pathfinder ? { pathfinder: true } : {}),
           ...(Number.isInteger(u.guiIndex) ? { guiIndex: u.guiIndex } : {}),
           ...(u.speedScale ? { speedScale: u.speedScale } : {}),
           ...(u.group !== undefined ? { group: u.group } : {}),
           ...(u.pendingAbility !== undefined ? { pendingAbility: u.pendingAbility } : {}),
+          ...(u.pendingAbilityBy !== undefined ? { pendingAbilityBy: u.pendingAbilityBy } : {}),
           ...(u.noAI ? { noAI: true } : {}),
           ...(u.detectNext ? { detectNext: { ...u.detectNext } } : {})
         }
@@ -555,11 +580,16 @@ export function applyGalaxy(g, s) {
   if (Object.hasOwn(s, 'autoReveal')) g.autoReveal = s.autoReveal;
   if (Object.hasOwn(s, 'campaignAutoResolve')) g.campaignAutoResolve = s.campaignAutoResolve;
   if (Object.hasOwn(s, 'groundAutoResolve')) g.groundAutoResolve = !!s.groundAutoResolve;
+  if (s.storyBonus) g.storyBonus = s.storyBonus;
   if (Object.hasOwn(s, 'randomEvents')) g.randomEvents = !!s.randomEvents;
   g.landPopCap = s.landPopCap | 0;
   g.spacePopCap = s.spacePopCap | 0;
+  if (s.storyFogOff) g.storyFogOff = true;
+  else delete g.storyFogOff;
   if (Object.hasOwn(s, 'aiPathfinders')) g.aiPathfinders = !!s.aiPathfinders;
   g.visibility = s.visibility ? visibilityState(s.visibility) : null;
+  if (s.interfaceViews) g.interfaceViews = structuredClone(s.interfaceViews);
+  else delete g.interfaceViews;
   g.visibilityByFaction = s.visibility?.byFaction
     ? Object.fromEntries(Object.entries(s.visibility.byFaction).map(([k, v]) => [k, visibilityState(v)]))
     : undefined;
@@ -596,6 +626,8 @@ export function applyGalaxy(g, s) {
         overrideState.any = true;
       }
       else delete player.abilityOverrides;
+      if (saved.reinforcementsDisabled) player.reinforcementsDisabled = true;
+      else delete player.reinforcementsDisabled;
       player.corruptionMissions = (saved.corruptionMissions || Array(8).fill(0)).slice();
     }
   }

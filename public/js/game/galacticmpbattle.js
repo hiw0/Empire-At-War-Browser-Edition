@@ -1,5 +1,12 @@
 import { db } from '../gamedata.js';
+import { startStrategicMusic } from './galacticmusic.js';
 import { isTacticalSuperweapon } from './tacticalsuperweapon.js';
+import { linkedTacticalSetup, linkedMapLoaded, finishLinkedTactical } from './linktactical.js';
+import { resolveNetLinked } from './linkednet.js';
+import { snapshotGalaxy } from './galaxy.js';
+import { plainGlobalValues } from './globalvalues.js';
+import { plainGalaxyRewards, plainPowers } from './battlepowers.js';
+import { rosterUnitIds } from './battleunits.js';
 
 const key = x => String(x || '').toUpperCase();
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -33,7 +40,9 @@ export function checkedResult(galaxy, b, r) {
     planet: b.p,
     sides,
     winner: r.winner,
-    alive: [...new Set(list(r.alive).filter(id => typeof id === 'string' && roster.has(id)))].sort()
+    alive: [...new Set(list(r.alive).filter(id => typeof id === 'string' && roster.has(id)))].sort(),
+    // which galactic unit each roster entry is comes from the setup, never from the report
+    unitIds: rosterUnitIds(cb)
   };
   if (Number.isInteger(r.victoryType)) out.victoryType = r.victoryType;
   const pl = galaxy.planets[b.p];
@@ -90,6 +99,28 @@ export function checkedResult(galaxy, b, r) {
         : { credits, ai: false };
     }
   }
+  // a story battle (LINK_TACTICAL) also hands back the story flags its plots set and the GlobalValue entries
+  if (b.linkedSession) {
+    if (Array.isArray(r.storyFlags)) {
+      // StoryFlags stores unsigned numeric keys and signed integer values.
+      // An absent or unusable snapshot must not clear the campaign counters.
+      const flags = [];
+      for (const entry of r.storyFlags) {
+        if (!Array.isArray(entry)) continue;
+        const [identifier, value] = entry;
+        if (!Number.isInteger(identifier) || identifier < 0 || identifier > 4_294_967_295) continue;
+        if (!Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) continue;
+        flags.push([identifier, value]);
+        if (flags.length === 1024) break;
+      }
+      if (flags.length) out.storyFlags = flags;
+    }
+    if (r.globalValues && typeof r.globalValues === 'object') out.globalValues = plainGlobalValues(Object.entries(r.globalValues));
+    if (Array.isArray(r.markedDead)) out.markedDead = r.markedDead.filter(id => typeof id === 'string' && roster.has(id)).slice(0, 1024);
+  }
+  // story powers and the galaxy's share of battle story rewards, from any battle
+  if (r.powers && typeof r.powers === 'object') out.powers = plainPowers(r.powers);
+  if (Array.isArray(r.galaxyRewards)) out.galaxyRewards = plainGalaxyRewards(r.galaxyRewards);
   // story events the battle held back (a lost mission); nothing else is ever replayed from these
   if (Array.isArray(r.storyDelayed))
     out.storyDelayed = r.storyDelayed
@@ -112,17 +143,30 @@ export function channel(session, tag) {
     get id() {
       return session.id;
     },
+    // whether this machine hosts the session (the battle loading screen relays progress through the host)
+    get host() {
+      return session.host;
+    },
+    // the lobby connection itself (hot join listens and lists there)
+    get raw() {
+      return session.raw || session;
+    },
     on(ev, fn) {
       if (ev === 'message')
         return sub(
-          session.on('message', (from, m) => {
-            if (m && m.k === tag) fn(from, m.m);
+          session.on('message', (from, message, wireLength) => {
+            if (message && message.k === tag) fn(from, message.m, wireLength);
           })
         );
       return sub(session.on(ev, fn));
     },
     send(to, m) {
       session.send(to, { k: tag, m });
+    },
+    // unordered and unreliable where the link allows it (Battlefront poses), else as send
+    sendFast(to, m) {
+      if (session.sendFast) session.sendFast(to, { k: tag, m });
+      else session.send(to, { k: tag, m });
     },
     broadcast(m, except) {
       session.broadcast({ k: tag, m }, except);
@@ -139,6 +183,21 @@ export class MpBattles {
     this.game = game;
     this.count = 0;
     this.current = null;
+    // the page's memory around each battle this machine fought, for bug reports: a figure that grows from battle to
+    // battle means finished battles are being kept
+    this.memory = [];
+  }
+
+  noteMemory({ id, mode }, key) {
+    const m = typeof performance !== 'undefined' && performance.memory;
+    if (!m) return;
+    let entry = this.memory.find(e => e.battle === id);
+    if (!entry) {
+      entry = { battle: id, mode, at: Math.round(this.game.galaxy?.time || 0) };
+      this.memory.push(entry);
+      if (this.memory.length > 100) this.memory.shift();
+    }
+    entry[key] = Math.round(m.usedJSHeapSize / 1048576);
   }
 
   humansOf(b) {
@@ -151,8 +210,14 @@ export class MpBattles {
     const humans = this.humansOf(b),
       net = game.setup.net;
     b.humans = humans;
-    b.setup = b.mode === 'land' ? game.landBattleSetup() : game.battleSetup();
+    if (b.linked) this.linkedSetup(b);
+    else b.setup = b.mode === 'land' ? game.landBattleSetup() : game.battleSetup();
     if (b.mode === 'land' && game.setup.shooter) b.setup.shooter = true;
+    if (game.setup.cheats === true) b.setup.cheats = true;
+    if (b.mode !== 'land' && game.setup.spaceShooter) {
+      b.setup.spaceShooter = true;
+      if (game.setup.craftScale) b.setup.craftScale = game.setup.craftScale;
+    }
     b.local = humans.some(f => key(f) === key(game.me));
     if (game.playable(humans)) {
       const peers = f => game.setup.players.filter(p => p.human && !p.left && key(p.faction) === key(f)).map(p => p.peer);
@@ -169,7 +234,7 @@ export class MpBattles {
       b.setup.spectatorNames = watching.map(p => p.name);
       b.spectator = b.setup.spectators.includes(net.me);
       b.local = b.local || b.spectator;
-      if (b.local && b.setup.shooter)
+      if (b.local && (b.setup.shooter || b.setup.spaceShooter))
         b.setup.shooterNet = {
           role: net.me === 0 ? 'host' : 'client',
           session: channel(net.session, b.tag),
@@ -180,6 +245,19 @@ export class MpBattles {
       else if (b.local) b.setup.net = { session: channel(net.session, b.tag), me: net.me, spectators: b.setup.spectators };
     }
     this.current = b;
+  }
+
+  // A story battle (LINK_TACTICAL) with people on it is played like any other multiplayer battle, on the map and plots
+  // the story named; every machine builds the same setup in the same lockstep step.
+  linkedSetup(b) {
+    const game = this.game,
+      request = b.linked,
+      session = linkedTacticalSetup(game, request);
+    linkedMapLoaded(game.story, request);
+    session.setup.campaign.storyPlots = game.story?.startTactical(game.galaxy.planets[request.planet], request.mode === 'space') || [];
+    session.setup.campaign.galaxy = snapshotGalaxy(game.galaxy);
+    b.linkedSession = session;
+    b.setup = session.setup;
   }
 
   left(faction, pid, gone = true) {
@@ -202,6 +280,13 @@ export class MpBattles {
     this.current = null;
     game.battle = null;
     if (game.fadeEl) game.fadeEl.style.opacity = '0';
+    if (b.linkedSession) {
+      // a story battle nobody can finish resolves as multiplayer always did: won by the side whose story asked for it
+      game.pendingLinkedTactical = b.linked;
+      resolveNetLinked(game);
+      game.syncFleetViews();
+      return;
+    }
     game.battles.resolveFor({
       p: b.p,
       attacker: b.attacker,
@@ -226,12 +311,8 @@ export class MpBattles {
     game.keys?.clear();
     if (game.mouse) game.mouse.in = false;
     game.setUIPause('mp-battle', true);
-    this.music = game.audio?.music;
-    this.musicPlaying = !!this.music && !this.music.paused;
-    this.audioRunning = game.audio?.ctx?.state === 'running';
-    this.music?.pause();
-    game.audio?.setLoops?.([]);
-    game.audio?.ctx?.suspend();
+    game.audio?.hold?.();
+    this.noteMemory(b, 'beforeMB');
     const frame = (b.frame = document.createElement('iframe'));
     frame.title = 'Tactical battle';
     frame.allow = 'autoplay';
@@ -273,7 +354,9 @@ export class MpBattles {
       b = this.current;
     if (!b || b.id !== id || b.done) return;
     const peer = game.setup.players?.[pid]?.peer;
-    if (b.setup?.shooter ? peer !== 0 : !b.humans.some(f => key(f) === key(faction))) return;
+    // a Battlefront battle runs on the host alone: only its report counts
+    const hostRun = !!(b.setup?.shooter || b.setup?.spaceShooter);
+    if (hostRun ? peer !== 0 : !b.humans.some(f => key(f) === key(faction))) return;
     let v = null;
     try {
       v = checkedResult(game.galaxy, b, r);
@@ -287,7 +370,7 @@ export class MpBattles {
       b.refused = (b.refused || 0) + 1;
       return this.settle(b);
     }
-    if (b.setup?.shooter) return this.finish(b, v);
+    if (hostRun) return this.finish(b, v);
     const reports = (b.reports ||= new Map()),
       report = { faction: key(faction), peer, r: v, digest: JSON.stringify(v) };
     if (!reports.has(report.faction)) reports.set(report.faction, report);
@@ -338,13 +421,26 @@ export class MpBattles {
     this.current = null;
     game.battle = null;
     if (game.fadeEl) game.fadeEl.style.opacity = '0';
-    game.applyResult(r);
+    if (b.linkedSession) this.finishLinked(b, r);
+    else game.applyResult(r);
+    game.battleEndClosed?.();
     game.galacticBattleChanged();
     game.ai?.invalidate();
     game.syncFleetViews();
     game.ui?.refresh();
     game.overview?.refresh();
     game.radar?.refresh();
+  }
+
+  finishLinked(b, r) {
+    const game = this.game,
+      request = b.linked,
+      winning = r.winner === 'attacker' ? request.attacker : request.defender,
+      plot = b.setup.tacticalStoryPlot || request.plot;
+    // the side whose story asked for the battle lost it: its plots hear STORY_MISSION_LOST, as when playing alone
+    if (plot && key(winning) !== key(request.player)) game.story?.queueDelayed({ type: 'STORY_MISSION_LOST', name: plot });
+    finishLinkedTactical(game, b.linkedSession, r);
+    game.mergeFleets?.();
   }
 
   closeFrame(b) {
@@ -362,16 +458,45 @@ export class MpBattles {
       renderer?.dispose?.();
       renderer?.forceContextLoss?.();
     }
-    b.frame.remove();
+    discardFrame(b.frame);
     b.frame = null;
+    // read again once the battle had time to be let go; the timer keeps only the battle's number (its setup holds what the
+    // battle frame made, and would keep that frame alive until then)
+    const done = { id: b.id, mode: b.mode };
+    setTimeout(() => {
+      if (!game.over) this.noteMemory(done, 'afterMB');
+    }, 30000);
     for (const [el, inert] of this.covered || []) el.inert = inert;
     game.setUIPause('mp-battle', false);
-    if (this.audioRunning) game.audio?.ctx?.resume();
-    if (this.musicPlaying && game.audio?.music === this.music) this.music.play().catch(() => {});
+    game.audio?.release?.();
     game.modeSuspended = false;
+    startStrategicMusic(game);
     game.last = performance.now();
     game.fit();
     requestAnimationFrame(game.frame);
+  }
+}
+
+// Takes a game frame away: it unloads its page first (about:blank) and only then leaves the document, so the old page
+// is torn down as a page leaving, and nothing of it can outlive the frame for long (a battle frame holds its own copy
+// of the game data, about 1 GB on big mods).
+export function discardFrame(frame) {
+  if (!frame) return;
+  frame.style.display = 'none';
+  frame.removeAttribute('allow');
+  let gone = false;
+  const remove = () => {
+    if (gone) return;
+    gone = true;
+    clearTimeout(timer);
+    frame.remove();
+  };
+  const timer = setTimeout(remove, 2000);
+  try {
+    frame.addEventListener('load', remove, { once: true });
+    frame.src = 'about:blank';
+  } catch {
+    remove();
   }
 }
 

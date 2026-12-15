@@ -1,6 +1,6 @@
 export const UNIT = 16,
   SHOT = 9,
-  POINT = 5,
+  POINT = 7,
   ABILITY = 5;
 
 export const beamMessage = beam => [
@@ -9,13 +9,14 @@ export const beamMessage = beam => [
   beam.color,
   beam.width,
   beam.bone,
-  beam.kind
+  beam.kind,
+  beam.age
 ];
 
-export function beamFromMessage(unitById, [from, to, color, width, bone, kind]) {
+export function beamFromMessage(unitById, [from, to, color, width, bone, kind, age = 0]) {
   const source = unitById.get(from),
     target = Array.isArray(to) ? { x: to[0], y: to[1], z: to[2] } : unitById.get(to);
-  return source && target ? { a: source, b: target, color, width, bone, kind, until: Infinity } : null;
+  return source && target ? { a: source, b: target, color, width, bone, kind, age, until: Infinity } : null;
 }
 
 // Deep equality for the plain values the props channel carries (numbers, strings, null and arrays
@@ -52,7 +53,19 @@ export class SpaceRecorder {
     this.sentAbilities = new Map();
     this.props = [];
     this.teams = [];
+    this.roster = undefined;
+    this.rosterSignature = '';
     this.world_ = [];
+  }
+
+  // Which players and teams the battle has, sent only when that changes: a story script can bring a faction in
+  // mid-battle or move a player to another side (Make_Ally / Make_Enemy), and the page draws units by their player.
+  recordRoster(w) {
+    const teams = w.teams.map(t => [t.id, t.factionName]),
+      players = [...w.players, ...(w.bystanders || [])].map(p => [p.id, p.team.id, p.team.factionName, p.factionName]),
+      signature = JSON.stringify([teams, players]);
+    this.roster = signature === this.rosterSignature ? undefined : { teams, players };
+    this.rosterSignature = signature;
   }
 
   changed(id, v) {
@@ -180,6 +193,7 @@ export class SpaceRecorder {
       for (const id of this.sent.keys()) if (!seen.has(id)) this.sent.delete(id);
     }
     this.teams = w.teams.map(t => (t.station && !t.station.dead ? t.station.id : -1));
+    this.recordRoster(w);
     this.world_ = [
       w.lastViewerCombat ?? null,
       (w.reveals || []).map(r => [w.teams.indexOf(r.team), r.x, r.y, r.r, r.until === Infinity ? -1 : r.until]),
@@ -245,22 +259,30 @@ export class SpaceRecorder {
       // Only the hardpoints that changed since the page last heard of them are written: in a big battle nearly all
       // of the thousands of hardpoints are the same from one step to the next.
       let sent = this.sentPoints.get(u.id);
-      if (!sent || sent.length !== hs.length * 3) this.sentPoints.set(u.id, (sent = new Float64Array(hs.length * 3).fill(NaN)));
+      if (!sent || sent.length !== hs.length * 5) this.sentPoints.set(u.id, (sent = new Float64Array(hs.length * 5).fill(NaN)));
       for (let k = 0; k < hs.length; k++) {
         const hp = hs[k],
           alive = hp.alive ? 1 : 0,
           target = hp.target && !hp.target.dead ? hp.target.id : -1,
           health = hp.maxHealth ? hp.health / hp.maxHealth : 1,
-          at = k * 3;
-        if (sent[at] === alive && sent[at + 1] === target && sent[at + 2] === health) continue;
+          // (a turret hardpoint's turn and barrel lift, so the page draws the turret where its shots leave from)
+          yaw = hp.turretPivot ? hp.turretPivot.yaw : 0,
+          pitch = hp.turretPivot ? hp.turretPivot.pitch : 0,
+          at = k * 5;
+        if (sent[at] === alive && sent[at + 1] === target && sent[at + 2] === health && sent[at + 3] === yaw && sent[at + 4] === pitch)
+          continue;
         sent[at] = alive;
         sent[at + 1] = target;
         sent[at + 2] = health;
+        sent[at + 3] = yaw;
+        sent[at + 4] = pitch;
         H[h] = u.id;
         H[h + 1] = k;
         H[h + 2] = alive;
         H[h + 3] = target;
         H[h + 4] = health;
+        H[h + 5] = yaw;
+        H[h + 6] = pitch;
         h += POINT;
       }
     }
@@ -370,7 +392,9 @@ export class SpaceRecorder {
       r: p.r,
       g: p.g,
       b: p.b,
-      missile: !!p.missile
+      missile: !!p.missile,
+      fuse: p.fuse,
+      from: p.from ? p.from.id : 0
     });
   }
 

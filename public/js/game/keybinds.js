@@ -60,7 +60,7 @@ export const ACTIONS = [
   { id: 'SHOOTER_ABILITY_1', page: 5, extra: { col: 1, row: 11 }, label: 'Battlefront: Ability 1', keys: ['KeyQ'] },
   { id: 'SHOOTER_ABILITY_2', page: 5, extra: { col: 0, row: 12 }, label: 'Battlefront: Ability 2', keys: ['KeyF'] },
   { id: 'SHOOTER_ABILITY_3', page: 5, extra: { col: 1, row: 12 }, label: 'Battlefront: Ability 3', keys: ['KeyG'] },
-  { id: 'SHOOTER_DODGE', page: 5, extra: { col: 0, row: 13 }, label: 'Battlefront: Dodge', keys: ['KeyV'] },
+  { id: 'SHOOTER_DODGE', page: 5, extra: { col: 0, row: 13 }, label: 'Battlefront: Dodge', keys: ['AltLeft'] },
   { id: 'SHOOTER_MAP', page: 5, extra: { col: 1, row: 13 }, label: 'Battlefront: Map', keys: ['KeyM'] },
   { id: 'SHOOTER_GRENADE', page: 5, extra: { col: 0, row: 14 }, label: 'Battlefront: Detonator', keys: ['KeyT'] },
   { id: 'SHOOTER_SETTINGS', page: 5, extra: { col: 1, row: 14 }, label: 'Battlefront: Settings', keys: ['KeyO'] },
@@ -81,6 +81,8 @@ export const ACTIONS = [
   // galactic map: step the selection through the player's own planets
   { id: 'NEXT_PLANET', page: 5, extra: { col: 0, row: 17 }, label: 'Next Own Planet', keys: ['Period'] },
   { id: 'PREV_PLANET', page: 5, extra: { col: 1, row: 17 }, label: 'Previous Own Planet', keys: ['Comma'] },
+  // held while panning: the galaxy map and battle cameras scroll faster (Battlefront keeps Shift for sprinting)
+  { id: 'SCROLL_FAST', page: 5, extra: { col: 0, row: 18 }, label: 'Fast Camera Scroll (hold)', keys: ['ShiftLeft', 'ShiftRight'] },
   // Held while dragging the mouse: sideways turns the camera, up and down tilts it.
   { id: 'CAMERA_ORBIT', page: 5, extra: { col: 0, row: 16 }, label: 'Turn / Tilt Camera (drag)', keys: ['Ctrl+MouseMiddle'], mouse: true }
 ];
@@ -165,7 +167,8 @@ export function pressed(e, id) {
   for (const k of keysOf(id)) {
     const [mods, codes] = split(k);
     if (!codes.includes(e.code) || !codes.every(c => c === e.code || down.has(c))) continue;
-    if (mods.length ? MODS.every(([m, prop]) => !!e[prop] === mods.includes(m)) : !e.ctrlKey && !e.altKey) return true;
+    const self = modifierOf(e.code);
+    if (mods.length ? MODS.every(([m, prop]) => !!e[prop] === mods.includes(m)) : (!e.ctrlKey || self === 'Ctrl') && (!e.altKey || self === 'Alt')) return true;
   }
   return false;
 }
@@ -237,6 +240,8 @@ const NAMES = {
   Escape: 'TEXT_KEY_ESCAPE'
 };
 const FALLBACK = {
+  AltLeft: 'Left Alt',
+  AltRight: 'Right Alt',
   ArrowLeft: 'Left Arrow',
   ArrowRight: 'Right Arrow',
   ArrowUp: 'Up Arrow',
@@ -347,7 +352,29 @@ export function setScrollSpeed(v) {
     localStorage.setItem('swr-scroll-speed', String(scrollSlider));
   } catch {}
 }
-const SCROLL_RANGE = { Tactical: [1000, 4000], Strategic: [80, 400] };
+// the options' galactic zoom speed slider, 0 to 1; the middle keeps the map's old 15% per wheel notch
+let zoomSlider = null;
+export function galacticZoomSpeed() {
+  if (zoomSlider === null) {
+    let v = NaN;
+    try {
+      v = parseFloat(localStorage.getItem('swr-galactic-zoom-speed'));
+    } catch {}
+    zoomSlider = v >= 0 && v <= 1 ? v : 0.5;
+  }
+  return zoomSlider;
+}
+export function setGalacticZoomSpeed(v) {
+  zoomSlider = Math.max(0, Math.min(1, +v || 0));
+  try {
+    localStorage.setItem('swr-galactic-zoom-speed', String(zoomSlider));
+  } catch {}
+}
+// the galaxy map's zoom factor per wheel notch: a third of the default step at the left end, three times it at the right
+export function galacticZoomStep() {
+  return Math.pow(1.15, Math.pow(3, (galacticZoomSpeed() - 0.5) * 2));
+}
+const SCROLL_RANGE ={ Tactical: [1000, 4000], Strategic: [80, 400] };
 // the slider picks a point between the game constants' <mode>_Min_Scroll_Speed and _Max_Scroll_Speed
 export function scrollRate(mode) {
   const c = db.constants,
@@ -355,6 +382,11 @@ export function scrollRate(mode) {
     lo = c ? c.num(`${mode}_Min_Scroll_Speed`, dlo) : dlo,
     hi = c ? c.num(`${mode}_Max_Scroll_Speed`, dhi) : dhi;
   return { speed: lo + (hi - lo) * scrollSpeed(), mid: (lo + hi) / 2 };
+}
+// how much faster the camera pans while the fast scroll key is held
+const FAST_SCROLL_FACTOR = 2.6;
+export function fastScrollFactor(keys) {
+  return held(keys, 'SCROLL_FAST') ? FAST_SCROLL_FACTOR : 1;
 }
 // the factor on a battle camera's own pan pace: 1 at the slider's middle
 export function scrollScale(mode = 'Tactical') {
@@ -368,6 +400,7 @@ export const onEdgePan = f => edgeWatchers.add(f);
 if (typeof addEventListener === 'function')
   addEventListener('storage', e => {
     if (e.key === 'swr-scroll-speed') scrollSlider = null;
+    if (e.key === 'swr-galactic-zoom-speed') zoomSlider = null;
     if (e.key !== 'swr-edge-pan') return;
     edgeScroll = null;
     for (const f of edgeWatchers) f(edgePan());

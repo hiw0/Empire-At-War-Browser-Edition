@@ -1,4 +1,4 @@
-import { hintedObjects } from './tacticalobjects.js';
+import { hintedObjects, shipPassengers } from './tacticalobjects.js';
 import { loadFengari, LuaVM, LuaRef, Multi, engineLacksMethod } from '../lua.js';
 import { db, typeHasProperty } from '../gamedata.js';
 import { tacticalCost } from './tacticalrules.js';
@@ -22,7 +22,7 @@ const settable = (o, k) => {
   return true;
 };
 const NATIVES =
-  'Find_Hint Story_Event Create_Thread Find_Object_Type Find_All_Objects_Of_Type Find_Player Transition_Cinematic_Camera_Key Create_Generic_Object Lock_Controls Find_First_Object Spawn_Unit Set_Cinematic_Target_Key Set_Cinematic_Camera_Key Suspend_AI Fade_Screen_In Find_All_Objects_With_Hint Transition_Cinematic_Target_Key Add_Radar_Blip Find_Nearest Start_Cinematic_Camera End_Cinematic_Camera Letter_Box_Out Fade_Screen_Out Letter_Box_In Remove_Radar_Blip Point_Camera_At Transition_To_Tactical_Camera EvaluatePerception Cancel_Fast_Forward FindTarget Allow_Localized_SFX Get_Story_Plot Get_Game_Mode FindDeadlyEnemy Create_Cinematic_Transport Assemble_Fleet Stop_All_Music Remove_All_Text Stop_All_Speech Cinematic_Zoom Resume_Mode_Based_Music Project_By_Unit_Range Weather_Audio_Pause Find_Marker FindPlanet Do_End_Cinematic_Cleanup Spawn_From_Reinforcement_Pool Promote_To_Space_Cinematic_Layer Set_Cinematic_Environment Play_Bink_Movie Find_Best_Local_Threat_Center Purge_Goals Reinforce_Unit Resume_Hyperspace_In Scroll_Camera_To Play_Music Enable_Distance_Fog Evaluate_In_Galactic_Context Stop_Bink_Movie Find_Nearest_Space_Field Start_Cinematic_Space_Retreat StringCompare Find_Path Zoom_Camera GiveDesireBonus Play_Lightning_Effect Is_Multiplayer_Mode Master_Volume_Restore Force_Weather Apply_Markup DumpCallStack Rotate_Camera_By WaitForStarbase EvaluateTypeList Add_Objective Get_Most_Defended_Position Remove_Planet_Highlight Add_Planet_Highlight Spawn_Special_Weapon MessagBox _MessagePopup _OuputDebug _ScriptMessage'.split(
+  'Find_Hint Story_Event Create_Thread Find_Object_Type Find_All_Objects_Of_Type Find_Player Transition_Cinematic_Camera_Key Create_Generic_Object Lock_Controls Find_First_Object Spawn_Unit Set_Cinematic_Target_Key Set_Cinematic_Camera_Key Suspend_AI Fade_Screen_In Find_All_Objects_With_Hint Transition_Cinematic_Target_Key Add_Radar_Blip Find_Nearest Start_Cinematic_Camera End_Cinematic_Camera Start_Cinematic_Mode End_Cinematic_Mode Letter_Box_Out Fade_Screen_Out Letter_Box_In Remove_Radar_Blip Point_Camera_At Transition_To_Tactical_Camera EvaluatePerception Cancel_Fast_Forward FindTarget Allow_Localized_SFX Get_Story_Plot Get_Game_Mode FindDeadlyEnemy Create_Cinematic_Transport Assemble_Fleet Stop_All_Music Remove_All_Text Stop_All_Speech Cinematic_Zoom Resume_Mode_Based_Music Project_By_Unit_Range Weather_Audio_Pause Find_Marker FindPlanet Do_End_Cinematic_Cleanup Spawn_From_Reinforcement_Pool Promote_To_Space_Cinematic_Layer Set_Cinematic_Environment Play_Bink_Movie Find_Best_Local_Threat_Center Purge_Goals Reinforce_Unit Resume_Hyperspace_In Scroll_Camera_To Play_Music Enable_Distance_Fog Evaluate_In_Galactic_Context Stop_Bink_Movie Find_Nearest_Space_Field Start_Cinematic_Space_Retreat StringCompare Find_Path Zoom_Camera GiveDesireBonus Play_Lightning_Effect Is_Multiplayer_Mode Master_Volume_Restore Force_Weather Apply_Markup DumpCallStack Rotate_Camera_By WaitForStarbase EvaluateTypeList Add_Objective Get_Most_Defended_Position Remove_Planet_Highlight Add_Planet_Highlight Spawn_Special_Weapon MessagBox _MessagePopup _OuputDebug _ScriptMessage'.split(
     ' '
   );
 
@@ -33,6 +33,7 @@ const scriptMarkers = w => {
   const out = [];
   for (const list of w.mapObjects?.values() || []) for (const o of list) if (o?.mapMarker && !o.dead) out.push(o);
   for (const o of w.upgradeObjects || []) if (!o.dead) out.push(o);
+  for (const o of shipPassengers(w)) out.push(o);
   return out;
 };
 const body = e => (e && !e.isSquad && e.members ? e.members[0] : lead(e));
@@ -86,6 +87,7 @@ export class ScriptHost {
     this.fetching = 0;
     this.missing = new Map();
     this.errors = new Map();
+    this.slow = [];
     this.inert = new Set();
     this.instances = [];
     this.values = new Map(Object.entries(game.setup?.campaign?.globalValues || {}));
@@ -107,7 +109,9 @@ export class ScriptHost {
         if (!x || x.dead || !p || x.player.team === p.team) return;
         orderAttack(us, x, hp || null, through | 0);
       },
-      guard: (us, t, through) => orderGuard(us, t, undefined, undefined, through | 0),
+      // a guarded object is followed; without one the units hold the given spot
+      guard: (us, t, through, spot) =>
+        t ? orderGuard(us, t, undefined, undefined, through | 0) : spot ? orderGuard(us, null, spot.x, spot.y, through | 0) : 0,
       stop: us => orderStop(us),
       ability: (e, kind, on, target) => useAbility(this.world, e, kind, on, target),
       build: (e, type, check) => !!(this.world.scriptBuild && this.world.scriptBuild(e, type, check)),
@@ -168,9 +172,14 @@ export class ScriptHost {
       const before = this.world.onEvent;
       this.world.onEvent = (kind, data) => {
         before.call(this.world, kind, data);
-        if (kind === 'killed' && this.story)
+        if (kind === 'killed' && this.story) {
           for (const t of new Set([data.unit?.type?.name, data.unit?.squad?.type?.name].filter(Boolean)))
             this.story.signal('STORY_TACTICAL_DESTROY', t);
+          // a squadron's team container dies with the last of its fighters
+          const squad = data.unit?.squad;
+          if (squad?.teamType && !squad.fighters?.some(f => f !== data.unit && !f.dead))
+            this.story.signal('STORY_TACTICAL_DESTROY', squad.teamType.name);
+        }
       };
     }
     if (!this.land)
@@ -313,7 +322,7 @@ export class ScriptHost {
       return {
         foe: q.foe && q.foe.members && q.foe.members.length ? q.foe : null,
         march: q.march ? { x: q.march.x, y: q.march.y } : null,
-        post: q.post ? { x: q.post.x, y: q.post.y } : null,
+        post: q.post ? { ...q.post } : null,
         leash: q.leash || null,
         legs: q.legs ? q.legs.map(l => ({ x: l.x, y: l.y })) : null,
         dest: pts.length ? { x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length } : null
@@ -393,6 +402,12 @@ export class ScriptHost {
   lock(e) {
     if (e && e.order && e.order.kind !== 'idle') (this.locks ||= new WeakMap()).set(e, e.order.kind);
   }
+  // The engine runs an object's own script on creation, so its first step (often Prevent_AI_Usage) comes
+  // before any AI plan can recruit the object. Ours start a few per step; the AI waits for that first step.
+  scriptStarting(e) {
+    const inst = e.ownScript;
+    return !!inst && (inst.state === 'new' || (inst.state === 'run' && (!inst.services || inst.loading)));
+  }
   locked(e) {
     const k = this.locks && this.locks.get(e);
     if (k === undefined) return false;
@@ -407,32 +422,76 @@ export class ScriptHost {
     else this.world.onEvent?.(kind, data);
   }
   relate(p, q, ally) {
+    p = this.present(p);
+    q = this.present(q);
     if (!p || !q || p === q) return;
     (p.relations ||= new Map()).set(q, ally);
-    // A faction with no forces in this battle sides with no one here: allying both sides with it (Thrawn's Revenge's
-    // Katana Fleet allies its Warlords with the player and the enemy) must not put the player on the enemy's team.
+    // A faction with no player in this battle only records the relation; it takes sides once a script gives it units.
     if (!this.fightingPlayer(p) || !this.fightingPlayer(q)) return;
-    const back = q.relations?.get(p);
+    const back = q.relations?.get(p) ?? (p.standsFor ? q.relations?.get(p.standsFor) : undefined);
     if (ally && back === true && p.team !== q.team) this.cmd.joinTeam?.(q, p);
     else if (!ally && p.team === q.team) this.cmd.leaveTeam?.(q);
   }
   fightingPlayer(p) {
     return !p.absent && p.id >= 0;
   }
-  // A faction that is in the campaign but not in this battle has no player here until a script gives it something
-  // (Change_Owner). It then gets a bystander player: like Neutral, it neither attacks nor is attacked.
-  bystander(p) {
-    if (!p?.absent || this.land) return p;
-    const neutral = this.world.neutral;
-    if (!neutral?.team) return null;
-    if (!p.bystander) {
-      const bystanders = (this.bystanders ||= []),
-        id = -2 - bystanders.length;
-      p.bystander = new neutral.constructor(id, new neutral.team.constructor(id, p.factionName));
-      bystanders.push(p.bystander);
-      this.wrapped.set(p.bystander, this.player(p));
+  // The sides a campaign faction is allied with both ways (Make_Ally from it and to it).
+  alliedSides(p) {
+    return new Set(
+      [...(p.relations || [])]
+        .filter(([other, ally]) => ally && this.fightingPlayer(other) && other.relations?.get(p) === true)
+        .map(([other]) => other.team)
+    );
+  }
+  // A land battle has a fixed set of sides plus the Hostile player (an enemy of all) and Neutral, so a faction a
+  // script brings in plays as Hostile when allied with no one and stands by as Neutral otherwise.
+  landStandIn(p, sides) {
+    const w = this.world,
+      player = sides.size ? w.neutral : w.hostile;
+    if (!player) return null;
+    p.battlePlayer = player;
+    return player;
+  }
+  // The battle player of a campaign faction, once it has one (see inBattle).
+  present(p) {
+    return p?.absent ? p.battlePlayer || p : p;
+  }
+  // A faction that is in the campaign but brought no forces has no player in the battle until a script gives it units
+  // (Spawn_Unit, Change_Owner...). It then gets one, siding as the script's alliances say: with the one side it is
+  // allied with, on a team of its own when allied with no one (an enemy of all), or as a bystander that neither
+  // attacks nor is attacked when allied with both sides (Thrawn's Revenge's Katana Fleet allies its Warlords with the
+  // player and the enemy).
+  inBattle(p) {
+    if (!p?.absent) return p;
+    if (p.battlePlayer) return p.battlePlayer;
+    const sides = this.alliedSides(p);
+    if (this.land) return this.landStandIn(p, sides);
+    const w = this.world,
+      neutral = w.neutral;
+    if (!neutral?.team || !w.addPlayer || !w.addTeam) return null;
+    const PlayerType = neutral.constructor,
+      TeamType = neutral.team.constructor;
+    let player;
+    if (sides.size > 1) {
+      const id = -2 - (w.bystanders ||= []).length;
+      player = new PlayerType(id, new TeamType(id, p.factionName));
+      w.bystanders.push(player);
+    } else {
+      const team = sides.size ? [...sides][0] : w.addTeam(new TeamType(w.teams.length, p.factionName));
+      player = w.addPlayer(new PlayerType(w.players.length, team, { credits: 0, name: p.factionName }));
     }
-    return p.bystander;
+    player.faction = p.faction;
+    player.factionName = p.factionName;
+    player.standsFor = p;
+    player.relations = new Map(p.relations || []);
+    p.battlePlayer = player;
+    this.wrapped.set(player, this.player(p));
+    const playerType = player.id >= 0 && this.story?.controlFor?.(p.factionName);
+    if (playerType) {
+      player.aiPlayerType = playerType;
+      this.game.addComputerPlayer?.(player);
+    }
+    return player;
   }
   absent(kind) {
     return name =>
@@ -447,7 +506,29 @@ export class ScriptHost {
   wrap(x) {
     if (!x) return undefined;
     let w = this.wrapped.get(x);
-    if (!w) this.wrapped.set(x, (w = x.isPlayerObject ? this.playerWrap(x) : x.isTypeObject ? this.typeWrap(x) : this.unitWrap(x)));
+    if (!w)
+      this.wrapped.set(
+        x,
+        (w = x.isPlayerObject ? this.playerWrap(x) : x.isTypeObject ? this.typeWrap(x) : this.isSoldier(x) ? this.soldierWrap(x) : this.unitWrap(x))
+      );
+    return w;
+  }
+  // On land the original makes each soldier of a team an object of its own, with its own type, and the team its
+  // parent: a script finds R2 by DROID_R2D2 and takes the droid team with Get_Parent_Object(), and an area watch
+  // (Register_Prox) reports the soldiers in range, not the team. Here a team acts as one squad, so the soldier's
+  // object answers for itself (type, health, position, parent) and passes every order on to its team.
+  isSoldier(u) {
+    const q = this.land && u && !u.isSquad && u.squad;
+    return !!(q && q.members?.includes(u) && q.type !== u.type);
+  }
+  soldierWrap(u) {
+    const team = this.wrap(u.squad),
+      own = this.unitWrap(u),
+      w = Object.assign({}, team);
+    for (const name of ['Is_Valid', 'Get_Type', 'Get_Position', 'Get_Hull', 'Get_Health', 'Get_Bone_Position', 'Get_Owner'])
+      if (own[name]) w[name] = own[name];
+    w.Get_Parent_Object = () => team;
+    w.__soldier = u;
     return w;
   }
   player(p) {
@@ -690,6 +771,12 @@ export class ScriptHost {
     const w = this.world,
       self = this;
     const members = () => (self.land && e.members && !e.mapMarker ? e.members.filter(u => !u.dead) : e.isSquad ? e.fighters : [e]);
+    // A squad Spawn_Unit just made may still be forming with no members yet; the engine spawns it whole, so a
+    // flag set right away has to wait for the members and then reach all of them.
+    const whenFormed = go => {
+      if (self.land && e.forming && !e.members?.length) (e.scriptQueue ||= []).push(go);
+      else return go();
+    };
     const place = (x, y, heading, z) => {
       const dx = x - e.x,
         dy = y - e.y;
@@ -698,8 +785,12 @@ export class ScriptHost {
         u.y += dy;
         if (z !== undefined && u.type) u.z = z + u.type.num('Layer_Z_Adjust', 0);
         if (heading !== undefined) u.heading = heading;
+        // The engine's Teleport sets the locomotor down at the new spot, so an idle unit holds there
+        // instead of flying back to where it idled before.
+        u.homeOf = null;
         if (u.syncObj) u.syncObj();
       }
+      if (e.isSquad && settable(e, 'homeOf')) e.homeOf = null;
       if (e.isSquad && settable(e, 'x')) {
         e.x = x;
         e.y = y;
@@ -714,7 +805,7 @@ export class ScriptHost {
       __entity: e,
       __name: e.type.name,
       Is_Valid: () => !gone(e) || self.dying === e,
-      Service_Wrapper: () => {},
+      Service_Wrapper: () => self.serviceProximity(e),
       Get_Owner: () => self.player(self.owner(e)),
       Get_Type: () => self.type(e.scriptType || e.type),
       Get_Game_Scoring_Type: () => self.type(e.type),
@@ -978,11 +1069,19 @@ export class ScriptHost {
         self.cmd.attack([e], t);
         return self.plans.block(() => gone(e) || gone(t));
       },
+      // Guard_Target takes an object, which the unit follows, or a position (Get_Position, a marker's spot), which it holds:
+      // story scripts post their defenders with unit.Guard_Target(unit.Get_Position())
       Guard_Target: o => {
-        const t = self.of(o);
-        if (!t || gone(t)) return undefined;
-        self.cmd.guard([e], t);
-        return self.plans.block(() => gone(e) || gone(t));
+        const guarded = self.of(o);
+        if (guarded) {
+          if (gone(guarded)) return undefined;
+          self.cmd.guard([e], guarded);
+          return self.plans.block(() => gone(e) || gone(guarded));
+        }
+        const spot = self.at(o);
+        if (!spot) return undefined;
+        self.cmd.guard([e], null, 0, { x: spot.x, y: spot.y });
+        return self.plans.block(() => gone(e));
       },
       Divert: (o, threat) => {
         const p = self.at(o);
@@ -1052,29 +1151,36 @@ export class ScriptHost {
         return !!(self.cmd.build && self.cmd.build(e, t, check === true));
       },
       Stop: () => self.cmd.stop([e]),
-      Hide: on => {
-        if (self.cmd.hide) return self.cmd.hide(e, on !== false);
-        for (const u of members()) u.scriptHidden = on !== false;
-      },
-      Make_Invulnerable: on => {
-        if (self.cmd.invulnerable) return self.cmd.invulnerable(e, on !== false);
-        for (const u of members()) u.invulnerable = on !== false;
-      },
-      Set_Cannot_Be_Killed: on => {
-        for (const u of members()) u.cannotDie = on !== false;
-      },
-      Prevent_All_Fire: on => {
-        for (const u of members()) u.holdFire = on !== false;
-      },
+      Hide: on =>
+        whenFormed(() => {
+          if (self.cmd.hide) return self.cmd.hide(e, on !== false);
+          for (const u of members()) u.scriptHidden = on !== false;
+        }),
+      Make_Invulnerable: on =>
+        whenFormed(() => {
+          if (self.cmd.invulnerable) return self.cmd.invulnerable(e, on !== false);
+          for (const u of members()) u.invulnerable = on !== false;
+        }),
+      Set_Cannot_Be_Killed: on =>
+        whenFormed(() => {
+          for (const u of members()) u.cannotDie = on !== false;
+        }),
+      Prevent_All_Fire: on =>
+        whenFormed(() => {
+          for (const u of members()) u.holdFire = on !== false;
+        }),
       Prevent_AI_Usage: on => {
         e.noAI = e.scriptNoAI = on !== false;
+        if (e.noAI) self.plans?.letGo(e);
       },
-      Suspend_Locomotor: on => {
-        for (const u of members()) u.suspended = on !== false;
-      },
-      Set_Garrison_Spawn: on => {
-        for (const u of members()) u.noGarrison = on === false;
-      },
+      Suspend_Locomotor: on =>
+        whenFormed(() => {
+          for (const u of members()) u.suspended = on !== false;
+        }),
+      Set_Garrison_Spawn: on =>
+        whenFormed(() => {
+          for (const u of members()) u.noGarrison = on === false;
+        }),
       Is_Selectable: () => e.selectable !== false,
       Is_In_Nebula: () => members().some(u => u.inNebula),
       Is_In_Asteroid_Field: () => members().some(u => u.inAsteroids),
@@ -1121,7 +1227,7 @@ export class ScriptHost {
         }
       },
       Change_Owner: o => {
-        const p = self.bystander(o && o.__player);
+        const p = self.inBattle(o && o.__player);
         if (!p) return;
         if (self.cmd.owner) return self.cmd.owner(e, p);
         for (const u of members()) u.player = p;
@@ -1156,9 +1262,15 @@ export class ScriptHost {
       },
       Cinematic_Hyperspace_In: frames => {
         w.startHyperspace(e);
+        // The engine's hyperspace-in suspends the ship's locomotor for the jump and resumes it on arrival, so a
+        // ship a script froze with Suspend_Locomotor(true) before the jump can move again afterwards (Kuat's intro
+        // brings the Sundered Heart in this way and only unfreezes it on its skip path).
         for (const u of members()) {
           u.scriptHidden = false;
-          if (u.hyper) u.hyper.f = Math.max(0, 25 - (+frames || 0));
+          if (u.hyper) {
+            u.hyper.f = Math.max(0, 25 - (+frames || 0));
+            u.hyper.resumes = true;
+          }
         }
       },
       Cancel_Hyperspace: () => {
@@ -1176,7 +1288,7 @@ export class ScriptHost {
       Hyperspace_Away: () => obj.Despawn(),
       Take_Damage: n => {
         if (self.cmd.damage) return self.cmd.damage(e, +n || 0);
-        for (const u of e.isSquad ? e.fighters.slice() : [e]) if (!u.dead) w.damage(u, +n || 0, { quiet: true });
+        for (const u of e.isSquad ? e.fighters.slice() : [e]) if (!u.dead) w.damage(u, +n || 0, { quiet: true, script: true });
       },
       Get_Parent_Mode_Object_ID: () => (typeof e.id === 'number' ? e.id : 0),
       Set_Importance: () => {},
@@ -1187,6 +1299,7 @@ export class ScriptHost {
         e.selectable = on !== false;
       },
       Despawn: () => {
+        if (e.passenger) return e.despawn(w);
         for (const u of e.isSquad ? e.fighters.slice() : [e]) w.removeUnit(u);
         if (!e.isSquad) w.handOverStation?.(e);
         if (e.isSquad) {
@@ -1368,6 +1481,9 @@ export class ScriptHost {
       };
       step();
     });
+    // The game camera's free cinematic mode (AotR's Zhar intro enters and leaves it at once): we have no such mode to
+    // enter; End_Cinematic_Mode below, or the linked presentation's, ends what the scripts started.
+    vm.global('Start_Cinematic_Mode', () => {});
     if (!this.game.setup?.linkedTactical) {
       vm.global('Fade_On', () => {});
       vm.global('Fade_Off', () => {});
@@ -1424,7 +1540,8 @@ export class ScriptHost {
       const x = this.wrap(this.of(o));
       if (x && x.Hide) x.Hide(on !== 0 && on !== false);
     });
-    vm.global('Check_Story_Flag', () => false);
+    // A story's TRIGGER_AI in a battle reaches the AI scripts of that faction here, as on the galaxy.
+    vm.global('Check_Story_Flag', (player, name, target, clear) => !!this.story?.checkAIFlag?.(player, name, target, clear));
     vm.global('Get_Story_Plot', name => this.story?.plotWrapper(name));
     vm.global('Story_Event', name => this.story?.signal('STORY_AI_NOTIFICATION', name));
     vm.global('FindPlanet', {
@@ -1483,8 +1600,13 @@ export class ScriptHost {
     vm.global('Find_All_Objects_With_Hint', (...args) =>
       args.length === 1 && typeof args[0] === 'string' ? hintedObjects(this, null, args[0]).map(o => this.wrap(o)) : undefined
     );
-    const typeOf = n => (n && n.__type) || db.type(String(n || ''));
-    const playerOf = n => (n && n.__player) || null;
+    // a map prop or land sky gets its script object when a script first asks for its type
+    const typeOf = n => {
+      const t = (n && n.__type) || db.type(String(n || ''));
+      if (t) w.revealScriptObjects?.(t);
+      return t;
+    };
+    const playerOf = n => this.present((n && n.__player) || null);
     const live = () => [...w.selectables()].filter(e => !gone(e));
     const objects = () => {
       if (this.land || !w.squads) return [...live(), ...scriptMarkers(w).filter(m => !m.dead)];
@@ -1496,7 +1618,13 @@ export class ScriptHost {
       for (const m of scriptMarkers(w)) if (!m.dead) out.push(m);
       return out;
     };
-    const ofType = (e, t) => e.type === t || e.scriptType === t || (!e.isSquad || this.land ? lead(e) && lead(e).type === t : false);
+    const ofType = (e, t) =>
+      e.type === t || e.scriptType === t || e.teamType === t || (!e.isSquad || this.land ? lead(e) && lead(e).type === t : false);
+    // for story rewards: the wrapped objects of a type, in the order Find_All_Objects_Of_Type gives them
+    this.objectsOfType = name => {
+      const t = typeOf(name);
+      return t ? objects().filter(e => ofType(e, t)).map(e => this.wrap(e)) : [];
+    };
     vm.global('Hide_Sub_Object', (o, hide, name) => {
       const e = this.of(o),
         want = String(name || '').toUpperCase(),
@@ -1591,9 +1719,16 @@ export class ScriptHost {
         this.values.set(String(k), v);
       }
     });
-    vm.global('Find_Player', name => {
+    // The local player. In multiplayer every machine has to mean the same side: the one whose campaign story asked for
+    // the battle, else the first side people play.
+    const localPlayer = () => {
+      if (!this.game.setup?.net && !this.game.lockstepBattle) return this.game.human;
+      const asked = String(this.game.setup?.linkedTactical?.player || '').toUpperCase();
+      return (asked && w.players.find(p => p.human && p.factionName.toUpperCase() === asked)) || w.players.find(p => p.human) || this.game.human;
+    };
+    const findPlayer = (this.findPlayer = name => {
       const n = String(name || '').toUpperCase();
-      if (n === 'LOCAL') return this.player(this.game.setup?.net ? w.players.find(p => p.human) || this.game.human : this.game.human);
+      if (n === 'LOCAL') return this.player(localPlayer());
       if (n === 'NEUTRAL') return this.player(w.neutral);
       if (n === 'HOSTILE' && w.hostile) return this.player(w.hostile);
       return this.player(
@@ -1603,6 +1738,7 @@ export class ScriptHost {
           (n === 'HOSTILE' ? w.neutral : null)
       );
     });
+    vm.global('Find_Player', findPlayer);
     vm.global('Evaluate_In_Galactic_Context', (name, player) => {
       const table = this.game.setup?.campaign?.galacticPerceptions,
         p = player && player.__player;
@@ -1611,9 +1747,19 @@ export class ScriptHost {
       return typeof value === 'number' ? value : undefined;
     });
     vm.global('Find_Object_Type', n => this.type(typeOf(n)));
+    // On land each soldier of a squad is an object of its own type in the original: a script that looks for the
+    // soldier's type (Geonosis's GEONOSIAN, Fondor's CIVILIAN_INDEPENDENT_AI) gets one entry for each live soldier,
+    // so its counts and caps match. The entry is the soldier's object (soldierWrap), whose orders reach its squad.
+    const soldiersOfType = (e, t) => (this.land && e.members && !ofType(e, t) ? e.members.filter(u => !u.dead && u.type === t) : []);
     vm.global('Find_First_Object', n => {
       const t = typeOf(n);
-      return t ? this.wrap(objects().find(e => ofType(e, t))) : undefined;
+      if (!t) return undefined;
+      for (const e of objects()) {
+        if (ofType(e, t)) return this.wrap(e);
+        const soldier = soldiersOfType(e, t)[0];
+        if (soldier) return this.wrap(soldier);
+      }
+      return undefined;
     });
     vm.global('Find_All_Objects_Of_Type', (a, b) => {
       const p = playerOf(a),
@@ -1625,14 +1771,16 @@ export class ScriptHost {
           .filter(e => lead(e) && hasProp(e.scriptType || lead(e).type, a) && (!of || this.owner(e) === of))
           .map(e => this.wrap(e));
       }
+      if (t) {
+        const out = [];
+        for (const e of objects()) {
+          if (ofType(e, t)) out.push(this.wrap(e));
+          else for (const soldier of soldiersOfType(e, t)) out.push(this.wrap(soldier));
+        }
+        return out;
+      }
       return objects()
-        .filter(e =>
-          t
-            ? ofType(e, t)
-            : p
-              ? this.owner(e) === p && (!cat?.length || (lead(e) && cat.some(c => lead(e).type.categories().has(c))))
-              : false
-        )
+        .filter(e => (p ? this.owner(e) === p && (!cat?.length || (lead(e) && cat.some(c => lead(e).type.categories().has(c)))) : false))
         .map(e => this.wrap(e));
     });
     const lua = vm.lua;
@@ -1640,7 +1788,7 @@ export class ScriptHost {
       const t = typeOf(vm.get(1, L)),
         where = vm.get(2, L),
         at = this.at(where),
-        p = playerOf(vm.get(3, L));
+        p = this.inBattle(playerOf(vm.get(3, L)));
       const now = () => {
         if (!t || !at || !p) return [];
         const from = this.of(where),
@@ -1679,7 +1827,7 @@ export class ScriptHost {
     const createObject = L => {
       const t = typeOf(vm.get(1, L)),
         at = this.at(vm.get(2, L)),
-        p = playerOf(vm.get(3, L));
+        p = this.inBattle(playerOf(vm.get(3, L)));
       if (!t || !at || !p) {
         vm.push(undefined, L);
         return 1;
@@ -1699,13 +1847,32 @@ export class ScriptHost {
     };
     const reinforceUnit = L => {
       const t = typeOf(vm.get(1, L)),
-        at = this.at(vm.get(2, L)),
-        p = playerOf(vm.get(3, L));
+        where = vm.get(2, L),
+        at = this.at(where),
+        p = this.inBattle(playerOf(vm.get(3, L)));
+      // With true/false for the position the unit does not drop in: it joins the player's reinforcement pool (the
+      // original puts it in the conflict's galactic fleet), for Spawn_From_Reinforcement_Pool or the player to bring in.
+      // AotR's Endor (Empire) adds the Executor this way and takes it straight out of the pool.
+      if (t && p && typeof where === 'boolean') {
+        (p.reinforcements ||= []).push(t);
+        vm.push(undefined, L);
+        return 1;
+      }
       if (!t || !at || !p) {
         vm.push(undefined, L);
         return 1;
       }
-      return whenArt(L, t, () => this.wrap(w.spawn(t, p, at.x, at.y, 0, { hyperspace: true })));
+      // The engine hands back a blocking status, not the unit: IsFinished() turns true once the unit has come in
+      // (out of hyperspace, or formed up on land) and Result() is the table of what arrived. PGSpawnUnits'
+      // ReinforceList and BlockOnCommand wait on it, and only then run the mission's callback.
+      return whenArt(L, t, () => {
+        const e = w.spawn(t, p, at.x, at.y, 0, { hyperspace: true });
+        const arrived = () =>
+          !e ||
+          gone(e) ||
+          !(e.forming || e.arriving || (e.isSquad ? e.fighters : e.members || [e]).some(u => u && u.hyper && typeof u.hyper === 'object'));
+        return this.plans.block(arrived, () => (e && !gone(e) ? [this.wrap(e)] : undefined));
+      });
     };
     createObject.__raw = reinforceUnit.__raw = true;
     vm.global('Create_Generic_Object', createObject);
@@ -1713,9 +1880,14 @@ export class ScriptHost {
     const fromPool = L => {
       const t = typeOf(vm.get(1, L)),
         at = this.at(vm.get(2, L)),
-        p = playerOf(vm.get(3, L));
+        p = this.inBattle(playerOf(vm.get(3, L)));
       const pool = p && (p.reinforcements || []),
         i = t && pool ? pool.findIndex(x => (x?.type || x) === t) : -1;
+      if (this.game.spawnFromPool) {
+        const made = t && at && p ? this.game.spawnFromPool(t, p, at) : null;
+        vm.push(made ? made.map(x => this.wrap(x)) : undefined, L);
+        return 1;
+      }
       if (!t || !at || !p || i < 0) {
         vm.push(undefined, L);
         return 1;
@@ -1735,7 +1907,7 @@ export class ScriptHost {
     fromPool.__raw = true;
     vm.global('Spawn_From_Reinforcement_Pool', fromPool);
     vm.global('Do_End_Cinematic_Cleanup', () => {
-      const local = this.game.human || w.viewer;
+      const local = localPlayer() || w.viewer;
       for (const e of [...w.selectables()]) {
         const l = lead(e);
         if (gone(e) || !l || e.inEndCinematic || l.inEndCinematic || l.player === local || !(l.maxSpeed > 0 || l.speed > 0)) continue;
@@ -2192,9 +2364,9 @@ export class ScriptHost {
         return cmd.attack(us, t, hp, through);
       };
     if (cmd.guard)
-      out.guard = (us, t, through) => {
-        if (D.on) log('guard', us, 'guard ' + nameOf(t));
-        return cmd.guard(us, t, through);
+      out.guard = (us, t, through, spot) => {
+        if (D.on) log('guard', us, 'guard ' + (t ? nameOf(t) : targetOf(spot)));
+        return cmd.guard(us, t, through, spot);
       };
     if (cmd.stop)
       out.stop = us => {
@@ -2258,7 +2430,7 @@ export class ScriptHost {
             this.errors.set(name + '.On_Unit_Service', r.error);
             break;
           }
-          if (e.order && e.order !== before) {
+          if (this.freeStoreOrdered(e, before)) {
             e.order.fs = true;
             e.fsKind = e.order.kind;
           }
@@ -2272,6 +2444,14 @@ export class ScriptHost {
       return;
     }
     this.add(inst);
+  }
+
+  // Whether On_Unit_Service gave the unit its orders. A land squad's order is worked out afresh on every read, so
+  // there it is the step from idle to busy; a unit that kept its own orders (a guard post) stays out of the free store.
+  freeStoreOrdered(e, before) {
+    if (!e.order) return false;
+    if (!this.land) return e.order !== before;
+    return (!before || before.kind === 'idle') && e.order.kind !== 'idle';
   }
 
   freeStoreWrap(inst) {
@@ -2292,7 +2472,7 @@ export class ScriptHost {
       const type = e.scriptType || e.type,
         name = type.str('Lua_Script');
       if (!name || this.inert.has(type)) continue;
-      this.add({ e, name, key: name.toUpperCase(), state: 'new', next: 0, prox: [], events: [], values: new Map(), exit: false });
+      e.ownScript = this.add({ e, name, key: name.toUpperCase(), state: 'new', next: 0, prox: [], events: [], values: new Map(), exit: false });
     }
   }
 
@@ -2456,26 +2636,100 @@ export class ScriptHost {
   // fighters, not the squadrons: SLAVE_I.LUA ("Don't track sub-squadron individuals") and the FoC hero
   // scripts turn a fighter or bomber into its squadron with Get_Parent_Object(). Land still reports the
   // squads or companies of world.selectables(). In space the units come from the unit grid, in world order.
-  queueProximity(inst, prox) {
+  //
+  // The engine calls the callbacks there and then, inside the object's Service_Wrapper(): PGBASE's PumpEvents
+  // services every Register_Prox object (Process_Proximities) and the script's own Object before it marks the thread
+  // as pumping, and each callback is a protected call of its own, so its error ends that callback only.
+  //
+  // A callback that sleeps cannot yield out of that protected call in the engine. The stock scripts avoid it: the
+  // Sleeps of M04's Prox_StartDestroyers_B and M06's PROX_Dialog_Prison01_Frontdoor are commented out, and the other
+  // callbacks hand waits to Create_Thread or Register_Timer. Coruscant's Prox_AdeptsTaunts still sleeps until its
+  // chatter ends. Here such a callback goes on as a thread of the script, with its own ThreadValues, and its prox
+  // fires no more callbacks until it ends. Run from the GetEvent queue instead, it set the pumping thread's
+  // InPumpEvents and ended the mission's main thread.
+  serviceProximity(e) {
+    const inst = this.current;
+    if (!inst || !inst.prox?.length || gone(e)) return;
+    const running = inst.running;
+    try {
+      for (const prox of inst.prox.filter(p => p.of === e && !p.busy)) {
+        for (const o of this.proximityHits(prox)) {
+          if (gone(e) || !inst.prox.includes(prox) || prox.busy) break;
+          const t = this.vm.threadOf(prox.fn, inst.name + ' (proximity)');
+          if (!t) break;
+          t.id = ++inst.threadIds;
+          t.values = new Map();
+          inst.running = t;
+          const r = this.vm.resume(t, this.wrap(e), this.wrap(o));
+          if (r.done) {
+            if (r.error) this.errors.set(inst.name + ' (proximity)', r.error);
+            this.vm.free(t.ref);
+            continue;
+          }
+          prox.busy = t;
+          t.prox = prox;
+          inst.threads.push(t);
+        }
+      }
+    } finally {
+      inst.running = running;
+    }
+  }
+  // The engine's area watch asks the object grid for every object whose bounding box meets a box reaching the range
+  // out from the watched object on each axis, so a ship counts once its hull edge is that close, not its centre
+  // (Kessel's prisoner shuttles are rescued by the Sundered Heart coming alongside, 75 from the shuttle). On land
+  // the objects found are the soldiers themselves, each reported on its own.
+  proximityHits(prox) {
     const w = this.world,
-      centre = prox.of;
-    const take = o => {
-      if (o === centre || gone(o) || (prox.who && o.player !== prox.who) || dist(o, centre) > prox.range) return;
-      inst.events.push({ fn: prox.fn, params: [this.wrap(centre), this.wrap(o)] });
+      centre = prox.of,
+      r = prox.range;
+    const inBox = o => {
+      const hl = o.halfLen ?? o.radius ?? 0,
+        hw = o.halfWid ?? o.radius ?? 0,
+        c = Math.abs(Math.cos(o.heading || 0)),
+        s = Math.abs(Math.sin(o.heading || 0));
+      return Math.abs(o.x - centre.x) <= r + c * hl + s * hw && Math.abs(o.y - centre.y) <= r + s * hl + c * hw;
     };
+    const take = o => {
+      if (o === centre || gone(o) || (prox.who && o.player !== prox.who)) return;
+      if (this.land && o.members?.length && !o.mapMarker && o.members.some(u => this.isSoldier(u))) {
+        for (const u of o.members) if (!u.dead && u !== centre && inBox(u)) hits.push(u);
+        return;
+      }
+      if (inBox(o)) hits.push(o);
+    };
+    const hits = [];
     if (typeof w.near !== 'function' || !w.squads) {
       for (const o of w.selectables()) take(o);
-      return;
+      return hits;
     }
     const own = centre.isSquad ? centre.fighters : null;
-    for (const unit of w.near(centre, prox.range, (this.proximityNear ||= [])))
+    for (const unit of w.near(centre, r * Math.SQRT2 + 200, (this.proximityNear ||= [])))
       if (unit.dead) continue;
       else if (unit.squad) {
         if (!unit.squad.dead && !(own && own.includes(unit))) take(unit);
       } else if (unit.selectable && !(unit.isPad && unit.padChild)) take(unit);
+    return hits;
   }
 
   service(inst) {
+    const t0 = performance.now();
+    try {
+      this.serviceStep(inst);
+    } finally {
+      const ms = performance.now() - t0;
+      if (ms > 200) {
+        const w = this.world,
+          err = this.errors.get(inst.name) || this.errors.get(inst.name + ' (thread)'),
+          e = { script: inst.name, ms: Math.round(ms), time: Math.round(w.time), units: w.units.length, squads: w.squads ? w.squads.length : 0, error: err ? String(err).slice(0, 1500) : null };
+        this.slow.push(e);
+        if (this.slow.length > 20) this.slow.shift();
+        console.warn('Slow script step', JSON.stringify(e));
+      }
+    }
+  }
+
+  serviceStep(inst) {
     const vm = this.vm,
       w = this.world,
       e = inst.e;
@@ -2490,27 +2744,37 @@ export class ScriptHost {
         inst.next = clock + 0.1;
         return;
       }
-    } else for (const p of inst.prox) if (!gone(p.of)) this.queueProximity(inst, p);
+    }
     if (inst.poll && !inst.pollEachStep) inst.poll();
     this.current = inst;
     let r;
     try {
       if (inst.fs && w.time < inst.mainAt) r = { done: false };
       else {
+        const waits = vm.requireWaits;
+        // a failing call in a story script (a mod's broken event handler) is skipped and the script goes on
+        if (inst.thread && inst.story) inst.thread.isolate = true;
         r = inst.thread ? vm.resume(inst.thread) : { done: false };
+        this.reportSkipped(inst, r.skipped);
+        // The main thread stopped in a require whose file is still on its way: in the engine that code
+        // runs at once, so try again next step instead of a whole service interval later.
+        inst.loading = !r.done && vm.requireWaits !== waits;
         if (inst.fs) inst.mainAt = w.time + inst.mainEvery;
       }
       if (!inst.blocked)
         for (const t of inst.threads.slice()) {
           if (t.blocked && !t.blocked.ready) continue;
           inst.running = t;
+          if (inst.story) t.isolate = true;
           const tr = vm.resume(t, t.arg);
           inst.running = null;
+          this.reportSkipped(inst, tr.skipped);
           if (tr.error && tr.error.includes('@@need')) {
             r = { done: true, error: tr.error };
             break;
           }
           if (tr.done || tr.value === false) {
+            if (t.prox) t.prox.busy = null;
             if (tr.error && !inst.exit) this.errors.set(inst.plan ? inst.name : inst.name + ' (thread)', tr.error);
             vm.free(t.ref);
             inst.threads = inst.threads.filter(x => x !== t);
@@ -2541,6 +2805,23 @@ export class ScriptHost {
       this.drop(inst);
       inst.state = 'over';
     }
+    if (inst.loading && inst.state === 'run') inst.next = clock;
+  }
+
+  // Each failed call once per script, so a handler that fails on every service doesn't flood the log.
+  reportSkipped(inst, skipped) {
+    if (!skipped) return;
+    const seen = (this.skippedSeen ||= new WeakMap()).get(inst) || new Set();
+    this.skippedSeen.set(inst, seen);
+    for (const s of skipped) {
+      const key = s.call + ' ' + s.error;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.errors.set(inst.name + ' (skipped ' + s.call + ')', s.text);
+      console.error(
+        'Story script ' + inst.name + ': the call into ' + s.call + ' from ' + s.from + ' failed and was skipped, the script goes on: ' + s.text
+      );
+    }
   }
 
   async prime() {
@@ -2569,6 +2850,14 @@ export class ScriptHost {
       }
       if (!waiting) break;
     }
+    // Scripts that stopped in a require get their files and carry on before the battle starts, as the
+    // engine runs every object's script on creation.
+    for (let round = 0; round < 32; round++) {
+      const loading = mine.filter(inst => inst.state === 'run' && inst.loading);
+      if (!loading.length) break;
+      while (this.fetching) await new Promise(r => setTimeout(r, 10));
+      for (const inst of loading) if (inst.state === 'run') this.service(inst);
+    }
   }
 
   update(dt) {
@@ -2585,7 +2874,7 @@ export class ScriptHost {
     for (let i = 0; i < n; i++) {
       const inst = list[(first + i) % n];
       if (budget < Infinity && performance.now() - t0 > budget) break;
-      if (inst.story || (w.aiSuspended && (inst.plan || inst.fs))) continue;
+      if (inst.story || ((w.aiSuspended || this.commanderIdle?.(inst.player || inst.ai?.player)) && (inst.plan || inst.fs))) continue;
       if (inst.state === 'new') {
         if (started < 2 && !this.fetching && this.start(inst)) {
           started++;

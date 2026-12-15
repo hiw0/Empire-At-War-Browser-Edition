@@ -92,7 +92,7 @@ export class UnitPoses {
       values[row + CURRENT + 2] = unit.z;
       values[row + CURRENT + HEADING] = unit.heading;
       values[row + CURRENT + ROLL] = roll;
-      if (!unit.isFighter) continue;
+      // Fighters climb and dive; in Battlefront mode capital ships pitch their nose too, so every unit keeps its pitch.
       const pitch = unit.pitch || 0;
       values[row + PREVIOUS_PITCH] = first ? pitch : values[row + CURRENT_PITCH];
       values[row + CURRENT_PITCH] = pitch;
@@ -107,13 +107,14 @@ export class UnitPoses {
   }
 
   // Before a frame is drawn: every unit that moved is put the given part of the way from its previous step pose to
-  // its current one, and listed in shown. Its true pose is kept for settle.
-  present(units, part, shown) {
+  // its current one, and listed in shown. Its true pose is kept for settle. Units in skip move on the page's own
+  // clock (the craft a multiplayer page flies itself) and are left where they are.
+  present(units, part, shown, skip = null) {
     const values = this.values,
       owners = this.owners;
     for (let i = 0; i < units.length; i++) {
       const unit = units[i];
-      if (unit.dead) continue;
+      if (unit.dead || (skip !== null && skip.has(unit))) continue;
       const slot = unit.poseSlot;
       if (!(slot >= 0) || owners[slot] !== unit) continue;
       const row = slot * ROW;

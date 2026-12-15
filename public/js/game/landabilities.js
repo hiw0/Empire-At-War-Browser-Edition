@@ -2,6 +2,7 @@ import { db } from '../gamedata.js';
 import { hardpointModes } from './firemodes.js';
 import { simRandom } from './simrandom.js';
 import { abilityLocked } from './blackmarket.js';
+import { powerSwitchedOff } from './battlepowers.js';
 import { swapped } from './weaponswap.js';
 import { MOD } from './combatmods.js';
 import { abilityText } from './abilitytext.js';
@@ -243,17 +244,15 @@ export function setSide(world, q, side, dieAfter = 0) {
 
 export const blastFactor = (d, r, tiers) => (tiers > 0 ? Math.max(0, Math.min(1, 1 - Math.floor((d * tiers) / r) / (tiers + 1))) : 1);
 
-export function blast(world, P, x, y, side, on = null) {
+export function blast(world, P, x, y, side, on = null, { skipStun = false, shot = null } = {}) {
   if (!P) return;
-  const at = { x, y, z: world.groundZ(x, y) };
-  fx(
-    world,
-    P.str('Projectile_Lifetime_Detonation_Particle') ||
+  const at = { x, y, z: shot?.z ?? world.groundZ(x, y) };
+  const particle = shot
+    ? P.str('Projectile_' + (shot.struck ? 'Object' : shot.ground ? 'Ground' : 'Lifetime') + '_Detonation_Particle')
+    : P.str('Projectile_Lifetime_Detonation_Particle') ||
       P.str('Projectile_Ground_Detonation_Particle') ||
-      P.str('Projectile_Object_Detonation_Particle'),
-    at,
-    4
-  );
+      P.str('Projectile_Object_Detonation_Particle');
+  fx(world, particle, at, shot ? 0 : 4);
   sound(world, P.str('Projectile_SFXEvent_Detonate'), at);
   const foes = (r, pred) => near(world, x, y, r, u => !world.ally(u.side, side) && pred(u));
   if (P.bool('Projectile_Convert_Enemy_On_Detonation')) {
@@ -267,7 +266,7 @@ export function blast(world, P, x, y, side, on = null) {
       setSide(world, q, side, m ? m.type.num('Converted_To_Enemy_Die_Time_Seconds', 60) : 60);
     }
   }
-  if (P.bool('Projectile_Stun_On_Detonation')) {
+  if (!skipStun && P.bool('Projectile_Stun_On_Detonation')) {
     const cats = names(P.str('Projectile_Stun_Victims_Category_Mask')),
       types = names(P.str('Projectile_Stun_Victims_Unit_Types'));
     for (const u of foes(P.num('Projectile_Stun_Radius', 100), u => fits(u, cats, types))) {
@@ -302,6 +301,7 @@ export function blast(world, P, x, y, side, on = null) {
   const dmg = P.num('Projectile_Blast_Area_Damage', 0),
     r = P.num('Projectile_Blast_Area_Range', 0);
   if (dmg > 0 && r > 0) {
+    if (world.onBlast) world.onBlast(x, y, at.z, r, P, null, null);
     const tiers = P.bool('Projectile_Blast_Area_Dropoff') ? Math.max(1, P.num('Projectile_Blast_Area_Dropoff_Tiers', 3)) : 0;
     const inner = P.str('Internal_Damage_Type').trim();
     for (const u of near(world, x, y, r, u => world.blastReaches(u, side, P))) {
@@ -426,6 +426,9 @@ export function useAbility(world, q, kind, tgt = null) {
     c = casterOf(q, kind);
   if (!c) return 'Not available';
   if (abilityLocked(world.campaign, def, world.marketOf(q))) return 'Must be bought on the Black Market';
+  // Battlefront has no Take Cover: soldiers' damage is the same for everyone.
+  if (world.shooter && kind === 'SPREAD_OUT' && !st.active) return 'Not available';
+  if (world.powerOverrides && [q.type, c.type].some(t => powerSwitchedOff(world, world.factions?.[q.side], t, def))) return 'Not available';
   if (FORCE.has(kind) && c.noForce > world.time) return 'The Force cannot be used here';
   if (def.toggle && kind === 'DEPLOY' && st.active && q.members.some(u => u.padSite && (u.padSite.structure || u.padSite.building)))
     return 'Something stands on it';
@@ -1055,10 +1058,10 @@ function start(world, q, st, c, tgt) {
     case 'TARGETED_HACK': {
       fx(world, sv('Bribed_Effect'), t, t.aimZ + sn('Effect_Z_Offset', 0));
       if (kind === 'TACTICAL_BRIBE') {
-        for (const u of t.squad.members) {
-          u.bribed = true;
-          fx(world, sv('Bribed_Effect_Small'), u, u.aimZ || 0);
-        }
+        // the engine puts both effects on the unit the bribe was aimed at, the small one at its feet, not one on
+        // every member of its squad
+        fx(world, sv('Bribed_Effect_Small'), t, 0);
+        for (const u of t.squad.members) u.bribed = true;
         const cloak = q.abilityState('STEALTH');
         if (cloak && cloak.active) finish(world, q, cloak);
       }
@@ -1076,6 +1079,8 @@ function start(world, q, st, c, tgt) {
       blast(world, def.blast, c.x, c.y, side);
       break;
     case 'MAXIMUM_FIREPOWER': {
+      // the one thing besides a script that lifts Prevent_Opportunity_Fire in the original game
+      c.noOpportunity = false;
       const P = db.type(ab.val('Projectile_Types_Override'));
       fx(world, sv('Owner_Particle_Effect'), c, c.aimZ);
       if (P && c.weapon && !c.fullPower) {
@@ -1622,10 +1627,8 @@ export function aiAbilities(world, q, bribeScore = null) {
       if (want !== st.active && !(want && c.path.length)) useAbility(world, q, def.kind);
       continue;
     }
-    if (def.kind === 'HUNT') {
-      if (!st.active) useAbility(world, q, def.kind);
-      continue;
-    }
+    // The engine's AI never switches HUNT on: only the player, a script or the ability's Active_By_Default does.
+    if (def.kind === 'HUNT') continue;
     if (def.kind === 'PLACE_REMOTE_BOMB') {
       if (!st.active && st.cooldown <= 0 && fighting && dist(c, fighting.target) <= def.range && dist(c, fighting.target) >= def.minRange)
         useAbility(world, q, def.kind, { x: fighting.target.x, y: fighting.target.y, unit: fighting.target });

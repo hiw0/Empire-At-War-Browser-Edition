@@ -8,6 +8,14 @@ import { leaveTo } from '../leaveguard.js';
 import { DYNAMIC_SIZES, isDynamic, dynamicSize, resizeDynamic, liveMaps, seedBar, dockSeedBar } from './dynamicmap.js';
 
 const T = (id, fallback) => db.t(id) || fallback;
+
+// Skirmish starting credits range: GameConstants Min_/Max_Skirmish_Credits, with the maximum never below 15,000.
+export function skirmishCreditRange() {
+  const lo = Math.max(0, db.constants?.num('Min_Skirmish_Credits', 2000) ?? 2000),
+    hi = Math.max(15000, lo + 1000, db.constants?.num('Max_Skirmish_Credits', 15000) ?? 15000),
+    step = [500, 1000, 2500, 5000, 10000, 25000, 50000, 100000].find(n => (hi - lo) / n <= 400) || 250000;
+  return { lo, hi, step };
+}
 const POP_MAX = 10000,
   POP_STEP = 50,
   SETUP_KEY = 'swr-skirmish-setup';
@@ -342,7 +350,7 @@ export async function openLobby({
   });
   note = document.createElement('div');
   note.className = 'dlg-txt';
-  note.style.cssText = 'position:absolute;left:230px;top:362px;width:480px;text-align:center;color:#ff6a5a;font-size:11px';
+  note.style.cssText = `position:absolute;left:${230 * dlg.kx}px;top:362px;width:${480 * dlg.kx}px;text-align:center;color:#ff6a5a;font-size:11px`;
   dlg.el.appendChild(note);
   const startBtn = dlg.def.controls.find(c => c.id === 'IDC_SKIRMISH_START_GAME_BUTTON'),
     opt = dlg.def.controls.find(c => c.id === 'IDC_SELECT_OPTIONS');
@@ -415,15 +423,15 @@ export async function openLobby({
   return true;
 }
 
-export async function advancedOptions(st) {
+export async function advancedOptions(st, { multiplayer = false } = {}) {
   const dlg = await openDialog('IDD_INTERNET_STAGING_DIALOG_ADVANCED_SKIRMISH_OPTIONS');
   if (!dlg) return;
   if (typeof st.shooter !== 'boolean') st.shooter = !!globalThis.shooterMode;
   const was = { ...st };
-  const LO = 2000,
-    HI = 15000,
-    toV = c => (c - LO) / (HI - LO),
-    toC = v => Math.round((LO + v * (HI - LO)) / 500) * 500;
+  const { lo: LO, hi: HI, step: STEP } = skirmishCreditRange(),
+    toV = c => Math.min(1, Math.max(0, (c - LO) / (HI - LO))),
+    toC = v => Math.min(HI, Math.max(LO, LO + Math.round((v * (HI - LO)) / STEP) * STEP));
+  st.credits = toC(toV(st.credits));
   const show = () => {
     dlg.slider('IDC_SKIRMISH_CREDITS_SLIDER', toV(st.credits), v => {
       st.credits = toC(v);
@@ -465,8 +473,8 @@ export async function advancedOptions(st) {
   const like = dlg.def.controls.find(c => c.id === 'IDC_ALLOW_HEROES');
   const fog = dlg.ctl('IDC_ALLOW_HEROES').cloneNode(true);
   fog.classList.remove('off', 'on');
-  fog.style.left = like.x + 300 + 'px';
-  fog.style.width = '220px';
+  fog.style.left = like.x + 300 * dlg.kx + 'px';
+  fog.style.width = 220 * dlg.kx + 'px';
   fog.lastChild.textContent = 'Fog of War';
   fog.onclick = () => {
     st.fog = !st.fog;
@@ -475,13 +483,44 @@ export async function advancedOptions(st) {
   dlg.el.appendChild(fog);
   const gun = fog.cloneNode(true);
   gun.style.top = parseFloat(fog.style.top || like.y) + 30 + 'px';
-  gun.lastChild.textContent = 'Battlefront mode (land)';
+  gun.lastChild.textContent = 'Battlefront mode';
   gun.classList.toggle('on', !!st.shooter);
+  // multiplayer: the host may keep the game listed and open while the battle runs
+  const hot = multiplayer ? fog.cloneNode(true) : null;
+  const showHot = () => {
+    if (!hot) return;
+    hot.classList.toggle('on', !!st.hotjoin);
+  };
   gun.onclick = () => {
     st.shooter = !st.shooter;
     gun.classList.toggle('on', st.shooter);
+    showHot();
   };
   dlg.el.appendChild(gun);
+  if (hot) {
+    hot.style.top = parseFloat(gun.style.top) + 30 + 'px';
+    hot.lastChild.textContent = 'Hot join';
+    hot.title = 'Keep the game listed during the battle: players take the open slots and load straight into it';
+    hot.onclick = () => {
+      st.hotjoin = !st.hotjoin;
+      showHot();
+    };
+    dlg.el.appendChild(hot);
+    showHot();
+  }
+  // multiplayer: the host may let every player use the console cheats
+  const cheats = multiplayer ? fog.cloneNode(true) : null;
+  if (cheats) {
+    cheats.style.top = parseFloat(hot.style.top) + 30 + 'px';
+    cheats.lastChild.textContent = 'Cheats';
+    cheats.title = 'Every player may use the console cheats (` opens the console, "cheats" lists them)';
+    cheats.classList.toggle('on', !!st.cheats);
+    cheats.onclick = () => {
+      st.cheats = !st.cheats;
+      cheats.classList.toggle('on', st.cheats);
+    };
+    dlg.el.appendChild(cheats);
+  }
   show();
   return new Promise(done => {
     dlg.on('IDC_BUTTON_ACCEPT', () => {
@@ -495,11 +534,15 @@ export async function advancedOptions(st) {
       done(false);
     });
     dlg.on('IDC_DEFAULTS_BUTTON', () => {
-      st.credits = 6000;
+      st.credits = toC(toV(6000));
       st.popCap = 0;
       st.fog = true;
       st.shooter = false;
+      st.hotjoin = false;
+      st.cheats = false;
       gun.classList.toggle('on', false);
+      cheats?.classList.toggle('on', false);
+      showHot();
       show();
     });
   });

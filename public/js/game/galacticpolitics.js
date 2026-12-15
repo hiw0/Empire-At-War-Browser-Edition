@@ -1,6 +1,8 @@
 import { db } from '../gamedata.js';
 import { adjustCredits } from './galacticeconomy.js';
 import { planetPolitics } from './planetstats.js';
+import { shipOwner } from './galacticowner.js';
+import { strategicStealth } from './galacticfog.js';
 
 const key = s => String(s || '').toUpperCase();
 const ability = (type, tag) => type?.sub('Abilities').flatMap(a => a.all(tag)) || [];
@@ -39,7 +41,10 @@ export function presenceController(g, p, orbit) {
     const q = p.production?.[k]?.[0];
     if (q?.owner) return { owner: q.owner, by: 'production' };
   }
-  if (!surfaceReachable(p)) for (const f of orbit || []) if (f.owner && live(f.units)) return { owner: f.owner, by: 'orbit' };
+  // A stealthed fleet holds no planet: TR's Custom GC parks its stealthed setup markers over space-only planets, and the
+  // original leaves those planets neutral.
+  if (!surfaceReachable(p))
+    for (const f of orbit || []) if (f.owner && f.units.some(u => u && !u.dead && !strategicStealth(u, f.owner))) return { owner: f.owner, by: 'orbit' };
   if (!p.destroyed && retainsResidualInfluence(p.type) && p.owner) return { owner: p.owner, by: 'residual' };
   const leaning = Math.max(0, Math.min(5, planetPolitics(p))),
     faction = db.faction(p.type.str('Political_Faction').trim());
@@ -126,7 +131,7 @@ export function politicalGoal(g, p, orbit, by = null) {
   for (const f of orbit || [])
     for (const u of f.units) {
       const v = (u.carries || u.type).num('Political_Control', 0);
-      ships += key(f.owner) === key(owner) ? v : -v;
+      ships += key(shipOwner(u, f)) === key(owner) ? v : -v;
     }
   const level = Math.max(
     Math.min(5, p.groundStructures.filter(u => key(u.owner) === key(owner)).length),
@@ -198,6 +203,9 @@ function captureBonus(g, planet, faction) {
 let controllerListener = null;
 export function onControllerChange(fn) {
   controllerListener = fn;
+  return () => {
+    if (controllerListener === fn) controllerListener = null;
+  };
 }
 
 export const politicallyHeld = p => (p.politicalValue ?? 1) > 0;

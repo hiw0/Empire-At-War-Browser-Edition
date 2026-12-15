@@ -2,6 +2,7 @@ import { panelOffer, closeOffer } from './panelside.js';
 import { Lockstep, TURN } from './netgame.js';
 import { ticker } from '../net.js';
 import { simRandomState } from './simrandom.js';
+import { galaxyPart } from './desyncreport.js';
 import { db } from '../gamedata.js';
 import { snapshot, putSave } from './savegame.js';
 import { embarkLayoutCompany, landLayoutCompany } from './baselayoutdata.js';
@@ -14,19 +15,32 @@ import { sabotageStructure } from './galacticsabotage.js';
 import { completePurchase } from './blackmarket.js';
 import { locateRecord } from './galacticsell.js';
 import { isRaidForce } from './raid.js';
-import { setPopCaps } from './campaignsettings.js';
+import { setPopCaps, setBattlefront } from './campaignsettings.js';
+import { galacticCheat } from './cheats.js';
+import { raiseTech } from './galacticproduction.js';
+import { placeStartingForce } from './galaxy.js';
+import { announceAutosave } from './galacticautosave.js';
 
 export const GTICK = 1 / 30;
 const key = x => String(x || '').toUpperCase();
 
-export function galaxyHash(game) {
+// keep (a desync check turn): also a hash of each part on its own (the time and random numbers, each player, planet
+// and fleet), so a desync report can name what differed; the whole hash stays the same either way
+export function galaxyHash(game, keep = null) {
   const g = game.galaxy;
-  let h = 0x811c9dc5 | 0;
+  let h = 0x811c9dc5 | 0,
+    p = 0,
+    part = null;
   const f64 = new Float64Array(1),
     u32 = new Uint32Array(f64.buffer);
-  const mixInt = v => {
-    h = Math.imul(h ^ (v | 0), 0x01000193);
-  };
+  const mixInt = keep
+    ? v => {
+        h = Math.imul(h ^ (v | 0), 0x01000193);
+        p = Math.imul(p ^ (v | 0), 0x01000193);
+      }
+    : v => {
+        h = Math.imul(h ^ (v | 0), 0x01000193);
+      };
   const mix = v => {
     f64[0] = v || 0;
     mixInt(u32[0]);
@@ -37,29 +51,44 @@ export function galaxyHash(game) {
     mixInt(s.length);
     for (let i = 0; i < s.length; i++) mixInt(s.charCodeAt(i));
   };
+  const begin = label => {
+    if (!keep) return;
+    if (part !== null) {
+      keep.ids.push(part);
+      keep.hs.push(p >>> 0);
+    }
+    part = label;
+    p = 0x811c9dc5 | 0;
+  };
+  begin('time');
   mix(g.time);
   for (const x of simRandomState()) mixInt(x);
-  for (const p of g.players) {
-    mixStr(p.faction);
-    mix(p.credits);
-    mixInt(p.tech);
-    mixStr(p.ai);
+  if (game.battles?.galacticRandom) mixInt(game.battles.galacticRandom.state);
+  for (const pl of g.players) {
+    begin(galaxyPart.player(pl));
+    mixStr(pl.faction);
+    mix(pl.credits);
+    mixInt(pl.tech);
+    mixStr(pl.ai);
   }
-  for (const p of g.planets) {
-    mixStr(p.owner);
-    mixStr(p.station?.name);
-    mixInt(p.spaceLevel);
-    mixInt(p.garrison.length);
-    mixInt(p.groundStructures.length);
-    mixInt(p.orbitalStructures.length);
+  for (const pl of g.planets) {
+    begin(galaxyPart.planet(pl));
+    mixStr(pl.owner);
+    mixStr(pl.station?.name);
+    mixInt(pl.spaceLevel);
+    mixInt(pl.garrison.length);
+    mixInt(pl.groundStructures.length);
+    mixInt(pl.orbitalStructures.length);
     for (const k of ['space', 'ground'])
-      for (const q of p.production[k]) {
+      for (const q of pl.production[k]) {
         mixStr(q.type?.name);
         mix(q.left);
       }
   }
+  begin('fleet count');
   mixInt(g.fleets.length);
-  for (const f of g.fleets) {
+  g.fleets.forEach((f, i) => {
+    begin(galaxyPart.fleet(f, i));
     mixInt(f.nid);
     mixStr(f.owner);
     mixInt(f.planet);
@@ -70,7 +99,8 @@ export function galaxyHash(game) {
       mix(f.pos[0]);
       mix(f.pos[1]);
     }
-  }
+  });
+  begin(null);
   return h >>> 0;
 }
 
@@ -196,6 +226,14 @@ export function runCommand(game, faction, cmd) {
     own = f => f && key(f.owner) === key(faction);
   if (!validCommand(cmd)) return {};
   switch (cmd.c) {
+    case 'autosaved': {
+      // view only: the host's autosave went through; nothing in the galaxy changes
+      const host = (game.setup?.players || []).find(p => p.human && p.peer === 0);
+      if (!host || key(host.faction) === key(faction)) announceAutosave(game, faction);
+      return {};
+    }
+    case 'cheat':
+      return galacticCheat(game, faction, cmd, { raiseTech, placeStartingForce });
     case 'move': {
       const f = fleetOf(g, cmd.f);
       // the sender's route only: a peer finding its own would read its own fog of war and could disagree
@@ -203,7 +241,10 @@ export function runCommand(game, faction, cmd) {
       const hero = cmd.ability ? fromRecordRef(g, cmd.ability) : null;
       if (game.moveFleet(f, cmd.to, Number.isInteger(cmd.slot) ? cmd.slot : null, Array.isArray(cmd.path) ? cmd.path : null)) {
         if (cmd.raid) f.raid = cmd.to;
-        if (hero && f.units.includes(hero)) hero.pendingAbility = cmd.to;
+        if (hero && f.units.includes(hero)) {
+          hero.pendingAbility = cmd.to;
+          hero.pendingAbilityBy = game.actingPid;
+        }
       }
       return {};
     }
@@ -308,6 +349,8 @@ export function runCommand(game, faction, cmd) {
       return done ? { ok: true } : {};
     }
     case 'save': {
+      // every machine runs the order at the same step, so each finishes the galactic AI's half-made choices here
+      game.ai?.goals?.finishSelections();
       const mine = game.actingPid === game.localPid,
         name = String(cmd.name || '').slice(0, 64);
       // another player's saves are written here at most every 30 seconds: each one serializes the whole galaxy
@@ -357,6 +400,12 @@ export function runCommand(game, faction, cmd) {
       // the GC Settings menu: in multiplayer only the host's change counts, so every peer fights with the same caps
       if (game.net && game.actingPid !== game.net.lock?.hostPlayer) return {};
       setPopCaps(g, { landPopCap: cmd.land, spacePopCap: cmd.space });
+      return { ok: true };
+    }
+    case 'battlefront': {
+      // the host's Battlefront switches (Options, Tweaks) for the campaign's next battles; the running one keeps its own
+      if (game.net && game.actingPid !== game.net.lock?.hostPlayer) return {};
+      setBattlefront(game.setup, cmd);
       return { ok: true };
     }
   }
@@ -412,7 +461,8 @@ export class GalacticNet {
     this.owed = Math.min(this.owed + (g.paused ? 0 : real), (4 + behind * TURN) * GTICK);
     if (behind > 1) this.owed = Math.max(this.owed, Math.min(behind, 3) * GTICK);
     const t0 = performance.now();
-    let held = null;
+    let held = null,
+      ran = 0;
     while (this.owed >= GTICK) {
       held = this.loading();
       if (held || !L.step()) break;
@@ -422,10 +472,13 @@ export class GalacticNet {
       }
       g.netStep(GTICK * g.speed);
       L.stepped();
+      ran++;
       this.owed -= GTICK;
       if (performance.now() - t0 > 60) break;
     }
     L.frame(this.owed / GTICK, 1, held, performance.now() - t0);
+    // between ticks, so the host's snapshot is of a whole tick; the others only hear of it by the 'autosaved' command
+    if (ran && this.host && !g.paused) g.autosave?.step(ran * GTICK);
     if (L.started && !g.paused && this.owed >= 2 * GTICK) {
       if ((this.stalled += real) > 2 && !this.stallSaid) {
         this.stallSaid = true;
