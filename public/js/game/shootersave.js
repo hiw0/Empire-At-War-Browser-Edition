@@ -288,7 +288,6 @@ export function restoreShooter(sh, s, thing, squads) {
     }
   }
 
-  // The ships stay where they were, rather than be placed again from homes that may have changed hands.
   // spawn protection still running: firing must still end it (the land save keeps only the invulnerability)
   for (const [r, left, was] of Array.isArray(s.safe) ? s.safe : []) {
     const u = unit(r);
