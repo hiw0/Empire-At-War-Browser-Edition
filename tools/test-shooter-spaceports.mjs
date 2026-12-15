@@ -13,7 +13,8 @@ const THREE = await import('three');
 const { db } = await import('../public/js/gamedata.js');
 const { World } = await import('../public/js/game/sim.js');
 const { SpaceShooter } = await import('../public/js/game/spaceshooter.js');
-const { routedPart, partLoss } = await import('../public/js/game/spaceports.js');
+const { SpaceDirector } = await import('../public/js/game/spacefleet.js');
+const { routedPart, partLoss, fixedFleets } = await import('../public/js/game/spaceports.js');
 
 // damage tables are not loaded here: every damage type does full damage
 db.armorMod ??= new Map();
@@ -300,6 +301,70 @@ const shooter = (o = {}) => {
   s.crashed = killer;
   for (let i = 0; i < 100; i++) s.deadCamera(1 / 30);
   assert(toward().dot(s.deathPos.clone().sub(cam.position).normalize()) > 0.999, 'no kill cam on a collision');
+}
+
+// 4. Instant and Combined battles keep the fleets that came, as galactic conquest does: no refill, waves, warships
+// from nothing or ticket victory. Skirmish still refills.
+{
+  assert.equal(fixedFleets({}), false);
+  assert.equal(fixedFleets(null), false);
+  assert.equal(fixedFleets({ campaign: {} }), true);
+  assert.equal(fixedFleets({ instant: { armies: [] } }), true);
+  assert.equal(fixedFleets({ instant: {}, combined: { land: 'x.ted' } }), true);
+  const run = setup => {
+    const w = { time: 100, units: [], squads: [], players: [] },
+      D = new SpaceDirector({ game: { setup, speed: 1 }, world: w, cfg: {} }),
+      calls = [];
+    for (const k of [
+      'fill',
+      'navy',
+      'waves',
+      'levelUp',
+      'refreshCrafts',
+      'outOfTickets',
+      'countCraft',
+      'pace',
+      'split',
+      'organize',
+      'taskForces'
+    ])
+      D[k] = () => calls.push(k);
+    D.sides = new Map();
+    D.step(1 / 30);
+    return { D, w, calls };
+  };
+  for (const setup of [{ instant: { armies: [] } }, { instant: {}, combined: { land: 'x.ted' } }, { campaign: {} }]) {
+    const { D, w, calls } = run(setup);
+    assert.equal(D.conquest, true);
+    for (const k of ['fill', 'navy', 'waves', 'levelUp', 'outOfTickets']) assert(!calls.includes(k), `${JSON.stringify(setup)}: no ${k}`);
+    assert(calls.includes('countCraft'), 'the score bar counts the craft left');
+    assert.equal(w.carrierGate, undefined, 'carriers launch as the battle says');
+    assert.equal(w.buildGate, undefined);
+  }
+  const { D, calls } = run({});
+  assert.equal(D.conquest, false);
+  for (const k of ['fill', 'navy', 'waves', 'outOfTickets']) assert(calls.includes(k), `skirmish: ${k}`);
+
+  // auto resolve still settles an Instant Battle, from the craft in the field only (no ticket reserves)
+  const w = {
+      time: 100,
+      units: [],
+      squads: [],
+      players: [],
+      checkVictory(t) {
+        this.lost.push(t);
+      },
+      lost: []
+    },
+    D2 = new SpaceDirector({ game: { setup: { instant: {} } }, world: w, cfg: {} });
+  D2.sides = new Map([
+    [team, { team, tickets: 40, types: [], players: [player] }],
+    [foes, { team: foes, tickets: 40, types: [], players: [enemy] }]
+  ]);
+  assert.equal(D2.resolveSkirmish(player), true);
+  const D3 = new SpaceDirector({ game: { setup: { campaign: {} } }, world: w, cfg: {} });
+  D3.sides = D2.sides;
+  assert.equal(D3.resolveSkirmish(player), false, 'a galactic battle resolves by the campaign');
 }
 
 console.log('test-shooter-spaceports: ok');

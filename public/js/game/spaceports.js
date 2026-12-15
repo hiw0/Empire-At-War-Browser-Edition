@@ -78,3 +78,8 @@ export function killCam(s, dt) {
   cam.lookAt(_p);
   return true;
 }
+
+// Battles fought with the fleets that came, as galactic conquest is: Instant Battle and the space half of a
+// Combined battle. No refills, hangar waves, warships from nothing or ticket victory, so the survivors a Combined
+// battle hands to its ground half (combined.js) are the real ones.
+export const fixedFleets = setup => !!(setup && (setup.campaign || setup.instant || setup.combined));
