@@ -3,6 +3,7 @@ import { isSquadronType, isCompanyType, isUpgradeType, buildListFor, sizeClass, 
 import { Hangar, unitTypeOf, Walker, crewOf, Launcher } from './hangar.js';
 import { autoCombatant } from './galacticautoresolve.js';
 import { reserveCombatants, skirmishWinner } from './battlefrontresolve.js';
+import { fixedFleets } from './spaceports.js';
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const PACE = { speed: 0.6, turn: 0.55, lift: 0.6, roll: 0.5, pilot: 0.72 };
@@ -137,7 +138,8 @@ export class SpaceDirector {
     // Galactic conquest battles are fought with the fleets that came: no tickets, no fighters or warships made from
     // nothing, no hangar waves. The player takes over the side's own craft, carriers and stations launch as the
     // battle's rules say, and the battle ends the usual way (retreat, or a side's fleet and station gone).
-    this.conquest = !!(this.game.setup && this.game.setup.campaign);
+    // Instant and Combined battles too (spaceports.js), so a Combined battle's orbit counts real survivors
+    this.conquest = fixedFleets(this.game.setup);
     if (!this.conquest) {
       this.w.carrierGate = u => this.carrierGate(u);
       this.w.buildGate = (p, type) => this.buildGate(p, type);
@@ -494,7 +496,7 @@ export class SpaceDirector {
   // winner is defeated and the battle ends the usual way.
   resolveSkirmish(player) {
     const w = this.w;
-    if (!this.sides || !player || this.conquest) return false;
+    if (!this.sides || !player || this.game.setup?.campaign) return false;
     const rosters = new Map();
     for (const S of this.sides.values()) {
       if (S.team.defeated) continue;
@@ -505,7 +507,8 @@ export class SpaceDirector {
         combatant.entity = unit;
         roster.push(combatant);
       }
-      roster.push(...reserveCombatants(S.types.map(unitTypeOf), S.tickets, S.players[0]?.factionName, { tickets: S.team, dead: false }));
+      // fixed fleets (Instant, Combined) count tickets as the craft already in the roster: no reserves
+      roster.push(...reserveCombatants(S.types.map(unitTypeOf), this.conquest ? 0 : S.tickets, S.players[0]?.factionName, { tickets: S.team, dead: false }));
       rosters.set(S.team, roster);
     }
     const winner = skirmishWinner(rosters, player.team, true);

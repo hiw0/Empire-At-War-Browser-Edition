@@ -15,6 +15,7 @@ import { SpaceOverlord } from './spaceoverlord.js';
 import { SeatBoard, seatsOf, seatable, SEAT_NAMES } from './spacegunner.js';
 import { pressed } from './keybinds.js';
 import { battlefrontResolveAllowed, refusalText } from './battlefrontresolve.js';
+import { routedPart, partLoss, handOff, killCam } from './spaceports.js';
 
 const DEG = Math.PI / 180;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -744,7 +745,9 @@ export class SpaceShooter {
       if (R && from !== t) amount *= R.kind === 'fighter' ? TAKEN.fighter : TAKEN.ship;
       if (!me || (t !== me && from !== me)) return hit(t, amount, o);
       const sh = t.shield || 0,
-        before = (t.health || 0) + sh;
+        before = (t.health || 0) + sh,
+        part = from === me && routedPart(t, o),
+        partBefore = part ? part.health : 0;
       if (from === me) this.dealing = t;
       if (t === me && from && !from.dead && from !== me) this.hurtBy = from;
       if (t === me && from !== me) amount *= this.kind === 'fighter' ? TAKEN.fighter : TAKEN.ship;
@@ -754,9 +757,11 @@ export class SpaceShooter {
       } finally {
         this.dealing = null;
       }
-      const lost = before - (t.health || 0) - (t.shield || 0);
+      // a shot routed to a destroyable hardpoint hurts only the part
+      const lost = before - (t.health || 0) - (t.shield || 0) + partLoss(part, partBefore);
       if (lost > 0 && from === me && t !== me) this.landed(t, lost, sh > 0, o);
-      if (lost > 0 && t === me) this.hurt(lost, sh > 0, o);
+      // the live craft: a killing shot that hands the player to a wingman (spaceports.js) does not jolt the new one
+      if (lost > 0 && t === this.me) this.hurt(lost, sh > 0, o);
       return r;
     };
     w.evade = (u, top) => this.evade(u, top);
@@ -3170,6 +3175,7 @@ export class SpaceShooter {
     const me = this.me,
       w = this.world;
     if (u === me) {
+      if (handOff(this, u, COL.foe)) return;
       this.freeHome();
       this.score.deaths++;
       this.stats.streak = 0;
@@ -4527,6 +4533,7 @@ export class SpaceShooter {
   }
 
   deadCamera(dt) {
+    if (killCam(this, dt)) return;
     const cam = this.r.camera,
       p = this.deathPos;
     if (!p) return;
