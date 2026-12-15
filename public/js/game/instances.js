@@ -454,10 +454,9 @@ export class Instances {
       }
       if (whole) obj.updateWorldMatrix(obj.parent !== scene, true);
       else obj.matrixWorld.copy(obj.matrix);
-      if (!inView || u.pilotHidden) {
+      if (!inView) {
         // Only the shadow pass, which has already drawn this frame, needs a ship off screen; it keeps
-        // its pose for the next frame's shadow map but stays out of the camera draw. So does the craft a
-        // Battlefront pilot flies from its cockpit (spacepilot.js hideOwn).
+        // its pose for the next frame's shadow map but stays out of the camera draw.
         obj.visible = false;
         put.push(obj);
         continue;

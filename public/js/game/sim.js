@@ -5036,11 +5036,8 @@ export class World {
       engine = u.engineAlive() ? 1 : db.constants.num('Engines_Disabled_Speed_Modifier', 1);
     const maxSpeed = u.maxSpeed * u.bonus.speed * u.mods.speed * engine,
       turnRate = u.turnRate;
-    // Space Battlefront (spacepilotrules.js): D.face is a heading to turn to, which an input delay cannot overshoot;
-    // D.boost a top speed multiplier
-    const turn =
-        D.face != null ? clamp(wrapAngle(D.face - u.heading), -turnRate * dt, turnRate * dt) : clamp(-D.turn, -1, 1) * turnRate * dt,
-      want = D.throttle > 0 ? maxSpeed * Math.min(1, D.throttle) * (D.boost > 0 ? D.boost : 1) : 0;
+    const turn = clamp(-D.turn, -1, 1) * turnRate * dt,
+      want = D.throttle > 0 ? maxSpeed * Math.min(1, D.throttle) : 0;
     u.heading = wrapAngle(u.heading + turn);
     const a = u.accel * dt;
     u.speed += clamp(want - u.speed, -a * (D.throttle < 0 ? 3 : 1.5), a);
@@ -5538,9 +5535,7 @@ export class World {
     }
     if (u.direct) {
       const a = u.direct.firing && u.direct.target;
-      if (!u.direct.auto) return a && !a.dead && this.canBear(u, hp, a) ? a : null;
-      // Space Battlefront D.auto: a turret with no bearing on the pilot's target picks its own, as the AI's would
-      if (a && !a.dead && this.canBear(u, hp, a)) return a;
+      return a && !a.dead && this.canBear(u, hp, a) ? a : null;
     }
     // A free-aim point from direct control is no enemy: once control ends the hardpoint lets go of it.
     if (hp.target && hp.target.free) hp.target = hp.targetHp = null;
@@ -7569,15 +7564,11 @@ export class World {
     } else if (s && lead === u) s.travel = want;
     const D = s ? s.direct : u.direct;
     if (D) {
-      // Space Battlefront (spacepilotrules.js): D.goal is a point to fly to, height included; D.pace makes the
-      // throttle a fraction between the slowest and the top speed
-      const G = D.goal,
-        pace = D.pace ? low + (top - low) * clamp(D.throttle, 0, 1) : D.throttle > 0 ? top : D.throttle < 0 ? low : (top + low) / 2,
-        h = G ? Math.atan2(G.y - lead.y, G.x - lead.x) : lead.heading - clamp(D.turn, -1, 1) * 1.2,
-        far = G ? Math.max(400, Math.hypot(G.x - lead.x, G.y - lead.y)) : 400;
+      const pace = D.throttle > 0 ? top : D.throttle < 0 ? low : (top + low) / 2,
+        h = lead.heading - clamp(D.turn, -1, 1) * 1.2;
       if (!form) {
-        gx = u.x + Math.cos(h) * far;
-        gy = u.y + Math.sin(h) * far;
+        gx = u.x + Math.cos(h) * 400;
+        gy = u.y + Math.sin(h) * 400;
         want = pace;
       } else {
         const ch = Math.cos(lead.heading),
@@ -7587,12 +7578,10 @@ export class World {
         const px = lead.x + ch * ox - sh * oy,
           py = lead.y + sh * ox + ch * oy,
           behind = (px - u.x) * ch + (py - u.y) * sh;
-        gx = px + Math.cos(h) * far;
-        gy = py + Math.sin(h) * far;
+        gx = px + Math.cos(h) * 400;
+        gy = py + Math.sin(h) * 400;
         want = pace * (1 + 0.5 * clamp(behind / 60, -1, 1));
       }
-      if (G) gz = G.z + (form ? (u.slot.z || 0) - (lead.slot.z || 0) : 0);
-      if (D.boost > 0) want *= D.boost;
       fireAt = D.firing && D.target && !D.target.dead ? D.target : null;
     } else if (!fireAt && s && s.fireTarget && !s.fireTarget.dead) {
       if (s.mode !== 'idle' || s.order.kind !== 'idle' || (u.fireIdle ??= u.type.bool('Can_Fighter_Fire_When_Idle'))) fireAt = s.fireTarget;
@@ -7608,7 +7597,7 @@ export class World {
       wantIfHit = o && o.kind === 'guard' && o.target ? Math.min(low, top * 0.5) : low;
     }
     st.fireAt = fireAt;
-    this.fighterMoves.request(u, gx, gy, gz, gzDefault, want, wantIfHit, k, !(mode === 'idle' && !tgt) || !!(D && D.loops), lead === u);
+    this.fighterMoves.request(u, gx, gy, gz, gzDefault, want, wantIfHit, k, !(mode === 'idle' && !tgt), lead === u);
   }
 
   // Every fighter that decided where to go this step moves together (on the job threads when there are any),
@@ -7709,9 +7698,7 @@ export class World {
       if (hp.minRange > 0 && dx * dx + dy * dy < hp.minRange * hp.minRange) continue;
       if (Math.abs(wrapAngle(Math.atan2(dy, dx) - u.heading)) > Math.max(hp.coneHalf, 0.4)) continue;
       hp.target = target;
-      // a Space Battlefront pilot's chosen subsystem (spacepilotrules.js)
-      const DH = u.squad && u.squad.direct && u.squad.direct.hp;
-      hp.targetHp = DH && DH.unit === target && DH.alive ? DH : null;
+      hp.targetHp = null;
       hp.pulsesLeft = hp.pulses;
       hp.pulseTimer = 0;
     }
@@ -7746,8 +7733,7 @@ export class World {
       target = best;
     }
     const sq = u.squad,
-      DH = sq && sq.direct && sq.direct.hp,
-      hp = sq && sq.aimHp && sq.target === target && sq.aimHp.alive ? sq.aimHp : DH && DH.unit === target && DH.alive ? DH : null;
+      hp = sq && sq.aimHp && sq.target === target && sq.aimHp.alive ? sq.aimHp : null;
     const ok = this.launch(
       w.proj,
       u,

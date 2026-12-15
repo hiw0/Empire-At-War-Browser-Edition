@@ -76,9 +76,6 @@ export const ACTIONS = [
   { id: 'SHOOTER_SQUAD_FREE', page: 5, extra: { col: 0, row: 20 }, label: 'Battlefront: Squad Release', keys: ['KeyN'] },
   // Battlefront: call the side's orbital bombardment or bombing run at the crosshair (orbit rules)
   { id: 'SHOOTER_STRIKE', page: 5, extra: { col: 1, row: 20 }, label: 'Battlefront: Orbital Strike', keys: ['KeyU'] },
-  // Space Battlefront: lock the enemy under the reticle, then step through its subsystems. K: T is the land detonator,
-  // and K only tilts the battle camera, which a pilot never moves
-  { id: 'SHOOTER_TARGET', page: 5, extra: { col: 0, row: 21 }, label: 'Battlefront: Target Lock', keys: ['KeyK'] },
   // galactic map: step the selection through the player's own planets
   { id: 'NEXT_PLANET', page: 5, extra: { col: 0, row: 17 }, label: 'Next Own Planet', keys: ['Period'] },
   { id: 'PREV_PLANET', page: 5, extra: { col: 1, row: 17 }, label: 'Previous Own Planet', keys: ['Comma'] },
