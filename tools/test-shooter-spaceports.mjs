@@ -340,7 +340,7 @@ const shooter = (o = {}) => {
 // collision) upstream's orbit of the wreck.
 {
   const killer = craft({ x: 2000, y: 0, z: 100, visualRadius: 10, player: enemy }),
-    s = shooter({ state: 'dead', hurtBy: killer, deathPos: new THREE.Vector3(0, 0, 0) }),
+    s = shooter({ state: 'dead', hurtBy: killer, killer: `by ${killer.name}`, deathPos: new THREE.Vector3(0, 0, 0) }),
     cam = s.r.camera,
     toward = () => {
       const d = new THREE.Vector3();
@@ -361,10 +361,76 @@ const shooter = (o = {}) => {
   const d = toward(),
     at = s.deathPos.clone().sub(cam.position).normalize();
   assert(d.dot(at) > 0.999);
-  killer.dead = false;
-  s.crashed = killer;
-  for (let i = 0; i < 100; i++) s.deadCamera(1 / 30);
-  assert(toward().dot(s.deathPos.clone().sub(cam.position).normalize()) > 0.999, 'no kill cam on a collision');
+}
+
+// 3b. The kill cam as a death really comes: through the shooter's damage and kill hooks, with the crash and
+// battle-edge flags set only for the killing call. An earlier hit that did not kill gets no kill cam.
+{
+  const own = Object.prototype.hasOwnProperty.call(world, 'kill');
+  world.kill = u => {
+    u.dead = true;
+  };
+  const tie = craft({ name: 'TIE Fighter', player: enemy, x: 2000, z: 100, visualRadius: 10 }),
+    hull = craft({ isFighter: false, name: 'Star Destroyer', player: enemy, x: -500 });
+  const fly = () => {
+    const me = craft({ name: 'X-wing' }),
+      q = { isSquad: true, name: 'Red Squadron', fighters: [me], player, type: me.type, abilities: [], setOrder() {} },
+      s = shooter();
+    me.squad = q;
+    s.applyPower = () => {};
+    s.take(q);
+    s.hook();
+    // the TIE grazes the player, who flies on
+    world.damage(me, 10, { from: tie, attacker: enemy, x: tie.x, y: 0, z: 0, damageType: 'Damage_Default' });
+    assert.equal(s.hurtBy, tie);
+    assert.equal(me.dead, undefined);
+    return { me, s };
+  };
+  const watch = s => {
+    const cam = s.r.camera,
+      d = new THREE.Vector3();
+    s.deathAt = performance.now() - 2000;
+    for (let i = 0; i < 400; i++) s.r.cameraOverride(1 / 30);
+    cam.getWorldDirection(d);
+    return { cam, d };
+  };
+  const onWreck = (s, how) => {
+    const { cam, d } = watch(s);
+    assert(cam.position.distanceTo(s.deathPos) < 600, `${how}: the camera stays on the wreck`);
+    assert(d.dot(s.deathPos.clone().sub(cam.position).normalize()) > 0.999, `${how}: looking at it`);
+  };
+
+  {
+    const { me, s } = fly();
+    s.crashed = hull;
+    world.damage(me, 5000, { damageType: 'Damage_Default', attacker: null, x: me.x, y: me.y, z: me.z });
+    s.crashed = null;
+    assert.equal(s.state, 'dead');
+    assert.equal(s.killer, 'Collision with Star Destroyer');
+    onWreck(s, 'collision');
+    s.unhook();
+  }
+  {
+    const { me, s } = fly();
+    s.oobKill = true;
+    world.kill(me);
+    s.oobKill = false;
+    assert.equal(s.state, 'dead');
+    assert.equal(s.killer, 'Left the battle area');
+    onWreck(s, 'battle edge');
+    s.unhook();
+  }
+  {
+    const { me, s } = fly();
+    world.damage(me, 5000, { from: tie, attacker: enemy, x: tie.x, y: 0, z: 0, damageType: 'Damage_Default' });
+    assert.equal(s.killer, 'by TIE Fighter');
+    const { cam, d } = watch(s),
+      at = new THREE.Vector3(tie.x, tie.y, tie.z);
+    assert(cam.position.distanceTo(at) < 200, 'shot down: the camera circles the killer');
+    assert(d.dot(at.sub(cam.position).normalize()) > 0.999);
+    s.unhook();
+  }
+  if (!own) delete world.kill;
 }
 
 // 4. Instant and Combined battles keep the fleets that came, as galactic conquest does: no refill, waves, warships

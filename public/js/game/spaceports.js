@@ -63,11 +63,12 @@ const _p = new THREE.Vector3(),
 
 // After the player is shot down the camera holds on the blast for a moment, then turns to the craft that fired the
 // last hit and circles it while it lives. False when there is no live killer (a collision, the battle edge, or it
-// died too), and the shooter's own camera circles the wreck.
+// died too), and the shooter's own camera circles the wreck. The crash and battle-edge flags are only set during
+// the killing call, so the cause is read from the death line died() wrote then: hurtBy may name an older hit.
 export function killCam(s, dt) {
-  const k = s.oobKill || s.crashed ? null : s.hurtBy,
+  const k = s.hurtBy,
     t = (performance.now() - s.deathAt) / 1000;
-  if (!k || k.dead || k.hyper || t < KILLCAM.beat) return false;
+  if (!k || s.killer !== `by ${k.name}` || k.dead || k.hyper || t < KILLCAM.beat) return false;
   const cam = s.r.camera,
     d = clamp(sizeOf(k) * KILLCAM.size, KILLCAM.near, KILLCAM.far),
     a = t * KILLCAM.spin;
