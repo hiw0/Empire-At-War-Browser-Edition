@@ -192,4 +192,83 @@ const shooter = (o = {}) => {
   assert.equal(Object.prototype.hasOwnProperty.call(world, 'damage'), false, 'unhook puts the simulation back');
 }
 
+// 2. The lead of the player's squadron dies: the next fighter takes over with the player's choices kept.
+{
+  const a = craft({ name: 'Red 1' }),
+    b = craft({ name: 'Red 2', x: 30 }),
+    c = craft({ name: 'Red 3', x: 60 }),
+    q = { isSquad: true, name: 'Red Squadron', fighters: [a, b, c], player, type: a.type, abilities: [], setOrder() {}, noAI: false };
+  for (const f of q.fighters) f.squad = q;
+  const killer = craft({ name: 'TIE Interceptor', player: enemy }),
+    ship = craft({ isFighter: false, player: enemy, name: 'Tartan' }),
+    s = shooter({ applied: 0 });
+  s.applyPower = function () {
+    this.applied++;
+  };
+  s.take(q);
+  assert.equal(s.me, a);
+  assert.equal(s.state, 'fly');
+  s.throttle = 0.9;
+  s.wingMode = 'attack';
+  s.fireAtWill = false;
+  s.pow = [1, 3];
+  s.target = ship;
+  s.hurtBy = killer;
+  s.flash.text = '';
+  // what sim.js kill does to the squadron before the shooter hears of it
+  a.dead = true;
+  q.fighters = q.fighters.filter(f => f !== a);
+  s.died(a);
+  assert.equal(s.state, 'fly', 'no death screen');
+  assert.equal(s.me, b, 'the next fighter is flown');
+  assert.equal(s.ent, q);
+  assert.equal(s.sq, q);
+  assert.equal(b.pilot, s);
+  assert.equal(q.pilot, s);
+  assert.equal(a.pilot, null, 'the lost lead is let go');
+  assert.equal(q.noAI, true);
+  assert.equal(s.throttle, 0.9);
+  assert.equal(s.wingMode, 'attack');
+  assert.equal(s.fireAtWill, false);
+  assert.deepEqual(s.pow, [1, 3]);
+  assert.equal(s.target, ship);
+  assert.equal(s.score.deaths, 0, 'the squadron flies on: no death');
+  assert.equal(s.flash.text, 'Your wingman takes the lead');
+  assert.match(s.feed.at(-1).text, /Your lead fighter was shot down by TIE Interceptor/);
+
+  // the last one down is a death as before
+  b.dead = true;
+  q.fighters = q.fighters.filter(f => f !== b);
+  s.died(b);
+  assert.equal(s.me, c);
+  c.dead = true;
+  q.fighters = [];
+  q.dead = true;
+  s.r.cameraOverride = null;
+  s.died(c);
+  assert.equal(s.state, 'dead');
+  assert.equal(s.me, null);
+  assert.equal(s.score.deaths, 1);
+  assert.equal(typeof s.r.cameraOverride, 'function');
+
+  // a lone craft, a multiplayer page and leaving the battle area go to the death screen
+  for (const how of ['alone', 'net', 'oob']) {
+    const x = craft(),
+      y = craft(),
+      r = { isSquad: true, name: 'Blue', fighters: how === 'alone' ? [x] : [x, y], player, type: x.type, abilities: [], setOrder() {} },
+      t = shooter();
+    t.applyPower = () => {};
+    for (const f of r.fighters) f.squad = r;
+    t.take(r);
+    if (how === 'net') t.net = { role: 'host' };
+    if (how === 'oob') t.oobKill = true;
+    x.dead = true;
+    r.fighters = r.fighters.filter(f => f !== x);
+    if (!r.fighters.length) r.dead = true;
+    t.died(x);
+    assert.equal(t.state, 'dead', how);
+    assert.equal(t.score.deaths, 1, how);
+  }
+}
+
 console.log('test-shooter-spaceports: ok');

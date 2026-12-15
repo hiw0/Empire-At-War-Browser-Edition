@@ -15,7 +15,7 @@ import { SpaceOverlord } from './spaceoverlord.js';
 import { SeatBoard, seatsOf, seatable, SEAT_NAMES } from './spacegunner.js';
 import { pressed } from './keybinds.js';
 import { battlefrontResolveAllowed, refusalText } from './battlefrontresolve.js';
-import { routedPart, partLoss } from './spaceports.js';
+import { routedPart, partLoss, handOff } from './spaceports.js';
 
 const DEG = Math.PI / 180;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -3174,6 +3174,7 @@ export class SpaceShooter {
     const me = this.me,
       w = this.world;
     if (u === me) {
+      if (handOff(this, u, COL.foe)) return;
       this.freeHome();
       this.score.deaths++;
       this.stats.streak = 0;
