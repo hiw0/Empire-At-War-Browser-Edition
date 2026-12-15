@@ -14,6 +14,7 @@ const { db } = await import('../public/js/gamedata.js');
 const { World } = await import('../public/js/game/sim.js');
 const { SpaceShooter } = await import('../public/js/game/spaceshooter.js');
 const { SpaceDirector } = await import('../public/js/game/spacefleet.js');
+const { SpaceNet } = await import('../public/js/game/spacenet.js');
 const { routedPart, partLoss, fixedFleets } = await import('../public/js/game/spaceports.js');
 
 // damage tables are not loaded here: every damage type does full damage
@@ -191,6 +192,44 @@ const shooter = (o = {}) => {
   assert.equal(s.stats.dealt, 325);
   s.unhook();
   assert.equal(Object.prototype.hasOwnProperty.call(world, 'damage'), false, 'unhook puts the simulation back');
+}
+
+// 1b. The host of a multiplayer game sends another player their hits on a hardpoint, as its own pilot's count.
+{
+  const w = Object.assign(Object.create(World.prototype), world, { units: [], squads: [], spawn() {}, splitSquad() {} }),
+    sent = [],
+    net = Object.assign(Object.create(SpaceNet.prototype), {
+      world: w,
+      game: { gameOver() {} },
+      events: [],
+      spawns: [],
+      remote: new Map(),
+      session: { send: (peer, m) => sent.push([peer, m]) }
+    });
+  net.hookHost();
+  net.unhookProto();
+  const pilot = { isRemote: true, peer: 'p2' },
+    their = craft({ pilot }),
+    ship = craft({ isFighter: false, player: enemy, health: 5000, maxHealth: 5000, name: 'Victory', hpDriven: true }),
+    part = {
+      destroyable: true,
+      alive: true,
+      health: 300,
+      maxHealth: 300,
+      unit: ship,
+      kind: 'HARD_POINT_WEAPON_LASER',
+      def: { str: () => '' },
+      worldPos() {}
+    },
+    gun = { unit: ship, route: part };
+  pilot.me = their;
+  ship.hardpoints = [part];
+  w.damage(ship, 40, { from: their, attacker: player, hp: gun, damageType: 'Damage_Default' });
+  assert.equal(ship.health, 5000);
+  assert.equal(part.health, 260);
+  assert.deepEqual(sent, [['p2', { k: 'ss-hit', t: ship.id, l: 40, s: 0 }]], 'the hit on the part goes back to its pilot');
+  w.damage(ship, 25, { from: their, attacker: player, damageType: 'Damage_Default' });
+  assert.deepEqual(sent.at(-1), ['p2', { k: 'ss-hit', t: ship.id, l: 25, s: 0 }], 'a hull hit as before');
 }
 
 // 2. The lead of the player's squadron dies: the next fighter takes over with the player's choices kept.
@@ -498,3 +537,5 @@ const shooter = (o = {}) => {
 }
 
 console.log('test-shooter-spaceports: ok');
+// spacenet.js brings in aidebug.js, whose sync timer runs while a document exists
+process.exit(0);

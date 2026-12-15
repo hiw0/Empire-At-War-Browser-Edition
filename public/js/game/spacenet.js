@@ -14,6 +14,7 @@ import { refusalText } from './battlefrontresolve.js';
 import { refreshMods } from './abilities.js';
 import { Hangar, Walker, crewOf } from './hangar.js';
 import { HotJoin, battlefrontBinding, leaveWithBattle, connectDropIn } from './hotjoin.js';
+import { routedPart, partLoss } from './spaceports.js';
 
 const SS = SpaceShooter.prototype;
 
@@ -533,9 +534,13 @@ export class SpaceNet {
       if (!tp && !fp) return damage.call(w, t, amount, o);
       const sh = t.shield || 0,
         before = (t.health || 0) + sh,
+        part = fp && routedPart(t, o),
+        partBefore = part ? part.health : 0,
         r = damage.call(w, t, amount, o),
-        lost = before - (t.health || 0) - (t.shield || 0);
-      if (lost > 0 && fp && t !== from) this.session.send(fp.peer, { k: 'ss-hit', t: t.id, l: lost, s: sh > 0 ? 1 : 0 });
+        lost = before - (t.health || 0) - (t.shield || 0),
+        // a shot at a destroyable hardpoint hurts only the part: credited as the host's pilot's is (spaceports.js)
+        dealt = lost + partLoss(part, partBefore);
+      if (dealt > 0 && fp && t !== from) this.session.send(fp.peer, { k: 'ss-hit', t: t.id, l: dealt, s: sh > 0 ? 1 : 0 });
       if (lost > 0 && tp) this.session.send(tp.peer, { k: 'ss-hurt', l: lost, s: sh > 0 ? 1 : 0, f: from ? from.id : 0, x: o && o.x, y: o && o.y, z: o && o.z });
       return r;
     };
