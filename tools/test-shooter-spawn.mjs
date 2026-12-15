@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.parent ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const THREE = await import('three');
@@ -38,6 +40,12 @@ const world = Object.assign(Object.create(LandWorld.prototype), {
   team: [0, 1, 2, 3],
   ally: (a, b) => a === b,
   nearestOpen: (x, y) => ({ x, y }),
+  // open ground everywhere for the landing spots (ShuttleWaves.spot), as in test-shooter-shuttle
+  isOpen: () => true,
+  inPlay: () => true,
+  placeZone: () => 0,
+  clear: () => true,
+  placeWay: () => 0,
   unstamp: () => {},
   order: () => {},
   reaches: () => true,
@@ -97,6 +105,7 @@ const sh = Object.assign(Object.create(Shooter.prototype), {
   benchN: 0,
   game: { keys: null, view: { x: 0, y: 0 }, factions: ['EMPIRE', 'REBEL'], shooterNet: null, players: [] },
   crewed: new Set(),
+  heroRides: new WeakSet(),
   bots: new Map(),
   kept: new Set(),
   remotes: new Map(),

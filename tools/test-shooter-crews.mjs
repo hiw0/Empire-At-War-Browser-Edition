@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.parent ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const THREE = await import('three');
@@ -18,6 +20,10 @@ const world = {
   wild: 3,
   squads: [],
   units: [],
+  // no posts and no foes: a freshly crewed vehicle has nowhere to drive off to (Shooter.board)
+  points: [],
+  enemy: () => false,
+  ally: (a, b) => a === b,
   terrain: { size: 4, heights: new Float32Array(16) },
   scene: { remove: () => {} },
   credits: [1000, 1000],
@@ -241,6 +247,28 @@ const step = (secs, q) => {
   await p2;
   assert.equal(sh.spawning, 0);
   assert.equal(sh.trim(extra.squad), true, 'over the cap, once nothing is in flight, the trim applies');
+
+  // A hero vehicle ride (rideHero) joins the count instead of setting it: while a crew spawn is still in flight its
+  // end must not drop the guard, nor its own end take the count below zero.
+  let rc, rb;
+  const crewSpawn = sh.guarded(() => new Promise(r => (rc = r))),
+    hv = tank(300, 300),
+    hq = hv.squad;
+  hq.crew = undefined;
+  sh.crewed.delete(hq);
+  Object.assign(sh, { classes: () => [], heroRides: new WeakSet(), rideBody: () => new Promise(r => (rb = r)) });
+  const ride = sh.rideHero(hq);
+  assert.equal(sh.spawning, 2, 'the hero ride raises the guard on top of the crew spawn');
+  rb(null);
+  assert.equal(await ride, false);
+  assert.equal(sh.spawning, 1, 'and its end leaves the crew spawn guarded');
+  const extra2 = trooper(0, 0);
+  assert.equal(sh.trim(extra2.squad), false, 'still nothing trimmed while the crew spawn is in flight');
+  rc(null);
+  await crewSpawn;
+  assert.equal(sh.spawning, 0, 'the count ends at zero, never below');
+  delete sh.rideBody;
+  delete sh.classes;
   delete sh.fieldCap;
 }
 

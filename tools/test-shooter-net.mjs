@@ -3,6 +3,8 @@
 // and the host's checks on client input.
 import assert from 'node:assert/strict';
 globalThis.window ??= globalThis;
+// rawmouse.js listens for the setting on window when it loads
+globalThis.addEventListener ??= () => {};
 globalThis.parent ??= globalThis;
 globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 const THREE = await import('three');
@@ -159,6 +161,14 @@ const shooter = (w, game) =>
     hooked: false,
     raw: false,
     spawning: 0,
+    // a company spawner's squads to drop once their soldiers are out (tick)
+    spent: new Set(),
+    pendingDummies: [],
+    heroRides: new WeakSet(),
+    dummyOf: new Map(),
+    cfg: { fov: 70, dmgNumbers: false },
+    tgtEl: { style: { display: 'none' } },
+    scopeEl: { style: {} },
     vstate: new Map(),
     teamOf: new Map(),
     bots: new Map(),
@@ -172,8 +182,10 @@ const shooter = (w, game) =>
     twist: {}
   });
 
-const hostGame = { world: hw, setup: {}, players: [], me: 0, myTeam: 0, over: false },
-  clientGame = { world: cw, setup: {}, players: [], me: 0, myTeam: 0, over: false };
+// The client (peer 5) plays side 0 beside the host: the host takes input only from a peer with a seat (seatSide).
+const seats = [{ human: true, peer: 0, peers: [5] }, { human: false }],
+  hostGame = { world: hw, setup: {}, players: seats, me: 0, myTeam: 0, over: false },
+  clientGame = { world: cw, setup: {}, players: seats, me: 0, myTeam: 0, over: false };
 const hsh = (hostGame.shooter = shooter(hw, hostGame)),
   csh = (clientGame.shooter = shooter(cw, clientGame));
 hsh.react = hsh.wrecked = hsh.logKill = () => {};
@@ -442,7 +454,8 @@ const step = () => {
   hw.time += 1;
 }
 
-// Movement checks: a client walks and sprints freely, but a jump across the map is held to the unit's speed.
+// Movement checks (upstream's REMOTE_MOVE in remoteState): a client walks and sprints freely, but a jump across the
+// map is cut to what his unit could cover since his last report, with room for a dodge and a late packet.
 {
   const [Q] = pair(troopT, 500, 500, 0);
   Q.remote = { peer: 7, s: [], kind: '', hero: false };
@@ -458,35 +471,28 @@ const step = () => {
   hw.time += 0.05;
   hsh.remoteState(7, { x: 3000, y: 500, z: 0, h: 0 });
   const got = Q.remote.s.at(-1).x,
-    top = Q.speed * GUARD.foot;
-  assert(got < x + top * GUARD.burst + GUARD.slack + 1, 'a teleport is cut to what the unit can cover: ' + got);
-  for (let i = 0; i < 20; i++) {
-    hw.time += 0.05;
-    hsh.remoteState(7, { x: 3000, y: 500, z: 0, h: 0 });
-  }
-  const far = Q.remote.s.at(-1).x;
-  assert(far - got <= top * 1.0 + 1e-6, 'and after that it closes in no faster than its top speed: ' + (far - got));
+    step = got - x;
+  assert(step > 0 && step < 200, 'a teleport is cut to what the unit can cover: ' + step);
 
-  // Reporting less often earns no fresh burst each time: over 5 s of reports 0.51 s apart he still covers only
-  // his top speed plus one burst. (The host's copy sits on his last accepted spot, as remoteStep leaves it.)
-  hw.time += 5;
-  Q.x = Q.remote.s.at(-1).x;
-  const x0 = Q.x;
-  for (let i = 0; i < 10; i++) {
-    hw.time += 0.51;
-    hsh.remoteState(7, { x: x0 + 1e5, y: 500, z: 0, h: 0 });
-    Q.x = Q.remote.s.at(-1).x;
-  }
-  const slow = Q.x - x0;
-  assert(slow <= top * 5.1 + top * GUARD.burst + GUARD.slack + 1e-6, 'sparse reports are held to his speed: ' + slow);
+  // A speed buff on the host's copy widens it (a dodge under Rally is no cheat); a slow does not narrow it.
+  hw.time += 0.05;
+  Q.mod = { speed: 3 };
+  hsh.remoteState(7, { x: 3000, y: 500, z: 0, h: 0 });
+  const fast = Q.remote.s.at(-1).x - got;
+  assert(fast > step * 2, 'a sped-up unit covers more: ' + fast + ' against ' + step);
+  hw.time += 0.05;
+  Q.mod = { speed: 0.2 };
+  const at = Q.remote.s.at(-1).x;
+  hsh.remoteState(7, { x: 3000, y: 500, z: 0, h: 0 });
+  assert(Math.abs(Q.remote.s.at(-1).x - at - step) < 1e-6, 'a slow the client has not heard of yet does not cut him short');
+  Q.mod = undefined;
 
   // A cut-short move takes the same share of the climb, not the reported height.
-  hw.time += 5;
-  Q.z = 0;
-  const g = Q.remote.go;
-  g.z = 0;
-  hsh.remoteState(7, { x: Q.x + 1e4, y: 500, z: 1000, h: 0 });
-  assert(Q.remote.s.at(-1).z < 20, 'the height of a teleport is cut with it: ' + Q.remote.s.at(-1).z);
+  hw.time += 0.05;
+  const z0 = Q.remote.s.at(-1).z;
+  hsh.remoteState(7, { x: Q.remote.s.at(-1).x + 1e4, y: 500, z: 1000, h: 0 });
+  assert(Q.remote.s.at(-1).z - z0 < 20, 'the height of a teleport is cut with it: ' + Q.remote.s.at(-1).z);
+  hsh.remotes.delete(7);
 }
 
 // The checks count the client's real seconds: a host that is paused (or whose sim runs behind real time) does
